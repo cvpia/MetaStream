@@ -3,9 +3,11 @@ package main
 import (
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"meta/internal/server"
 	"meta/internal/store"
@@ -33,9 +35,23 @@ func main() {
 		_ = os.MkdirAll(*dataDir, 0o755)
 	}
 	srv := server.New(st)
-	log.Printf("MetaStream %s 已启动: http://localhost%s  （数据目录 %s）", server.Version, listen, abs)
+	log.Printf("MetaStream %s 已启动: %s  （数据目录 %s）", server.Version, displayURL(listen), abs)
 	httpServer := &http.Server{Addr: listen, Handler: srv.Handler()}
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("服务启动失败: %v", err)
 	}
+}
+
+// displayURL turns a listen address into a clickable URL for the startup log.
+func displayURL(listen string) string {
+	if strings.HasPrefix(listen, ":") {
+		return "http://localhost" + listen
+	}
+	if host, port, ok := strings.Cut(listen, ":"); ok {
+		if host == "0.0.0.0" || host == "[::]" || host == "::" {
+			return "http://localhost:" + port
+		}
+		return "http://" + net.JoinHostPort(host, port)
+	}
+	return "http://localhost:" + listen
 }
