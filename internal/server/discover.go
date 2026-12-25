@@ -1,0 +1,600 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"meta/internal/douban"
+	"meta/internal/tmdb"
+)
+
+type option struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+}
+
+type tmdbCategory struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+}
+
+type doubanCategory struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	Tag   string `json:"tag"`
+	Sort  string `json:"sort"`
+}
+
+type metaResp struct {
+	TMDB    map[string][]tmdbCategory   `json:"tmdb"`
+	Douban  map[string][]doubanCategory `json:"douban"`
+	Genres  map[string][]option         `json:"genres"`
+	Years   []option                    `json:"years"`
+	Sorts   map[string][]option         `json:"sorts"`
+	Ratings []option                    `json:"ratings"`
+	Regions []option                    `json:"regions"`
+}
+
+var tmdbCategories = map[string][]tmdbCategory{
+	"movie": {
+		{"all", "全部"},
+		{"trending", "热门"},
+		{"top_rated", "高分"},
+		{"now_playing", "正在热映"},
+		{"chinese", "华语"},
+		{"western", "欧美"},
+		{"jpkr", "日韩"},
+		{"animation", "动画"},
+		{"documentary", "纪录"},
+	},
+	"tv": {
+		{"all", "全部"},
+		{"trending", "热门"},
+		{"top_rated", "高分"},
+		{"on_the_air", "正在播出"},
+		{"cn", "国产剧"},
+		{"hktw", "港台剧"},
+		{"jpkr", "日韩剧"},
+		{"western", "欧美剧"},
+		{"anime", "动画剧集"},
+		{"variety", "综艺"},
+		{"documentary", "纪录片"},
+	},
+}
+
+var doubanCategories = map[string][]doubanCategory{
+	"movie": {
+		{"hot", "热门", "热门", "recommend"},
+		{"new", "最新", "最新", "time"},
+		{"high", "豆瓣高分", "豆瓣高分", "rank"},
+		{"under", "冷门佳片", "冷门佳片", "rank"},
+		{"chinese", "华语", "华语", "recommend"},
+		{"western", "欧美", "欧美", "recommend"},
+		{"korean", "韩国", "韩国", "recommend"},
+		{"japanese", "日本", "日本", "recommend"},
+		{"animation", "动画", "动画", "recommend"},
+		{"comedy", "喜剧", "喜剧", "recommend"},
+		{"action", "动作", "动作", "recommend"},
+		{"romance", "爱情", "爱情", "recommend"},
+		{"scifi", "科幻", "科幻", "recommend"},
+		{"suspense", "悬疑", "悬疑", "recommend"},
+		{"crime", "犯罪", "犯罪", "recommend"},
+		{"horror", "恐怖", "恐怖", "recommend"},
+		{"drama", "剧情", "剧情", "recommend"},
+		{"documentary", "纪录片", "纪录片", "recommend"},
+		{"short", "短片", "短片", "recommend"},
+	},
+	"tv": {
+		{"hot", "热门", "热门", "recommend"},
+		{"new", "最新", "最新", "time"},
+		{"high", "豆瓣高分", "豆瓣高分", "rank"},
+		{"cn", "国产剧", "国产剧", "recommend"},
+		{"hktw", "港剧", "港剧", "recommend"},
+		{"us", "美剧", "美剧", "recommend"},
+		{"uk", "英剧", "英剧", "recommend"},
+		{"kr", "韩剧", "韩剧", "recommend"},
+		{"jp", "日剧", "日剧", "recommend"},
+		{"anime", "日本动画", "日本动画", "recommend"},
+		{"variety", "综艺", "综艺", "recommend"},
+		{"documentary", "纪录片", "纪录片", "recommend"},
+	},
+}
+
+var tmdbGenres = map[string][]option{
+	"movie": {
+		{"28", "动作"}, {"12", "冒险"}, {"16", "动画"}, {"35", "喜剧"}, {"80", "犯罪"}, {"99", "纪录"},
+		{"18", "剧情"}, {"10751", "家庭"}, {"14", "奇幻"}, {"36", "历史"}, {"27", "恐怖"}, {"10402", "音乐"},
+		{"9648", "悬疑"}, {"10749", "爱情"}, {"878", "科幻"}, {"53", "惊悚"}, {"10752", "战争"}, {"37", "西部"},
+	},
+	"tv": {
+		{"10759", "动作冒险"}, {"16", "动画"}, {"35", "喜剧"}, {"80", "犯罪"}, {"99", "纪录"}, {"18", "剧情"},
+		{"10751", "家庭"}, {"10762", "儿童"}, {"9648", "悬疑"}, {"10763", "新闻"}, {"10764", "真人秀"},
+		{"10765", "科幻奇幻"}, {"10766", "肥皂剧"}, {"10767", "脱口秀"}, {"10768", "战争政治"}, {"37", "西部"},
+	},
+}
+
+func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	years := []option{{"", "全部年度"}}
+	cur := time.Now().Year()
+	for y := cur; y >= cur-10; y-- {
+		ys := strconv.Itoa(y)
+		years = append(years, option{ys, ys + " 年"})
+	}
+	years = append(years, option{"older", fmt.Sprintf("%d 年以前", cur-11)})
+	writeJSON(w, 200, metaResp{
+		TMDB:   tmdbCategories,
+		Douban: doubanCategories,
+		Genres: tmdbGenres,
+		Years:  years,
+		Sorts: map[string][]option{
+			"movie": {
+				{"popularity.desc", "热度降序"},
+				{"vote_average.desc", "评分降序"},
+				{"primary_release_date.desc", "最新上映"},
+				{"vote_count.desc", "评价人数"},
+			},
+			"tv": {
+				{"popularity.desc", "热度降序"},
+				{"vote_average.desc", "评分降序"},
+				{"first_air_date.desc", "最新首播"},
+				{"vote_count.desc", "评价人数"},
+			},
+		},
+		Ratings: []option{{"", "不限评分"}, {"9", "9 分以上"}, {"8", "8 分以上"}, {"7", "7 分以上"}, {"6", "6 分以上"}},
+		Regions: []option{
+			{"", "全部地区"}, {"CN", "中国大陆"}, {"HK", "中国香港"}, {"TW", "中国台湾"}, {"US", "美国"},
+			{"GB", "英国"}, {"JP", "日本"}, {"KR", "韩国"}, {"FR", "法国"}, {"DE", "德国"}, {"IN", "印度"},
+			{"TH", "泰国"}, {"ES", "西班牙"}, {"IT", "意大利"}, {"CA", "加拿大"}, {"AU", "澳大利亚"},
+		},
+	})
+}
+
+type unifiedItem struct {
+	ID          int     `json:"id"`
+	Source      string  `json:"source"`
+	MediaType   string  `json:"mediaType"`
+	Title       string  `json:"title"`
+	Original    string  `json:"originalTitle,omitempty"`
+	Overview    string  `json:"overview"`
+	Poster      string  `json:"poster,omitempty"`
+	Backdrop    string  `json:"backdrop,omitempty"`
+	Date        string  `json:"date,omitempty"`
+	Year        string  `json:"year,omitempty"`
+	Vote        float64 `json:"vote"`
+	VoteCount   int     `json:"voteCount,omitempty"`
+	Episodes    string  `json:"episodes,omitempty"`
+	GenreIDs    []int   `json:"genreIds,omitempty"`
+}
+
+func (s *Server) proxyImg(u string) string {
+	if u == "" {
+		return ""
+	}
+	if strings.HasPrefix(u, "/") {
+		return u
+	}
+	return "/api/img?u=" + url.QueryEscape(u)
+}
+
+func (s *Server) mapTMDBItems(items []tmdb.Item) []unifiedItem {
+	out := make([]unifiedItem, 0, len(items))
+	for _, it := range items {
+		out = append(out, unifiedItem{
+			ID: it.ID, Source: "tmdb", MediaType: it.MediaType, Title: it.Title, Original: it.Original,
+			Overview: it.Overview, Poster: s.proxyImg(it.Poster), Backdrop: s.proxyImg(it.Backdrop),
+			Date: it.Date, Year: it.Year, Vote: it.Vote, VoteCount: it.VoteCount, GenreIDs: it.GenreIDs,
+		})
+	}
+	return out
+}
+
+func buildTMDBQuery(mediaType, category string, q url.Values) url.Values {
+	p := url.Values{}
+	// category presets
+	switch mediaType {
+	case "movie":
+		switch category {
+		case "chinese":
+			p.Set("with_original_language", "zh")
+			p.Set("with_origin_country", "CN|HK|TW")
+		case "western":
+			p.Set("with_original_language", "en")
+			p.Set("with_origin_country", "US|GB|CA|AU|FR|DE|ES|IT")
+		case "jpkr":
+			p.Set("with_origin_country", "JP|KR")
+		case "animation":
+			p.Set("with_genres", "16")
+		case "documentary":
+			p.Set("with_genres", "99")
+		}
+	case "tv":
+		switch category {
+		case "cn":
+			p.Set("with_origin_country", "CN")
+			p.Set("with_original_language", "zh")
+		case "hktw":
+			p.Set("with_origin_country", "HK|TW")
+		case "jpkr":
+			p.Set("with_origin_country", "JP|KR")
+		case "western":
+			p.Set("with_origin_country", "US|GB|CA|AU|FR|DE|ES|IT")
+		case "anime":
+			p.Set("with_genres", "16")
+			p.Set("with_origin_country", "JP")
+		case "variety":
+			p.Set("with_genres", "10764")
+		case "documentary":
+			p.Set("with_genres", "99")
+		}
+	}
+	for _, k := range []string{"page", "source", "type", "category"} {
+		if v := q.Get(k); v != "" {
+			p.Set(k, v)
+		}
+	}
+	sortBy := q.Get("sort")
+	if sortBy == "" {
+		sortBy = "popularity.desc"
+	}
+	p.Set("sort_by", sortBy)
+	if y := q.Get("year"); y != "" {
+		if y == "older" {
+			cutoff := strconv.Itoa(time.Now().Year()-12) + "-12-31"
+			if mediaType == "movie" {
+				p.Set("primary_release_date.lte", cutoff)
+			} else {
+				p.Set("first_air_date.lte", cutoff)
+			}
+		} else if _, err := strconv.Atoi(y); err == nil {
+			if mediaType == "movie" {
+				p.Set("primary_release_year", y)
+			} else {
+				p.Set("first_air_date_year", y)
+			}
+		}
+	}
+	if g := q.Get("genre"); g != "" {
+		if cur := p.Get("with_genres"); cur != "" {
+			p.Set("with_genres", cur+","+g)
+		} else {
+			p.Set("with_genres", g)
+		}
+	}
+	if reg := q.Get("region"); reg != "" {
+		p.Set("with_origin_country", reg)
+	}
+	if rt := q.Get("rating"); rt != "" {
+		p.Set("vote_average.gte", rt)
+		if p.Get("vote_count.gte") == "" {
+			p.Set("vote_count.gte", "80")
+		}
+	}
+	if sortBy == "vote_average.desc" && p.Get("vote_count.gte") == "" {
+		p.Set("vote_count.gte", "200")
+	}
+	return p
+}
+
+func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	source := q.Get("source")
+	if source == "" {
+		source = "tmdb"
+	}
+	mediaType := q.Get("type")
+	if mediaType != "tv" {
+		mediaType = "movie"
+	}
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page <= 0 {
+		page = 1
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+
+	if source == "douban" {
+		key := q.Get("category")
+		var cat *doubanCategory
+		for i := range doubanCategories[mediaType] {
+			if doubanCategories[mediaType][i].Key == key {
+				cat = &doubanCategories[mediaType][i]
+				break
+			}
+		}
+		if cat == nil {
+			cat = &doubanCategories[mediaType][0]
+		}
+		p, err := douban.New().List(ctx, mediaType, cat.Tag, cat.Sort, page, 20)
+		if err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		items := make([]unifiedItem, 0, len(p.Items))
+		for _, it := range p.Items {
+			items = append(items, unifiedItem{
+				ID: atoiSafe(it.ID), Source: "douban", MediaType: it.MediaType, Title: it.Title,
+				Poster: s.proxyImg(it.Poster), Vote: it.Vote, Episodes: it.Episodes, Overview: it.Overview, Year: it.Year,
+			})
+		}
+		writeJSON(w, 200, map[string]any{"source": "douban", "type": mediaType, "category": cat.Key, "page": p.Page, "totalPages": p.TotalPages, "total": p.Total, "items": items})
+		return
+	}
+
+	c, err := s.tmdbClient()
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	category := q.Get("category")
+	if category == "" {
+		category = "all"
+	}
+	params := buildTMDBQuery(mediaType, category, q)
+	params.Set("page", strconv.Itoa(page))
+	p, err := c.Discover(ctx, mediaType, category, params)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"source": "tmdb", "type": mediaType, "category": category, "page": p.Page, "totalPages": p.TotalPages, "total": p.Total, "items": s.mapTMDBItems(p.Items)})
+}
+
+func atoiSafe(s string) int {
+	n, _ := strconv.Atoi(s)
+	return n
+}
+
+type detailResp struct {
+	ID          string   `json:"id"`
+	Source      string   `json:"source"`
+	MediaType   string   `json:"mediaType"`
+	Title       string   `json:"title"`
+	Original    string   `json:"originalTitle,omitempty"`
+	Overview    string   `json:"overview"`
+	Poster      string   `json:"poster,omitempty"`
+	Backdrop    string   `json:"backdrop,omitempty"`
+	Date        string   `json:"date,omitempty"`
+	Year        string   `json:"year,omitempty"`
+	Vote        float64  `json:"vote"`
+	VoteCount   int      `json:"voteCount,omitempty"`
+	Tagline     string   `json:"tagline,omitempty"`
+	Runtime     int      `json:"runtime,omitempty"`
+	Status      string   `json:"status,omitempty"`
+	Genres      []string `json:"genres,omitempty"`
+	Countries   []string `json:"countries,omitempty"`
+	Directors   []string `json:"directors,omitempty"`
+	Cast        []tmdb.Cast `json:"cast,omitempty"`
+	Seasons     []tmdb.Season `json:"seasons,omitempty"`
+	Episodes    int      `json:"episodes,omitempty"`
+	IMDBID      string   `json:"imdbId,omitempty"`
+	Similar     []unifiedItem `json:"similar,omitempty"`
+}
+
+func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	source := q.Get("source")
+	if source == "" {
+		source = "tmdb"
+	}
+	mediaType := q.Get("type")
+	if mediaType != "tv" {
+		mediaType = "movie"
+	}
+	id := q.Get("id")
+	if id == "" {
+		writeErr(w, 400, "缺少 id")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	out := detailResp{ID: id, Source: source, MediaType: mediaType}
+	if source == "douban" {
+		d, err := douban.New().Detail(ctx, mediaType, id)
+		if err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		out.Title = d.Title
+		out.Overview = d.Overview
+		out.Poster = s.proxyImg(d.Poster)
+		out.Date = d.Date
+		out.Year = d.Year
+		out.Vote = d.Vote
+		out.Genres = d.Genres
+		out.Countries = d.Countries
+		if d.Runtime != "" {
+			out.Runtime = atoiSafe(regexp.MustCompile(`\d+`).FindString(d.Runtime))
+		}
+		if d.Episodes != "" {
+			out.Episodes = atoiSafe(regexp.MustCompile(`\d+`).FindString(d.Episodes))
+		}
+		out.Episodes = 0
+		writeJSON(w, 200, out)
+		return
+	}
+	c, err := s.tmdbClient()
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	d, err := c.Detail(ctx, mediaType, atoiSafe(id))
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	out.Title = d.Title
+	out.Original = d.Original
+	out.Overview = d.Overview
+	out.Poster = s.proxyImg(d.Poster)
+	out.Backdrop = s.proxyImg(d.Backdrop)
+	out.Date = d.Date
+	out.Year = d.Year
+	out.Vote = d.Vote
+	out.VoteCount = d.VoteCount
+	out.Tagline = d.Tagline
+	out.Runtime = d.Runtime
+	out.Status = d.Status
+	out.Directors = d.Directors
+	out.Episodes = d.Episodes
+	out.IMDBID = d.IMDBID
+	for _, g := range d.Genres {
+		out.Genres = append(out.Genres, g.Name)
+	}
+	for _, cn := range d.Countries {
+		out.Countries = append(out.Countries, cn.Name)
+	}
+	for _, cs := range d.Cast {
+		cs.Profile = s.proxyImg(cs.Profile)
+		out.Cast = append(out.Cast, cs)
+	}
+	for _, sea := range d.Seasons {
+		if sea.Number == 0 {
+			continue
+		}
+		sea.Poster = s.proxyImg(sea.Poster)
+		out.Seasons = append(out.Seasons, sea)
+	}
+	out.Similar = s.mapTMDBItems(d.Similar)
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, 200, map[string]any{"tmdb": map[string]any{"items": []any{}}, "douban": map[string]any{"items": []any{}}})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		tmdbRes  struct {
+			Items []unifiedItem `json:"items"`
+			Total int           `json:"total,omitempty"`
+			Error string        `json:"error,omitempty"`
+		}
+		dbRes struct {
+			Items []unifiedItem `json:"items"`
+			Error string        `json:"error,omitempty"`
+		}
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		c, err := s.tmdbClient()
+		if err != nil {
+			tmdbRes.Error = err.Error()
+			tmdbRes.Items = []unifiedItem{}
+			return
+		}
+		p, err := c.Search(ctx, "multi", q, 1)
+		if err != nil {
+			tmdbRes.Error = err.Error()
+			tmdbRes.Items = []unifiedItem{}
+			return
+		}
+		tmdbRes.Items = s.mapTMDBItems(p.Items)
+		tmdbRes.Total = p.Total
+	}()
+	go func() {
+		defer wg.Done()
+		items, err := douban.New().Search(ctx, q)
+		if err != nil {
+			dbRes.Error = err.Error()
+			dbRes.Items = []unifiedItem{}
+			return
+		}
+		dbRes.Items = []unifiedItem{}
+		for _, it := range items {
+			dbRes.Items = append(dbRes.Items, unifiedItem{
+				ID: atoiSafe(it.ID), Source: "douban", MediaType: it.MediaType, Title: it.Title,
+				Poster: s.proxyImg(it.Poster), Year: it.Year, Overview: it.Overview, Episodes: it.Episodes,
+			})
+		}
+	}()
+	wg.Wait()
+	writeJSON(w, 200, map[string]any{"q": q, "tmdb": tmdbRes, "douban": dbRes})
+}
+
+func hostAllowed(host string, extraBases ...string) bool {
+	host = strings.ToLower(host)
+	// strip port
+	if i := strings.LastIndex(host, ":"); i > 0 && !strings.Contains(host, "]") {
+		host = host[:i]
+	}
+	allowed := []string{"tmdb.org", "doubanio.com", "jying.top", "115.com", "115cdn.com", "douban.com", "doubancdn.com"}
+	for _, base := range extraBases {
+		if base != "" {
+			if u, err := url.Parse(base); err == nil && u.Hostname() != "" {
+				bh := strings.ToLower(u.Hostname())
+				if host == bh || strings.HasSuffix(host, "."+bh) {
+					return true
+				}
+			}
+		}
+	}
+	for _, a := range allowed {
+		if host == a || strings.HasSuffix(host, "."+a) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
+	raw := r.URL.Query().Get("u")
+	if raw == "" {
+		http.Error(w, "missing url", 400)
+		return
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		http.Error(w, "bad url", 400)
+		return
+	}
+	cfg := s.cfg()
+	if !hostAllowed(u.Hostname(), cfg.TMDB.ImageBase, cfg.TMDB.APIBase, cfg.JYing.BaseURL) {
+		http.Error(w, "host not allowed", 403)
+		return
+	}
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	host := strings.ToLower(u.Hostname())
+	var hc *http.Client
+	if strings.Contains(host, "tmdb.org") {
+		if c, err := tmdb.New(cfg.TMDB.APIBase, cfg.TMDB.ImageBase, cfg.TMDB.APIKey, cfg.TMDB.AccessToken, cfg.TMDB.Language, cfg.TMDB.Proxy); err == nil {
+			hc = c.HTTPClient()
+		}
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 20 * time.Second}
+	}
+	if strings.Contains(host, "douban") {
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+		req.Header.Set("Referer", "https://movie.douban.com/")
+	} else {
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		http.Error(w, "fetch failed", 502)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		http.Error(w, "upstream "+strconv.Itoa(resp.StatusCode), 502)
+		return
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 20<<20))
+}

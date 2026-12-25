@@ -1,0 +1,898 @@
+package pan115
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// UserAgent used for 115 web/app APIs. 115 rejects default Go user agents.
+const UserAgent = "Mozilla/5.0 115Browser/27.0.5.7"
+
+// flexInt tolerates JSON numbers and numeric strings.
+type flexInt int64
+
+func (f *flexInt) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(string(b), `"`)
+	if s == "" || s == "null" || s == "false" {
+		*f = 0
+		return nil
+	}
+	if v, err := strconv.ParseFloat(s, 64); err == nil {
+		*f = flexInt(int64(v))
+		return nil
+	}
+	*f = 0
+	return nil
+}
+
+type flexStr string
+
+func (f *flexStr) UnmarshalJSON(b []byte) error {
+	*f = flexStr(strings.Trim(string(b), `"`))
+	return nil
+}
+
+// flexBool tolerates 115's mixed boolean encodings (true/false, 1/0, "1"/"0").
+type flexBool bool
+
+func (f *flexBool) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(string(b), `"`)
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "1", "yes":
+		*f = true
+	default:
+		*f = false
+	}
+	return nil
+}
+
+type basicResp struct {
+	State   flexBool `json:"state"`
+	Code    flexInt  `json:"code"`
+	Errno   flexInt  `json:"errno"`
+	ErrNo   flexInt  `json:"errNo"`
+	Message string   `json:"message"`
+	Msg     string   `json:"msg"`
+	Error   string   `json:"error"`
+}
+
+func (r *basicResp) err() error {
+	if bool(r.State) {
+		return nil
+	}
+	if r.Code == 0 && r.Errno == 0 && r.ErrNo == 0 && r.Message == "" && r.Msg == "" {
+		return nil
+	}
+	msg := r.Message
+	if msg == "" {
+		msg = r.Msg
+	}
+	if msg == "" {
+		msg = r.Error
+	}
+	code := int64(r.Code)
+	if code == 0 {
+		code = int64(r.Errno)
+	}
+	if code == 0 {
+		code = int64(r.ErrNo)
+	}
+	if msg == "" {
+		msg = "请求失败"
+	}
+	return fmt.Errorf("115: %s (code=%d)", msg, code)
+}
+
+// Client is a minimal 115 pan client.
+type Client struct {
+	mu     sync.RWMutex
+	uid    string
+	cid    string
+	seid   string
+	kid    string
+	cookie string
+	hc     *http.Client
+}
+
+// New creates a client from a cookie string (UID=..; CID=..; SEID=..; KID=..).
+func New(cookie string) *Client {
+	c := &Client{hc: &http.Client{Timeout: 30 * time.Second}}
+	c.SetCookie(cookie)
+	return c
+}
+
+// SetCookie parses and stores the credential.
+func (c *Client) SetCookie(cookie string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cookie = strings.TrimSpace(cookie)
+	c.uid, c.cid, c.seid, c.kid = "", "", "", ""
+	for _, part := range strings.Split(c.cookie, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(kv[0])) {
+		case "UID":
+			c.uid = kv[1]
+		case "CID":
+			c.cid = kv[1]
+		case "SEID":
+			c.seid = kv[1]
+		case "KID":
+			c.kid = kv[1]
+		}
+	}
+}
+
+// HasCredential reports whether the client has a plausibly usable cookie.
+func (c *Client) HasCredential() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.uid != "" && c.cid != "" && c.seid != ""
+}
+
+func (c *Client) cookieHeader() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	parts := []string{}
+	if c.uid != "" {
+		parts = append(parts, "UID="+c.uid)
+	}
+	if c.cid != "" {
+		parts = append(parts, "CID="+c.cid)
+	}
+	if c.seid != "" {
+		parts = append(parts, "SEID="+c.seid)
+	}
+	if c.kid != "" {
+		parts = append(parts, "KID="+c.kid)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (c *Client) do(ctx context.Context, method, rawurl string, query url.Values, form url.Values, headers map[string]string, withCookie bool) ([]byte, error) {
+	if len(query) > 0 {
+		if strings.Contains(rawurl, "?") {
+			rawurl += "&" + query.Encode()
+		} else {
+			rawurl += "?" + query.Encode()
+		}
+	}
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawurl, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if withCookie {
+		req.Header.Set("Cookie", c.cookieHeader())
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return b, fmt.Errorf("115 http %d", resp.StatusCode)
+	}
+	return b, nil
+}
+
+func (c *Client) call(ctx context.Context, method, rawurl string, query, form url.Values, headers map[string]string, withCookie bool, out any) error {
+	b, err := c.do(ctx, method, rawurl, query, form, headers, withCookie)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, out); err != nil {
+		return fmt.Errorf("115 响应解析失败: %w", err)
+	}
+	return nil
+}
+
+// ---------- QR login ----------
+
+// QRSession is a pending QR login session.
+type QRSession struct {
+	UID     string `json:"uid"`
+	Time    int64  `json:"time"`
+	Sign    string `json:"sign"`
+	QRCode  string `json:"qrcode"`
+	ImageID string `json:"imageId"`
+}
+
+// QRStart begins a QR login session.
+func QRStart(ctx context.Context) (*QRSession, error) {
+	hc := &http.Client{Timeout: 20 * time.Second}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://qrcodeapi.115.com/api/1.0/web/1.0/token/", nil)
+	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("Accept", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	var r struct {
+		basicResp
+		Data struct {
+			UID    flexStr `json:"uid"`
+			Time   flexInt `json:"time"`
+			Sign   string  `json:"sign"`
+			QRCode string  `json:"qrcode"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return nil, fmt.Errorf("二维码接口异常: %w", err)
+	}
+	if err := r.err(); err != nil {
+		return nil, err
+	}
+	if r.Data.UID == "" {
+		return nil, errors.New("二维码接口未返回 uid")
+	}
+	s := &QRSession{
+		UID:    string(r.Data.UID),
+		Time:   int64(r.Data.Time),
+		Sign:   r.Data.Sign,
+		QRCode: r.Data.QRCode,
+	}
+	// The qrcode field is the content URL; 115 also renders it as an image by uid.
+	if strings.HasPrefix(s.QRCode, "http") {
+		s.ImageID = strings.Split(s.UID, "_")[0]
+	}
+	return s, nil
+}
+
+// QRImage fetches the QR image (PNG) rendered by 115 for the given uid.
+func QRImage(ctx context.Context, uid string) ([]byte, error) {
+	hc := &http.Client{Timeout: 20 * time.Second}
+	u := "https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid=" + url.QueryEscape(strings.Split(uid, "_")[0])
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req.Header.Set("User-Agent", UserAgent)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+}
+
+// QRStatusResult is the polled status of a QR session.
+type QRStatusResult struct {
+	Status int    `json:"status"` // 0 waiting, 1 scanned, 2 confirmed, -1 expired, -2 canceled
+	Msg    string `json:"msg"`
+}
+
+// QRStatus polls the session status.
+func QRStatus(ctx context.Context, s *QRSession) (*QRStatusResult, error) {
+	q := url.Values{}
+	q.Set("uid", s.UID)
+	q.Set("time", strconv.FormatInt(s.Time, 10))
+	q.Set("sign", s.Sign)
+	q.Set("_", strconv.FormatInt(time.Now().UnixMilli(), 10))
+	rawurl := "https://qrcodeapi.115.com/get/status/?" + q.Encode()
+	// This endpoint is a long poll: it may hold the connection for ~30s until
+	// the QR state changes, so use a generous timeout.
+	hc := &http.Client{Timeout: 45 * time.Second}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
+	req.Header.Set("User-Agent", UserAgent)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	var r struct {
+		basicResp
+		Data QRStatusResult `json:"data"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return nil, err
+	}
+	if err := r.err(); err != nil {
+		return nil, err
+	}
+	return &r.Data, nil
+}
+
+// QRLogin exchanges a confirmed QR session for a cookie.
+func QRLogin(ctx context.Context, s *QRSession) (string, error) {
+	form := url.Values{"account": {s.UID}, "app": {"web"}}
+	body, err := (&Client{hc: &http.Client{Timeout: 20 * time.Second}}).do(ctx, http.MethodPost,
+		"https://passportapi.115.com/app/1.0/web/1.0/login/qrcode", nil, form, nil, false)
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		basicResp
+		Data struct {
+			Cookie map[string]any `json:"cookie"`
+			UserID any            `json:"user_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return "", err
+	}
+	if err := r.err(); err != nil {
+		return "", err
+	}
+	get := func(k string) string {
+		if v, ok := r.Data.Cookie[k]; ok {
+			switch t := v.(type) {
+			case string:
+				return t
+			case float64:
+				return strconv.FormatInt(int64(t), 10)
+			}
+		}
+		return ""
+	}
+	cred := map[string]string{
+		"UID":  get("UID"),
+		"CID":  get("CID"),
+		"SEID": get("SEID"),
+		"KID":  get("KID"),
+	}
+	if cred["UID"] == "" || cred["CID"] == "" || cred["SEID"] == "" {
+		return "", errors.New("登录成功但未返回完整凭证")
+	}
+	parts := []string{"UID=" + cred["UID"], "CID=" + cred["CID"], "SEID=" + cred["SEID"]}
+	if cred["KID"] != "" {
+		parts = append(parts, "KID="+cred["KID"])
+	}
+	return strings.Join(parts, "; "), nil
+}
+
+// ---------- Account ----------
+
+// AccountInfo is the display-safe account summary (no phone numbers).
+type AccountInfo struct {
+	UserID      int64  `json:"userId"`
+	UserName    string `json:"userName"`
+	Face        string `json:"face"`
+	VIP         int    `json:"vip"`
+	Forever     bool   `json:"forever"`
+	Expire      int64  `json:"expire"`
+	SpaceTotal  int64  `json:"spaceTotal"`
+	SpaceUse    int64  `json:"spaceUse"`
+	SpaceRemain int64  `json:"spaceRemain"`
+}
+
+func pickMap(m map[string]any, keys ...string) any {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func anyInt64(v any) int64 {
+	switch t := v.(type) {
+	case float64:
+		return int64(t)
+	case json.Number:
+		n, _ := t.Int64()
+		return n
+	case string:
+		n, _ := strconv.ParseFloat(strings.TrimSpace(t), 64)
+		return int64(n)
+	}
+	return 0
+}
+
+func anyString(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case float64:
+		return strconv.FormatInt(int64(t), 10)
+	}
+	return ""
+}
+
+// Account fetches user profile + space usage.
+func (c *Client) Account(ctx context.Context) (*AccountInfo, error) {
+	if !c.HasCredential() {
+		return nil, errors.New("尚未配置 115 Cookie")
+	}
+	info := &AccountInfo{}
+	// Profile
+	body, err := c.do(ctx, http.MethodGet, "https://my.115.com/?ct=ajax&ac=nav", nil, nil, map[string]string{
+		"Referer": "https://115.com/",
+	}, true)
+	if err != nil {
+		return nil, err
+	}
+	var nav struct {
+		basicResp
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(body, &nav); err != nil || nav.Data == nil {
+		return nil, errors.New("获取 115 用户信息失败，Cookie 可能已失效")
+	}
+	if err := nav.err(); err != nil {
+		return nil, fmt.Errorf("Cookie 可能已失效: %w", err)
+	}
+	d := nav.Data
+	info.UserID = anyInt64(pickMap(d, "user_id", "userid"))
+	info.UserName = anyString(pickMap(d, "user_name", "username"))
+	info.Face = anyString(pickMap(d, "face", "avatar"))
+	info.VIP = int(anyInt64(pickMap(d, "vip", "vip_level")))
+	if f := anyInt64(pickMap(d, "forever", "is_forever_vip")); f != 0 {
+		info.Forever = true
+	}
+	info.Expire = anyInt64(pickMap(d, "expire", "vip_expire", "vip_end"))
+	// Some responses nest vip info.
+	if v, ok := d["vip_info"].(map[string]any); ok {
+		if info.VIP == 0 {
+			info.VIP = int(anyInt64(pickMap(v, "level", "vip")))
+		}
+		if info.Expire == 0 {
+			info.Expire = anyInt64(pickMap(v, "expire", "end"))
+		}
+		if f := anyInt64(pickMap(v, "forever")); f != 0 {
+			info.Forever = true
+		}
+	}
+	if sp, ok := d["space_info"].(map[string]any); ok {
+		info.SpaceTotal, info.SpaceUse, info.SpaceRemain = parseSpace(sp)
+	}
+	// Space info (more reliable endpoint)
+	if body, err := c.do(ctx, http.MethodGet, "https://webapi.115.com/files/index_info", nil, nil, nil, true); err == nil {
+		var r struct {
+			basicResp
+			Data struct {
+				SpaceInfo map[string]any `json:"space_info"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(body, &r) == nil && r.Data.SpaceInfo != nil {
+			info.SpaceTotal, info.SpaceUse, info.SpaceRemain = parseSpace(r.Data.SpaceInfo)
+		}
+	}
+	// VIP info (fallback for expiry)
+	if info.Expire == 0 && !info.Forever {
+		if body, err := c.do(ctx, http.MethodGet, "https://vip.115.com/?ct=userinfo&ac=get_userinfo", nil, nil, nil, true); err == nil {
+			var r map[string]any
+			if json.Unmarshal(body, &r) == nil {
+				if dd, ok := r["data"].(map[string]any); ok {
+					if info.VIP == 0 {
+						info.VIP = int(anyInt64(pickMap(dd, "level", "vip")))
+					}
+					info.Expire = anyInt64(pickMap(dd, "expire", "end", "vip_end"))
+					if anyInt64(pickMap(dd, "forever", "is_forever")) != 0 {
+						info.Forever = true
+					}
+				}
+			}
+		}
+	}
+	return info, nil
+}
+
+func parseSpace(sp map[string]any) (total, use, remain int64) {
+	parse := func(k string) int64 {
+		if v, ok := sp[k].(map[string]any); ok {
+			return anyInt64(pickMap(v, "size"))
+		}
+		return 0
+	}
+	total = parse("all_total")
+	use = parse("all_use")
+	remain = parse("all_remain")
+	if total == 0 && use == 0 && remain == 0 {
+		total = anyInt64(pickMap(sp, "all_total"))
+		use = anyInt64(pickMap(sp, "all_use"))
+		remain = anyInt64(pickMap(sp, "all_remain"))
+	}
+	return
+}
+
+// ---------- Files ----------
+
+// FileEntry is one item from the 115 file list.
+type FileEntry struct {
+	FID      string `json:"fid"`
+	CID      string `json:"cid"`
+	Name     string `json:"n"`
+	PickCode string `json:"pc"`
+	Size     int64  `json:"s"`
+	Ico      string `json:"ico"`
+	IsDir    bool   `json:"-"`
+}
+
+// ListDir lists a folder in the user's pan.
+func (c *Client) ListDir(ctx context.Context, cid string) ([]FileEntry, error) {
+	if cid == "" {
+		cid = "0"
+	}
+	var out []FileEntry
+	for offset := 0; offset < 2000; offset += 100 {
+		q := url.Values{}
+		q.Set("aid", "1")
+		q.Set("cid", cid)
+		q.Set("o", "file_name")
+		q.Set("asc", "1")
+		q.Set("offset", strconv.Itoa(offset))
+		q.Set("limit", "100")
+		q.Set("show_dir", "1")
+		q.Set("snap", "0")
+		q.Set("natsort", "0")
+		q.Set("record_open_time", "1")
+		q.Set("format", "json")
+		q.Set("type", "0")
+		q.Set("star", "0")
+		q.Set("source", "0")
+		q.Set("isshare", "0")
+		body, err := c.do(ctx, http.MethodGet, "https://webapi.115.com/files", q, nil, map[string]string{
+			"Referer": "https://115.com/",
+		}, true)
+		if err != nil {
+			return nil, err
+		}
+		var r struct {
+			basicResp
+			Data []FileEntry `json:"data"`
+			Path []struct {
+				CID  flexStr `json:"cid"`
+				Name string  `json:"name"`
+			} `json:"path"`
+		}
+		if err := json.Unmarshal(body, &r); err != nil {
+			return nil, err
+		}
+		if err := r.err(); err != nil {
+			return nil, err
+		}
+		for i := range r.Data {
+			e := r.Data[i]
+			// Files carry fid; folders only carry cid.
+			e.IsDir = e.FID == "" || (e.Ico != "" && strings.HasPrefix(e.Ico, "folder") && e.PickCode == "")
+			if e.CID == "" {
+				e.CID = cid
+			}
+			out = append(out, e)
+		}
+		if len(r.Data) < 100 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// Mkdir creates a folder under parent and returns its cid.
+func (c *Client) Mkdir(ctx context.Context, parentCID, name string) (string, error) {
+	if parentCID == "" {
+		parentCID = "0"
+	}
+	form := url.Values{"cname": {name}, "pid": {parentCID}}
+	body, err := c.do(ctx, http.MethodPost, "https://webapi.115.com/files/add", nil, form, map[string]string{
+		"Referer": "https://115.com/",
+	}, true)
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		basicResp
+		CID  flexStr `json:"cid"`
+		Data struct {
+			CID flexStr `json:"cid"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return "", err
+	}
+	if err := r.err(); err != nil {
+		return "", err
+	}
+	cid := string(r.CID)
+	if cid == "" {
+		cid = string(r.Data.CID)
+	}
+	if cid == "" {
+		return "", errors.New("创建文件夹失败: 未返回 cid")
+	}
+	return cid, nil
+}
+
+// FindChildFolder finds a direct child folder by name.
+func (c *Client) FindChildFolder(ctx context.Context, parentCID, name string) (string, error) {
+	entries, err := c.ListDir(ctx, parentCID)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		if e.IsDir && e.Name == name {
+			return e.CID, nil
+		}
+	}
+	return "", nil
+}
+
+// EnsureFolder returns cid of parent/name, creating it when missing.
+func (c *Client) EnsureFolder(ctx context.Context, parentCID, name string) (string, error) {
+	cid, err := c.FindChildFolder(ctx, parentCID, name)
+	if err != nil {
+		return "", err
+	}
+	if cid != "" {
+		return cid, nil
+	}
+	return c.Mkdir(ctx, parentCID, name)
+}
+
+// ---------- Share ----------
+
+// ShareItem is one entry in a share snapshot.
+type ShareItem struct {
+	FID    string  `json:"fid"`
+	CID    string  `json:"cid"`
+	Name   string  `json:"n"`
+	Size   flexInt `json:"s"`
+	Ico    string  `json:"ico"`
+	IsFile int     `json:"fc"` // 0 = folder, >0 = file
+	IsDir  bool    `json:"-"`
+	IsVideo bool   `json:"-"`
+}
+
+// ShareSnap is the parsed share snapshot.
+type ShareSnap struct {
+	ShareTitle string
+	ShareState int
+	TotalSize  int64
+	Items      []ShareItem
+}
+
+// ShareCodeFromURL extracts the share code and password from a 115 share link.
+func ParseShareLink(link, code string) (shareCode, receiveCode string) {
+	link = strings.TrimSpace(link)
+	receiveCode = strings.TrimSpace(code)
+	// Extract /s/<share_code>
+	if i := strings.Index(link, "/s/"); i >= 0 {
+		rest := link[i+3:]
+		for j := 0; j < len(rest); j++ {
+			ch := rest[j]
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+				continue
+			}
+			rest = rest[:j]
+			break
+		}
+		// strip trailing chars not part of code
+		shareCode = rest
+	}
+	if shareCode == "" {
+		// Raw code like "sw8k3xxxx-abcde" or "sw8k3xxxx"
+		parts := strings.Fields(link)
+		if len(parts) > 0 {
+			shareCode = strings.TrimSpace(parts[0])
+		}
+	}
+	if receiveCode == "" {
+		if u, err := url.Parse(link); err == nil {
+			q := u.Query()
+			for _, k := range []string{"password", "pwd", "receive_code"} {
+				if v := q.Get(k); v != "" {
+					receiveCode = v
+					break
+				}
+			}
+		}
+		if receiveCode == "" {
+			// inline pattern: /s/code-pwd or 分享码带短横线
+			if i := strings.Index(link, "密码"); i >= 0 {
+				s := strings.TrimSpace(link[i+len("密码"):])
+				if len(s) > 4 {
+					s = s[:4]
+				}
+				receiveCode = s
+			}
+		}
+	}
+	// 115 share codes sometimes embed the password after a dash: code-pwd
+	if shareCode != "" && receiveCode == "" {
+		if idx := strings.Index(shareCode, "-"); idx > 0 && idx < len(shareCode)-1 {
+			receiveCode = shareCode[idx+1:]
+			shareCode = shareCode[:idx]
+		}
+	}
+	return shareCode, receiveCode
+}
+
+// ShareSnap fetches the root listing of a share.
+func (c *Client) ShareSnap(ctx context.Context, shareCode, receiveCode string) (*ShareSnap, error) {
+	return c.ShareSnapDir(ctx, shareCode, receiveCode, "")
+}
+
+// ShareSnapDir fetches a directory inside a share.
+func (c *Client) ShareSnapDir(ctx context.Context, shareCode, receiveCode, dirCID string) (*ShareSnap, error) {
+	if shareCode == "" {
+		return nil, errors.New("分享码为空")
+	}
+	q := url.Values{}
+	q.Set("share_code", shareCode)
+	q.Set("receive_code", receiveCode)
+	q.Set("cid", dirCID)
+	q.Set("offset", "0")
+	q.Set("limit", "200")
+	q.Set("asc", "0")
+	q.Set("format", "json")
+	headers := map[string]string{
+		"Referer": fmt.Sprintf("https://115cdn.com/s/%s?password=%s&", shareCode, receiveCode),
+	}
+	body, err := c.do(ctx, http.MethodGet, "https://115cdn.com/webapi/share/snap", q, nil, headers, true)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		basicResp
+		Data struct {
+			Shareinfo struct {
+				ShareTitle string  `json:"share_title"`
+				ShareState flexInt `json:"share_state"`
+				FileSize   flexInt `json:"file_size"`
+				ReceiveCode string `json:"receive_code"`
+			} `json:"shareinfo"`
+			ShareState flexInt      `json:"share_state"`
+			List       []ShareItem  `json:"list"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return nil, err
+	}
+	if err := r.err(); err != nil {
+		return nil, err
+	}
+	snap := &ShareSnap{
+		ShareTitle: r.Data.Shareinfo.ShareTitle,
+		ShareState: int(r.Data.Shareinfo.ShareState),
+		TotalSize:  int64(r.Data.Shareinfo.FileSize),
+	}
+	for i := range r.Data.List {
+		it := r.Data.List[i]
+		it.IsDir = it.IsFile == 0 && it.FID == ""
+		// In 115 share snapshots directories carry fid "0" (or empty) and a cid.
+		if it.FID == "" || it.FID == "0" {
+			it.IsDir = true
+		}
+		snap.Items = append(snap.Items, it)
+	}
+	return snap, nil
+}
+
+// ShareReceive saves the given share items into the user's folder cid.
+func (c *Client) ShareReceive(ctx context.Context, shareCode, receiveCode string, fileIDs []string, cid string) error {
+	if cid == "" {
+		cid = "0"
+	}
+	// Split into batches of 100 ids to stay safe.
+	for start := 0; start < len(fileIDs); start += 100 {
+		end := start + 100
+		if end > len(fileIDs) {
+			end = len(fileIDs)
+		}
+		form := url.Values{}
+		form.Set("share_code", shareCode)
+		form.Set("receive_code", receiveCode)
+		form.Set("file_id", strings.Join(fileIDs[start:end], ","))
+		form.Set("cid", cid)
+		form.Set("is_check", "0")
+		body, err := c.do(ctx, http.MethodPost, "https://webapi.115.com/share/receive", nil, form, map[string]string{
+			"Referer":          "https://115.com/",
+			"X-Requested-With": "XMLHttpRequest",
+		}, true)
+		if err != nil {
+			return err
+		}
+		var r basicResp
+		if err := json.Unmarshal(body, &r); err != nil {
+			return fmt.Errorf("转存响应解析失败: %w", err)
+		}
+		if err := r.err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---------- Download ----------
+
+// DownloadInfo is a resolved CDN URL for a file.
+type DownloadInfo struct {
+	FileName string
+	FileSize int64
+	URL      string
+}
+
+// DownURL resolves the CDN download URL of a file by pickcode using the
+// encrypted app API.
+func (c *Client) DownURL(ctx context.Context, pickCode string) (*DownloadInfo, error) {
+	if pickCode == "" {
+		return nil, errors.New("pickcode 为空")
+	}
+	key := GenerateKey()
+	params, _ := json.Marshal(map[string]string{"pickcode": pickCode})
+	form := url.Values{"data": {M115Encode(params, key)}}
+	q := url.Values{"t": {strconv.FormatInt(time.Now().UnixMilli(), 10)}}
+	body, err := c.do(ctx, http.MethodPost, "https://proapi.115.com/app/chrome/downurl", q, form, map[string]string{
+		"Referer": "https://115.com/",
+	}, true)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		basicResp
+		Encoded string `json:"data"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return nil, fmt.Errorf("下载链接响应异常: %w", err)
+	}
+	if err := r.err(); err != nil {
+		return nil, err
+	}
+	if r.Encoded == "" {
+		return nil, errors.New("下载链接为空")
+	}
+	plain, err := M115Decode(r.Encoded, key)
+	if err != nil {
+		return nil, fmt.Errorf("下载链接解密失败: %w", err)
+	}
+	plain = bytes.TrimSpace(plain)
+	var m map[string]struct {
+		FileName string  `json:"file_name"`
+		FileSize flexInt `json:"file_size"`
+		PickCode string  `json:"pick_code"`
+		URL      any     `json:"url"`
+	}
+	if err := json.Unmarshal(plain, &m); err != nil {
+		return nil, fmt.Errorf("下载链接数据异常: %w", err)
+	}
+	for _, v := range m {
+		var link string
+		switch u := v.URL.(type) {
+		case map[string]any:
+			link = anyString(u["url"])
+		case string:
+			link = u
+		}
+		if link == "" {
+			continue
+		}
+		// Old format returned a URL string; new format returns {url: ...}.
+		if strings.HasPrefix(link, "{") {
+			var inner struct {
+				URL string `json:"url"`
+			}
+			if json.Unmarshal([]byte(link), &inner) == nil && inner.URL != "" {
+				link = inner.URL
+			}
+		}
+		return &DownloadInfo{FileName: v.FileName, FileSize: int64(v.FileSize), URL: link}, nil
+	}
+	return nil, errors.New("未解析到下载地址")
+}

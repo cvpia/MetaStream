@@ -1,0 +1,320 @@
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// UI holds appearance preferences.
+type UI struct {
+	Theme  string `json:"theme"`  // dark | light | system
+	Accent string `json:"accent"` // #rrggbb
+}
+
+// TMDB holds TMDB API + proxy configuration. All TMDB traffic goes through Proxy.
+type TMDB struct {
+	APIKey      string `json:"apiKey"`
+	AccessToken string `json:"accessToken"`
+	Proxy       string `json:"proxy"`
+	APIBase     string `json:"apiBase"`
+	ImageBase   string `json:"imageBase"`
+	Language    string `json:"language"`
+}
+
+// JYing holds jying.top personal API configuration.
+type JYing struct {
+	BaseURL string `json:"baseUrl"`
+	APIKey  string `json:"apiKey"`
+}
+
+// Account115 is the 115 account snapshot shown in settings. Phone numbers are
+// deliberately never stored or exposed.
+type Account115 struct {
+	UserID      int64     `json:"userId,string"`
+	UserName    string    `json:"userName"`
+	Face        string    `json:"face"`
+	VIP         int       `json:"vip"`
+	Forever     bool      `json:"forever"`
+	Expire      int64     `json:"expire"` // unix seconds
+	SpaceTotal  int64     `json:"spaceTotal"`
+	SpaceUse    int64     `json:"spaceUse"`
+	SpaceRemain int64     `json:"spaceRemain"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// Pan115 stores the login credential.
+type Pan115 struct {
+	Cookie  string      `json:"cookie"`
+	Account *Account115 `json:"account,omitempty"`
+}
+
+// GPU describes a detected graphics adapter.
+type GPU struct {
+	Name   string `json:"name"`
+	Vendor string `json:"vendor"`
+	Kind   string `json:"kind"` // 核显 | 独显
+	VRAM   int64  `json:"vram"`
+	Driver string `json:"driver,omitempty"`
+}
+
+// HWCache is the cached result of hardware acceleration detection.
+type HWCache struct {
+	CheckedAt     time.Time       `json:"checkedAt"`
+	FFmpegPath    string          `json:"ffmpegPath"`
+	FFmpegVersion string          `json:"ffmpegVersion"`
+	FFmpegOK      bool            `json:"ffmpegOk"`
+	GPUs          []GPU           `json:"gpus"`
+	Encoders      map[string]bool `json:"encoders"` // nvenc,qsv,amf,videotoolbox,software(hevc too)
+	EncodersHEVC  map[string]bool `json:"encodersHevc"`
+	HWAccels      []string        `json:"hwaccels"`
+	Recommended   string          `json:"recommended"`
+	Message       string          `json:"message,omitempty"`
+}
+
+// Play holds playback / transcoding configuration.
+type Play struct {
+	FFmpeg    string   `json:"ffmpeg"`
+	FFprobe   string   `json:"ffprobe"`
+	Encoder   string   `json:"encoder"` // auto|nvenc|qsv|amf|videotoolbox|software
+	Quality   string   `json:"quality"` // original|1080|720|480
+	STRMDir   string   `json:"strmDir"`
+	CacheDir  string   `json:"cacheDir"`
+	PublicURL string   `json:"publicUrl"`
+	HWCache   *HWCache `json:"hwCache,omitempty"`
+}
+
+// Config is the persisted application configuration.
+type Config struct {
+	Listen string  `json:"listen"`
+	UI     UI      `json:"ui"`
+	TMDB   TMDB    `json:"tmdb"`
+	JYing  JYing   `json:"jying"`
+	Pan115 Pan115  `json:"pan115"`
+	Play   Play    `json:"play"`
+	Mount  string  `json:"mount"`          // folder created in the user's 115 root
+	MountCID string `json:"mountCid,omitempty"`
+}
+
+// LibItem is a transferred video file available for playback.
+type LibItem struct {
+	ID         string    `json:"id"` // 115 fid
+	PickCode   string    `json:"pickCode"`
+	FileName   string    `json:"fileName"`
+	Size       int64     `json:"size"`
+	Title      string    `json:"title"`
+	MediaType  string    `json:"mediaType"`
+	TMDBID     int       `json:"tmdbId,omitempty"`
+	Season     int       `json:"season,omitempty"`
+	Episode    int       `json:"episode,omitempty"`
+	Poster     string    `json:"poster,omitempty"`
+	Backdrop   string    `json:"backdrop,omitempty"`
+	ShareLink  string    `json:"shareLink,omitempty"`
+	ResourceID int       `json:"resourceId,omitempty"`
+	SourceName string    `json:"sourceName,omitempty"`
+	CID        string    `json:"cid,omitempty"`
+	STRMPath   string    `json:"strmPath,omitempty"`
+	AddedAt    time.Time `json:"addedAt"`
+	LastPlayed time.Time `json:"lastPlayed,omitempty"`
+	PlayPos    float64   `json:"playPos,omitempty"`
+	Duration   float64   `json:"duration,omitempty"`
+}
+
+// Data is everything persisted to disk.
+type Data struct {
+	Config  Config    `json:"config"`
+	Library []LibItem `json:"library"`
+}
+
+func defaultConfig() Config {
+	return Config{
+		Listen: ":8080",
+		UI:     UI{Theme: "dark", Accent: "#00c8a0"},
+		TMDB: TMDB{
+			APIBase:   "https://api.themoviedb.org/3",
+			ImageBase: "https://image.tmdb.org/t/p",
+			Language:  "zh-CN",
+		},
+		JYing: JYing{BaseURL: "https://www.jying.top"},
+		Play: Play{
+			Encoder:  "auto",
+			Quality:  "1080",
+			STRMDir:  "./data/strm",
+			CacheDir: "./data/cache",
+		},
+		Mount: "MetaStream",
+	}
+}
+
+// Store is a JSON-file backed store safe for concurrent use.
+type Store struct {
+	mu   sync.RWMutex
+	path string
+	data Data
+}
+
+// Open loads the store from path, creating it with defaults when missing.
+func Open(path string) (*Store, error) {
+	s := &Store{path: path, data: Data{Config: defaultConfig()}}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s, s.saveLocked()
+		}
+		return nil, err
+	}
+	if len(b) > 0 {
+		if err := json.Unmarshal(b, &s.data); err != nil {
+			return nil, err
+		}
+	}
+	s.fillDefaults()
+	return s, nil
+}
+
+func (s *Store) fillDefaults() {
+	d := defaultConfig()
+	c := &s.data.Config
+	if c.Listen == "" {
+		c.Listen = d.Listen
+	}
+	if c.UI.Theme == "" {
+		c.UI.Theme = d.UI.Theme
+	}
+	if c.UI.Accent == "" {
+		c.UI.Accent = d.UI.Accent
+	}
+	if c.TMDB.APIBase == "" {
+		c.TMDB.APIBase = d.TMDB.APIBase
+	}
+	if c.TMDB.ImageBase == "" {
+		c.TMDB.ImageBase = d.TMDB.ImageBase
+	}
+	if c.TMDB.Language == "" {
+		c.TMDB.Language = d.TMDB.Language
+	}
+	if c.JYing.BaseURL == "" {
+		c.JYing.BaseURL = d.JYing.BaseURL
+	}
+	if c.Play.Encoder == "" {
+		c.Play.Encoder = d.Play.Encoder
+	}
+	if c.Play.Quality == "" {
+		c.Play.Quality = d.Play.Quality
+	}
+	if c.Play.STRMDir == "" {
+		c.Play.STRMDir = d.Play.STRMDir
+	}
+	if c.Play.CacheDir == "" {
+		c.Play.CacheDir = d.Play.CacheDir
+	}
+	if c.Mount == "" {
+		c.Mount = d.Mount
+	}
+	if s.data.Library == nil {
+		s.data.Library = []LibItem{}
+	}
+}
+
+func (s *Store) saveLocked() error {
+	b, err := json.MarshalIndent(s.data, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}
+
+// Snapshot returns a deep copy of the current data.
+func (s *Store) Snapshot() Data {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	b, _ := json.Marshal(s.data)
+	var out Data
+	_ = json.Unmarshal(b, &out)
+	if out.Library == nil {
+		out.Library = []LibItem{}
+	}
+	return out
+}
+
+// Update mutates data under a write lock and persists it.
+func (s *Store) Update(fn func(d *Data)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(&s.data)
+	s.fillDefaultsLocked()
+	return s.saveLocked()
+}
+
+func (s *Store) fillDefaultsLocked() {
+	saved := s.data.Config
+	tmp := &Store{data: Data{Config: saved}}
+	tmp.fillDefaults()
+	// fillDefaults on tmp normalizes defaults while preserving values.
+	s.data.Config = tmp.data.Config
+}
+
+// UpsertLibrary inserts or updates items keyed by ID.
+func (s *Store) UpsertLibrary(items ...LibItem) error {
+	return s.Update(func(d *Data) {
+		for _, it := range items {
+			found := false
+			for i := range d.Library {
+				if d.Library[i].ID == it.ID {
+					// preserve play history fields
+					it.LastPlayed = d.Library[i].LastPlayed
+					it.PlayPos = d.Library[i].PlayPos
+					it.Duration = d.Library[i].Duration
+					d.Library[i] = it
+					found = true
+					break
+				}
+			}
+			if !found {
+				d.Library = append([]LibItem{it}, d.Library...)
+			}
+		}
+	})
+}
+
+// UpdateItem mutates one library item.
+func (s *Store) UpdateItem(id string, fn func(*LibItem)) error {
+	return s.Update(func(d *Data) {
+		for i := range d.Library {
+			if d.Library[i].ID == id {
+				fn(&d.Library[i])
+				return
+			}
+		}
+	})
+}
+
+// RemoveItem deletes a library item.
+func (s *Store) RemoveItem(id string) error {
+	return s.Update(func(d *Data) {
+		out := d.Library[:0]
+		for _, it := range d.Library {
+			if it.ID != id {
+				out = append(out, it)
+			}
+		}
+		d.Library = out
+	})
+}
+
+// Save persists current data.
+func (s *Store) Save() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked()
+}

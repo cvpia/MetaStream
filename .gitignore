@@ -1,0 +1,8 @@
+# build artifacts
+/meta.exe
+/meta.exe~
+/meta
+
+# runtime data (config, strm, cache, iso, logs)
+/data/
+*.log

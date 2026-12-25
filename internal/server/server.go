@@ -1,0 +1,179 @@
+package server
+
+import (
+	"encoding/json"
+	"io/fs"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"meta/internal/media"
+	"meta/internal/pan115"
+	"meta/internal/store"
+	"meta/web"
+)
+
+// Version is the application version.
+const Version = "0.1.0-mvp"
+
+// Server wires all HTTP handlers.
+type Server struct {
+	st   *store.Store
+	mux  *http.ServeMux
+	qrMu sync.Mutex
+	qr   map[string]*pan115.QRSession
+
+	probeMu    sync.Mutex
+	probes     map[string]*probeEntry
+	downMu     sync.Mutex
+	downs      map[string]*downEntry
+	hwMu       sync.Mutex
+	isoMu      sync.Mutex
+	isos       map[string]*isoJob
+	hwRunning  bool
+}
+
+type probeEntry struct {
+	probe   *media.ProbeInfo
+	at      time.Time
+	mode    string
+	reason  string
+	itemKey string
+}
+
+type downEntry struct {
+	url       string
+	expiresAt time.Time
+}
+
+// New builds the server.
+func New(st *store.Store) *Server {
+	s := &Server{
+		st:     st,
+		mux:    http.NewServeMux(),
+		qr:     map[string]*pan115.QRSession{},
+		probes: map[string]*probeEntry{},
+		downs:  map[string]*downEntry{},
+		isos:   map[string]*isoJob{},
+	}
+	s.routes()
+	// Warm up hardware detection in the background.
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		s.ensureHW(false)
+	}()
+	return s
+}
+
+// Handler returns the root handler.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		defer func() {
+			if r.URL.Path != "/api/bootstrap" && !strings.HasPrefix(r.URL.Path, "/api/img") {
+				log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+			}
+		}()
+		// Allow LAN access from other origins during MVP.
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Range")
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
+	s.mux.HandleFunc("GET /api/meta", s.handleMeta)
+	s.mux.HandleFunc("POST /api/settings/ui", s.handleSaveUI)
+	s.mux.HandleFunc("POST /api/settings/tmdb", s.handleSaveTMDB)
+	s.mux.HandleFunc("POST /api/settings/jying", s.handleSaveJYing)
+	s.mux.HandleFunc("POST /api/settings/play", s.handleSavePlay)
+	s.mux.HandleFunc("POST /api/settings/pan115", s.handleSavePanCookie)
+	s.mux.HandleFunc("POST /api/tmdb/ping", s.handleTMDBPing)
+	s.mux.HandleFunc("POST /api/jying/ping", s.handleJYingPing)
+	s.mux.HandleFunc("GET /api/hwaccel", s.handleHW)
+	s.mux.HandleFunc("POST /api/hwaccel/refresh", s.handleHWRefresh)
+
+	s.mux.HandleFunc("POST /api/115/qrcode/start", s.handleQRStart)
+	s.mux.HandleFunc("GET /api/115/qrcode/image", s.handleQRImage)
+	s.mux.HandleFunc("GET /api/115/qrcode/status", s.handleQRStatus)
+	s.mux.HandleFunc("GET /api/115/account", s.handleAccount)
+	s.mux.HandleFunc("POST /api/115/logout", s.handleLogout)
+
+	s.mux.HandleFunc("GET /api/discover", s.handleDiscover)
+	s.mux.HandleFunc("GET /api/detail", s.handleDetail)
+	s.mux.HandleFunc("GET /api/search", s.handleSearch)
+	s.mux.HandleFunc("GET /api/img", s.handleImage)
+
+	s.mux.HandleFunc("GET /api/jying/movies", s.handleJYingMovies)
+	s.mux.HandleFunc("GET /api/jying/movie/{id}", s.handleJYingMovie)
+	s.mux.HandleFunc("POST /api/resources/find", s.handleFindResources)
+	s.mux.HandleFunc("POST /api/transfer", s.handleTransfer)
+
+	s.mux.HandleFunc("GET /api/library", s.handleLibrary)
+	s.mux.HandleFunc("DELETE /api/library/{id}", s.handleLibraryDelete)
+	s.mux.HandleFunc("POST /api/library/{id}/progress", s.handleProgress)
+	s.mux.HandleFunc("POST /api/library/{id}/strm", s.handleMakeSTRM)
+
+	s.mux.HandleFunc("GET /api/play/{id}/info", s.handlePlayInfo)
+	s.mux.HandleFunc("GET /api/play/{id}/direct", s.handlePlayDirect)
+	s.mux.HandleFunc("GET /api/play/{id}/proxy", s.handlePlayProxy)
+	s.mux.HandleFunc("GET /api/play/{id}/stream", s.handlePlayStream)
+
+	// Static SPA
+	sub, err := fs.Sub(web.Files, ".")
+	if err != nil {
+		panic(err)
+	}
+	fileServer := http.FileServer(http.FS(sub))
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeErr(w, http.StatusNotFound, "接口不存在")
+			return
+		}
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		if p == "" {
+			p = "index.html"
+		}
+		if f, err := sub.Open(p); err == nil {
+			_ = f.Close()
+			if p == "index.html" {
+				w.Header().Set("Cache-Control", "no-cache")
+			}
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		// SPA fallback
+		index, _ := fs.ReadFile(sub, "index.html")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(index)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func decodeBody(r *http.Request, out any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	return dec.Decode(out)
+}
+
+func (s *Server) cfg() store.Config {
+	return s.st.Snapshot().Config
+}
