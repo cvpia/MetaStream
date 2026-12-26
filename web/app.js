@@ -19,6 +19,8 @@
     search: S('<circle cx="11" cy="11" r="7.5"/><path d="M21 21l-4.3-4.3"/>'),
     star: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.6l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.5l-5.9 3.1 1.2-6.5L2.5 9.5l6.6-.9z" fill="currentColor"/></svg>',
     play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5l13 7.5-13 7.5z" fill="currentColor"/></svg>',
+    pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4.5" width="4" height="15" rx="1" fill="currentColor"/><rect x="14" y="4.5" width="4" height="15" rx="1" fill="currentColor"/></svg>',
+    fullscreen: S('<path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/>'),
     x: S('<path d="M6 6l12 12M18 6L6 18"/>'),
     check: S('<path d="M4.5 12.5l5 5 10-11"/>'),
     refresh: S('<path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/>'),
@@ -814,11 +816,25 @@
     view.innerHTML = `<div class="player-wrap"><div class="skeleton" style="height:440px;border-radius:16px"></div></div>`;
     let info = null, video = null, quality = (S.boot.play && S.boot.play.quality) || '1080';
     let streamKind = '', timers = [], encOverride = '';
+    let totalDuration = 0, seekBase = 0, dragging = false;
     const clearTimers = () => { timers.forEach((t) => clearInterval(t)); timers = []; };
+    // Fragmented MP4 piped to the browser reports duration=0 and cannot seek
+    // beyond buffered data, so we track the real duration from ffprobe and the
+    // offset of the current stream (-ss) ourselves.
+    const displayTime = () => (streamKind === 'stream' ? seekBase : 0) + (video ? (video.currentTime || 0) : 0);
+    const updateControls = () => {
+      const seek = $('#pSeek'), label = $('#pTime'), btn = $('#pToggle');
+      if (!video || !seek || !label) return;
+      const pos = Math.min(displayTime(), totalDuration || Infinity);
+      if (!dragging) seek.value = String(Math.floor(pos));
+      seek.style.setProperty('--pct', (totalDuration > 0 ? Math.min(100, (pos / totalDuration) * 100) : 0) + '%');
+      label.textContent = fmtTime(pos) + ' / ' + (totalDuration > 0 ? fmtTime(totalDuration) : '--:--');
+      if (btn) btn.innerHTML = video.paused ? ICON.play : ICON.pause;
+    };
     const saveProgress = (beacon) => {
       if (!video || !info) return;
-      const pos = Math.floor(video.currentTime || 0);
-      const dur = Math.floor((isFinite(video.duration) ? video.duration : info.duration) || 0);
+      const pos = Math.floor(displayTime());
+      const dur = Math.floor(totalDuration || info.duration || 0);
       if (pos < 1 && !info.position) return;
       const payload = JSON.stringify({ pos, duration: dur });
       if (beacon && navigator.sendBeacon) {
@@ -838,6 +854,7 @@
     let tries = 0;
     async function loadInfo() {
       info = await api(`/api/play/${encodeURIComponent(id)}/info`);
+      totalDuration = Number(info.duration) || 0;
       render();
     }
     function overlayHTML(kind, title, desc, extra = '') {
@@ -862,9 +879,15 @@
           ${m !== 'direct' ? `<span class="badge blue">${esc(info.encoderLabel || ENC_LABEL[info.encoder] || info.encoder)}</span>` : `<span class="badge ok">115 CDN 302</span>`}
           ${info.iso ? '<span class="badge warn">ISO</span>' : ''}
         </div>
-        <div class="player-stage">
-          <video id="video" controls playsinline preload="metadata"></video>
+        <div class="player-stage" id="pStage">
+          <video id="video" playsinline preload="metadata"></video>
           <div class="player-overlay" id="overlay"></div>
+          <div class="player-controls">
+            <button class="pc-btn" id="pToggle" title="播放 / 暂停">${ICON.play}</button>
+            <input type="range" id="pSeek" min="0" max="${Math.max(1, Math.floor(totalDuration))}" step="1" value="0" aria-label="播放进度">
+            <span class="pc-time" id="pTime">00:00 / ${totalDuration > 0 ? fmtTime(totalDuration) : '--:--'}</span>
+            <button class="pc-btn" id="pFull" title="全屏">${ICON.fullscreen}</button>
+          </div>
         </div>
         <div class="player-bar">
           <button class="btn sm" id="pRestart">${ICON.refresh} 从头播放</button>
@@ -884,54 +907,107 @@
         </div>
       </div>`;
       video = $('#video');
+      const seek = $('#pSeek');
       $('#pBack').addEventListener('click', () => (history.length > 1 ? history.back() : go('library')));
-      $('#pRestart').addEventListener('click', () => { encOverride = ''; startPlayback(0); });
-      $('#pQuality').addEventListener('change', (e) => { quality = e.target.value; toast('画质已切换为 ' + QLABEL[quality] + '，重新起播', 'info', 2000); startPlayback(0); });
+      $('#pRestart').addEventListener('click', () => { encOverride = ''; seekTo(0); });
+      $('#pQuality').addEventListener('change', (e) => {
+        quality = e.target.value;
+        const at = Math.floor(displayTime());
+        toast('画质已切换为 ' + QLABEL[quality] + '，从 ' + fmtTime(at) + ' 继续', 'info', 2000);
+        startPlayback(at);
+      });
       $('#pCopy').addEventListener('click', () => {
         const u = streamKind === 'direct' || (streamKind === '' && info.mode === 'direct')
           ? location.origin + info.directUrl
-          : location.origin + info.streamUrl + '?t=0&q=' + quality + '&mode=' + (info.mode === 'direct' ? 'remux' : info.mode);
+          : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (info.mode === 'direct' ? 'remux' : info.mode);
         copyText(u, '播放地址已复制');
       });
-      video.addEventListener('loadeddata', () => { if (streamKind !== 'stream') setOverlay(''); });
-      video.addEventListener('canplay', () => { if (streamKind !== 'stream') setOverlay(''); });
-      video.addEventListener('playing', () => setOverlay(''));
+      $('#pToggle').addEventListener('click', () => {
+        if (!video.src) { startPlayback(0); return; }
+        if (video.paused) video.play().catch(() => {}); else video.pause();
+      });
+      $('#pFull').addEventListener('click', () => {
+        const st = $('#pStage');
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        else if (st && st.requestFullscreen) st.requestFullscreen().catch(() => {});
+      });
+      seek.addEventListener('input', () => {
+        dragging = true;
+        $('#pTime').textContent = fmtTime(Number(seek.value)) + ' / ' + (totalDuration > 0 ? fmtTime(totalDuration) : '--:--');
+        seek.style.setProperty('--pct', (totalDuration > 0 ? (Number(seek.value) / totalDuration) * 100 : 0) + '%');
+      });
+      seek.addEventListener('change', () => {
+        dragging = false;
+        seekTo(Number(seek.value));
+      });
+      const onKey = (e) => {
+        if (e.target && /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+        if (e.code === 'Space') { e.preventDefault(); $('#pToggle').click(); }
+        else if (e.code === 'ArrowRight') { e.preventDefault(); seekTo(Math.min(totalDuration || Infinity, displayTime() + 10)); }
+        else if (e.code === 'ArrowLeft') { e.preventDefault(); seekTo(Math.max(0, displayTime() - 10)); }
+      };
+      window.addEventListener('keydown', onKey);
+      onLeave(() => window.removeEventListener('keydown', onKey));
+      video.addEventListener('loadeddata', () => { if (streamKind !== 'stream') setOverlay(''); updateControls(); });
+      video.addEventListener('canplay', () => { if (streamKind !== 'stream') setOverlay(''); updateControls(); });
+      video.addEventListener('playing', () => { setOverlay(''); updateControls(); });
+      video.addEventListener('play', updateControls);
+      video.addEventListener('pause', () => { saveProgress(false); updateControls(); });
+      video.addEventListener('timeupdate', updateControls);
       video.addEventListener('waiting', () => { if (video && !video.paused && video.readyState < 3) setOverlay(overlayHTML('spin', '缓冲中…', streamKind === 'stream' ? '服务器正在转换并传输数据流' : '')); });
       video.addEventListener('error', onVideoError);
-      video.addEventListener('pause', () => saveProgress(false));
-      video.addEventListener('ended', () => saveProgress(false));
+      video.addEventListener('ended', () => { saveProgress(false); updateControls(); });
+      const tick = setInterval(updateControls, 500);
+      timers.push(tick);
     }
 
-    function startStreamWithMode(mode) {
+    // Seek to an absolute position in seconds. For streamed fMP4 we restart
+    // ffmpeg with -ss at that timestamp; for 302/proxy we set currentTime.
+    function seekTo(sec) {
+      if (!video || !info) return;
+      const target = Math.max(0, Math.min(Number(sec) || 0, totalDuration || Infinity));
+      if (streamKind === 'direct' || streamKind === 'proxy') {
+        try { video.currentTime = target; video.play().catch(() => {}); } catch (e) { startPlayback(target); }
+        return;
+      }
+      if (Math.abs(target - displayTime()) < 2 && video.src) {
+        video.play().catch(() => {});
+        return;
+      }
+      setOverlay(overlayHTML('spin', '正在跳转到 ' + fmtTime(target),
+        '服务器从该时间点重新定位片源并起播，可能需要几秒'));
+      startPlayback(target);
+    }
+
+    function startStreamWithMode(mode, startAt) {
+      const at = Math.max(0, Math.floor(startAt || 0));
       streamKind = 'stream';
-      const qs = new URLSearchParams({ t: '0', q: quality, mode });
+      seekBase = at;
+      const qs = new URLSearchParams({ t: String(at), q: quality, mode });
       if (encOverride) qs.set('enc', encOverride);
-      setOverlay(overlayHTML('spin', mode === 'remux' ? '正在转封装…' : '正在启动硬件转码…',
+      setOverlay(overlayHTML('spin', (mode === 'remux' ? '正在转封装…' : '正在启动硬件转码…') + (at ? ' · ' + fmtTime(at) : ''),
         mode === 'remux' ? '仅转换封装格式，秒开无损' : `由 ${info.encoderLabel || info.encoder} 加速，起播约需几秒`));
       video.src = info.streamUrl + '?' + qs.toString() + '&k=' + Date.now();
       video.load();
       video.play().catch(() => {});
+      updateControls();
     }
 
     function startPlayback(startAt) {
       if (!video) return;
+      const at = Math.max(0, Math.floor(startAt || 0));
       if (!info.iso && info.mode === 'direct' && !encOverride) {
         streamKind = 'direct';
+        seekBase = 0;
         setOverlay(overlayHTML('spin', '正在通过 115 直链播放…', '302 跳转到 115 CDN，不经过服务器中转'));
         video.src = info.directUrl + '?k=' + Date.now();
         video.load();
         video.play().catch(() => {});
+        updateControls();
         return;
       }
       const mode = info.mode === 'direct' ? 'remux' : info.mode;
-      streamKind = 'stream';
-      const qs = new URLSearchParams({ t: String(Math.max(0, Math.floor(startAt || 0))), q: quality, mode });
-      if (encOverride) qs.set('enc', encOverride);
-      setOverlay(overlayHTML('spin', mode === 'remux' ? '正在转封装…' : '正在启动硬件转码…',
-        mode === 'remux' ? '仅转换封装格式，秒开无损' : `由 ${info.encoderLabel || info.encoder} 加速，起播约需几秒`));
-      video.src = info.streamUrl + '?' + qs.toString() + '&k=' + Date.now();
-      video.load();
-      video.play().catch(() => {});
+      startStreamWithMode(mode, at);
     }
 
     function onVideoError() {
@@ -947,7 +1023,7 @@
       }
       if (streamKind === 'proxy') {
         toast('服务器转发仍失败，切换为转封装/转码流', 'info', 3200);
-        startStreamWithMode(info.mode === 'direct' ? 'remux' : info.mode);
+        startStreamWithMode(info.mode === 'direct' ? 'remux' : info.mode, seekBase);
         return;
       }
       const msg = encOverride === 'software'
@@ -959,8 +1035,8 @@
           <button class="btn" id="errSoftware" style="background:rgba(255,255,255,.12);color:#fff;border-color:rgba(255,255,255,.25)">用软件编码重试</button>
         </div>`));
       const r1 = $('#errRetry'), r2 = $('#errSoftware');
-      if (r1) r1.addEventListener('click', () => { encOverride = ''; startPlayback(0); });
-      if (r2) r2.addEventListener('click', () => { encOverride = 'software'; info.mode = 'transcode'; startStreamWithMode('transcode'); });
+      if (r1) r1.addEventListener('click', () => { encOverride = ''; startPlayback(seekBase); });
+      if (r2) r2.addEventListener('click', () => { encOverride = 'software'; info.mode = 'transcode'; startStreamWithMode('transcode', seekBase); });
     }
 
     function showIsoCaching(st) {
@@ -994,7 +1070,7 @@
         return;
       }
       let start = 0;
-      if (info.position > 20 && (!info.duration || info.position < info.duration - 30)) {
+      if (info.position > 20 && (!totalDuration || info.position < totalDuration - 30)) {
         start = info.position;
         toast(`已定位到上次观看位置 ${fmtTime(start)}`, 'info', 2600);
       }

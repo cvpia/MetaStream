@@ -109,7 +109,10 @@ func videoEncodeArgs(encoder string) []string {
 // BuildStreamArgs builds ffmpeg arguments that output fragmented MP4 to stdout.
 func BuildStreamArgs(o StreamOptions) []string {
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
-	if o.Mode == ModeTranscode && o.HwDecode && !o.ISO {
+	// When seeking into a remote stream (-ss > 0), hardware decode often fails
+	// on mid-GOP parameter sets ("PPS id out of range" / 10-bit HEVC), so use
+	// software decode + hardware encode for seeked playback.
+	if o.Mode == ModeTranscode && o.HwDecode && !o.ISO && o.Start <= 0.05 {
 		if dec := hwDecodeName(o.Encoder); dec != "" && o.Encoder != "software" {
 			args = append(args, "-hwaccel", dec)
 		}
