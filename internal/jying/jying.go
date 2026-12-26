@@ -32,47 +32,71 @@ func New(baseURL, apiKey string) *Client {
 
 // Movie is a jying movie entry.
 type Movie struct {
-	ID           int      `json:"id"`
-	Title        string   `json:"title"`
-	Description  string   `json:"description"`
-	Cover        string   `json:"cover"`
-	MovieType    string   `json:"movie_type"`
-	ReleaseYear  int      `json:"release_year"`
-	Director     string   `json:"director,omitempty"`
-	Actors       string   `json:"actors,omitempty"`
-	Region       string   `json:"region,omitempty"`
-	Category     string   `json:"category,omitempty"`
-	CategorySlug string   `json:"category_slug,omitempty"`
-	Tags         []string `json:"tags,omitempty"`
-	Views        int      `json:"views,omitempty"`
-	CreatedAt    string   `json:"created_at,omitempty"`
+	ID            int      `json:"id"`
+	Title         string   `json:"title"`
+	Description   string   `json:"description"`
+	Cover         string   `json:"cover"`
+	BackdropURL   string   `json:"backdrop_url"`
+	MovieType     string   `json:"movie_type"`
+	MovieTypeDisp string   `json:"movie_type_display"`
+	TMDBID        string   `json:"tmdb_id"`
+	TMDBMediaType string   `json:"tmdb_media_type"`
+	ReleaseYear   int      `json:"release_year"`
+	Year          int      `json:"year"`
+	ResourceCount int      `json:"resource_count"`
+	NetdiskCount  int      `json:"netdisk_count"`
+	Director      string   `json:"director,omitempty"`
+	Actors        string   `json:"actors,omitempty"`
+	Region        string   `json:"region,omitempty"`
+	Category      string   `json:"category,omitempty"`
+	CategoryName  string   `json:"category_name,omitempty"`
+	CategorySlug  string   `json:"category_slug,omitempty"`
+	Tags          []string `json:"tags,omitempty"`
+	TagNames      []string `json:"tag_names,omitempty"`
+	Views         int      `json:"views,omitempty"`
+	CreatedAt     string   `json:"created_at,omitempty"`
 }
 
 // Resource is a share link attached to a movie.
 type Resource struct {
-	ID                int    `json:"id"`
-	ResourceType      string `json:"resource_type"`
-	ResourceTypeDisp  string `json:"resource_type_display"`
-	ShareLink         string `json:"share_link"`
-	ExtractionCode    string `json:"extraction_code"`
-	Description       string `json:"description"`
-	FileSize          string `json:"file_size"`
-	AddedBy           string `json:"added_by"`
-	AddedAt           string `json:"added_at"`
+	ID               int    `json:"id"`
+	ResourceType     string `json:"resource_type"`
+	ResourceTypeDisp string `json:"resource_type_display"`
+	ShareLink        string `json:"share_link"`
+	ExtractionCode   string `json:"extraction_code"`
+	Description      string `json:"description"`
+	FileSize         string `json:"file_size"`
+	Resolution       string `json:"resolution"`
+	LinkExposed      bool   `json:"link_exposed"`
+	LinkHiddenReason string `json:"link_hidden_reason"`
+	AddedBy          string `json:"added_by"`
+	AddedAt          string `json:"added_at"`
 }
 
 // Is115 reports whether the resource is a 115 share.
 func (r Resource) Is115() bool {
 	t := strings.ToLower(r.ResourceType + " " + r.ResourceTypeDisp + " " + r.ShareLink)
-	return strings.Contains(t, "115")
+	if strings.Contains(t, "115") {
+		return true
+	}
+	// Also recognise 115 share hosts without a "115" resource_type.
+	u, err := url.Parse(r.ShareLink)
+	if err == nil {
+		h := strings.ToLower(u.Hostname())
+		return h == "115.com" || strings.HasSuffix(h, ".115.com") || h == "115cdn.com" || strings.HasSuffix(h, ".115cdn.com")
+	}
+	return false
 }
 
 // SearchResult is a page of movies.
 type SearchResult struct {
 	Page       int     `json:"page"`
-	PageSize   int     `json:"pageSize"`
-	TotalPages int     `json:"totalPages"`
-	TotalCount int     `json:"totalCount"`
+	PageSize   int     `json:"page_size"`
+	TotalPages int     `json:"total_pages"`
+	TotalCount int     `json:"total_count"`
+	Count      int     `json:"count"`
+	HasMore    bool    `json:"has_more"`
+	NextCursor string  `json:"next_cursor"`
 	Results    []Movie `json:"results"`
 }
 
@@ -117,8 +141,15 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, out any) er
 		}
 		return fmt.Errorf("聚影: %s", msg)
 	}
-	if out != nil && len(env.Data) > 0 {
-		if err := json.Unmarshal(env.Data, out); err != nil {
+	if out != nil {
+		// Most endpoints wrap the payload in {"status":"success","data":{...}},
+		// but /api/read/v1/movies/ and /api/read/v1/movie/{id}/resources/
+		// return the fields at the top level instead.
+		payload := body
+		if len(env.Data) > 0 {
+			payload = env.Data
+		}
+		if err := json.Unmarshal(payload, out); err != nil {
 			return fmt.Errorf("聚影数据解析失败: %w", err)
 		}
 	}
@@ -127,10 +158,16 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, out any) er
 
 // Search lists / searches movies. q may be empty for the latest list.
 func (c *Client) Search(ctx context.Context, q, movieType string, year, page, pageSize int) (*SearchResult, error) {
+	return c.search(ctx, q, movieType, year, page, pageSize, true)
+}
+
+func (c *Client) search(ctx context.Context, q, movieType string, year, page, pageSize int, fuzzy bool) (*SearchResult, error) {
 	v := url.Values{}
 	if strings.TrimSpace(q) != "" {
 		v.Set("q", strings.TrimSpace(q))
-		v.Set("fuzzy", "true")
+		if fuzzy {
+			v.Set("fuzzy", "true")
+		}
 	}
 	if movieType != "" {
 		v.Set("type", movieType)
@@ -168,20 +205,29 @@ func (c *Client) Detail(ctx context.Context, id int) (*Movie, error) {
 	return &out, nil
 }
 
-// Resources fetches valid resources of a movie.
+// Resources fetches valid resources of a movie (up to 3 pages).
 func (c *Client) Resources(ctx context.Context, id int) ([]Resource, error) {
-	var out struct {
-		MovieID   int        `json:"movie_id"`
-		Title     string     `json:"title"`
-		Resources []Resource `json:"resources"`
+	all := []Resource{}
+	for page := 1; page <= 3; page++ {
+		v := url.Values{}
+		v.Set("page", strconv.Itoa(page))
+		v.Set("page_size", "20")
+		var out struct {
+			MovieID   int        `json:"movie_id"`
+			Title     string     `json:"title"`
+			PageSize  int        `json:"page_size"`
+			HasMore   bool       `json:"has_more"`
+			Resources []Resource `json:"resources"`
+		}
+		if err := c.get(ctx, fmt.Sprintf("/api/read/v1/movie/%d/resources/", id), v, &out); err != nil {
+			return nil, err
+		}
+		all = append(all, out.Resources...)
+		if !out.HasMore || len(out.Resources) == 0 {
+			break
+		}
 	}
-	if err := c.get(ctx, fmt.Sprintf("/api/read/v1/movie/%d/resources/", id), nil, &out); err != nil {
-		return nil, err
-	}
-	if out.Resources == nil {
-		out.Resources = []Resource{}
-	}
-	return out.Resources, nil
+	return all, nil
 }
 
 // Ping verifies the API key with a lightweight request.
@@ -195,11 +241,11 @@ func (c *Client) Ping(ctx context.Context) (time.Duration, error) {
 
 // Candidate is a matched jying movie with its 115 resources.
 type Candidate struct {
-	Movie      Movie      `json:"movie"`
-	Score      float64    `json:"score"`
-	Resources  []Resource `json:"resources"`
-	AllCount   int        `json:"allCount"`
-	Total115   int        `json:"total115"`
+	Movie     Movie      `json:"movie"`
+	Score     float64    `json:"score"`
+	Resources []Resource `json:"resources"`
+	AllCount  int        `json:"allCount"`
+	Total115  int        `json:"total115"`
 }
 
 // FindResult is the result of resolving a title to 115 resources.
@@ -305,81 +351,117 @@ func typeBonus(mediaType, movieType string) float64 {
 	return 0
 }
 
-// Find115 searches jying for the title and returns candidates with 115 resources.
-func (c *Client) Find115(ctx context.Context, title, altTitle string, year int, mediaType string) (*FindResult, error) {
-	queries := []string{}
+// Find115 searches jying for the title (and optionally TMDB ID) and returns candidates with 115 resources.
+func (c *Client) Find115(ctx context.Context, title, altTitle string, year, tmdbID int, mediaType string) (*FindResult, error) {
+	type querySpec struct {
+		q      string
+		fuzzy  bool
+		tmdbID string // non-empty when q is an exact TMDB ID lookup
+	}
+	queries := []querySpec{}
+	tmdbIDStr := ""
+	if tmdbID > 0 {
+		tmdbIDStr = strconv.Itoa(tmdbID)
+		// jying's q parameter also matches tmdb_id; this is the most reliable lookup.
+		queries = append(queries, querySpec{q: tmdbIDStr, fuzzy: false, tmdbID: tmdbIDStr})
+	}
 	if strings.TrimSpace(title) != "" {
-		queries = append(queries, strings.TrimSpace(title))
+		queries = append(queries, querySpec{q: strings.TrimSpace(title), fuzzy: true})
 	}
 	if a := strings.TrimSpace(altTitle); a != "" && normTitle(a) != normTitle(title) {
-		queries = append(queries, a)
+		queries = append(queries, querySpec{q: a, fuzzy: true})
 	}
 	if len(queries) == 0 {
 		return nil, errors.New("标题为空")
 	}
 	res := &FindResult{Title: title, Candidates: []Candidate{}}
 	seen := map[int]bool{}
-	for _, q := range queries {
-		sr, err := c.Search(ctx, q, "", 0, 1, 20)
-		if err != nil {
-			return nil, err
-		}
-		res.Query = q
-		type scored struct {
-			m Movie
-			s float64
-		}
-		list := []scored{}
-		for _, m := range sr.Results {
-			score := titleScore(q, m.Title)
-			score += titleScore(q, m.Title) * 0.0
-			if altTitle != "" {
-				if alt := titleScore(altTitle, m.Title); alt > score {
-					score = alt
-				}
+	type scored struct {
+		m Movie
+		s float64
+	}
+	has115 := func() bool {
+		for _, cd := range res.Candidates {
+			if cd.Total115 > 0 {
+				return true
 			}
-			if year > 0 && m.ReleaseYear > 0 {
-				diff := m.ReleaseYear - year
-				if diff < 0 {
-					diff = -diff
-				}
-				switch {
-				case diff == 0:
-					score += 15
-				case diff == 1:
-					score += 5
-				case diff >= 3:
-					score -= 10
-				}
+		}
+		return false
+	}
+	for _, spec := range queries {
+		for page := 1; page <= 2; page++ {
+			sr, err := c.search(ctx, spec.q, "", 0, page, 50, spec.fuzzy)
+			if err != nil {
+				return nil, err
 			}
-			score += typeBonus(mediaType, m.MovieType)
-			if score >= 45 {
+			res.Query = spec.q
+			list := []scored{}
+			for _, m := range sr.Results {
+				var score float64
+				if spec.tmdbID != "" {
+					// Exact TMDB ID match is authoritative; skip everything else.
+					if m.TMDBID != spec.tmdbID {
+						continue
+					}
+					score = 200
+				} else {
+					score = titleScore(spec.q, m.Title)
+					if altTitle != "" {
+						if alt := titleScore(altTitle, m.Title); alt > score {
+							score = alt
+						}
+					}
+					if tmdbIDStr != "" && m.TMDBID == tmdbIDStr {
+						score += 100
+					}
+					if year > 0 && m.ReleaseYear > 0 {
+						diff := m.ReleaseYear - year
+						if diff < 0 {
+							diff = -diff
+						}
+						switch {
+						case diff == 0:
+							score += 15
+						case diff == 1:
+							score += 5
+						case diff >= 3:
+							score -= 10
+						}
+					}
+					score += typeBonus(mediaType, m.MovieType)
+					if score < 40 && !(m.NetdiskCount > 0 && score >= 30) {
+						continue
+					}
+				}
 				list = append(list, scored{m, score})
 			}
-		}
-		sort.SliceStable(list, func(i, j int) bool { return list[i].s > list[j].s })
-		for _, it := range list {
-			if len(res.Candidates) >= 6 {
+			sort.SliceStable(list, func(i, j int) bool { return list[i].s > list[j].s })
+			for _, it := range list {
+				if len(res.Candidates) >= 6 {
+					break
+				}
+				if seen[it.m.ID] {
+					continue
+				}
+				seen[it.m.ID] = true
+				rs, err := c.Resources(ctx, it.m.ID)
+				if err != nil {
+					continue
+				}
+				cand := Candidate{Movie: it.m, Score: it.s, AllCount: len(rs), Resources: make([]Resource, 0, len(rs))}
+				for _, r := range rs {
+					if r.Is115() && r.ShareLink != "" {
+						cand.Resources = append(cand.Resources, r)
+					}
+				}
+				cand.Total115 = len(cand.Resources)
+				res.Candidates = append(res.Candidates, cand)
+			}
+			if len(res.Candidates) >= 6 || !sr.HasMore || has115() {
 				break
 			}
-			if seen[it.m.ID] {
-				continue
-			}
-			seen[it.m.ID] = true
-			rs, err := c.Resources(ctx, it.m.ID)
-			if err != nil {
-				continue
-			}
-			cand := Candidate{Movie: it.m, Score: it.s, AllCount: len(rs), Resources: make([]Resource, 0, len(rs))}
-			for _, r := range rs {
-				if r.Is115() && r.ShareLink != "" {
-					cand.Resources = append(cand.Resources, r)
-				}
-			}
-			cand.Total115 = len(cand.Resources)
-			res.Candidates = append(res.Candidates, cand)
 		}
-		if len(res.Candidates) > 0 {
+		if has115() {
 			break
 		}
 	}

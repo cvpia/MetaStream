@@ -647,7 +647,13 @@
     try {
       const res = await api('/api/resources/find', {
         method: 'POST',
-        body: { title: d.title, originalTitle: d.original || '', year: parseInt(d.year || '0', 10) || 0, mediaType: d.mediaType },
+        body: {
+          title: d.title,
+          originalTitle: d.original || '',
+          year: parseInt(d.year || '0', 10) || 0,
+          tmdbId: d.source === 'tmdb' ? (parseInt(d.id, 10) || 0) : 0,
+          mediaType: d.mediaType,
+        },
       });
       if (!res.candidates || !res.candidates.length) {
         body.innerHTML = emptyState(ICON.search, '聚影暂未收录该片',

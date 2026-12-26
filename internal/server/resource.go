@@ -67,15 +67,16 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 		Title         string `json:"title"`
 		OriginalTitle string `json:"originalTitle"`
 		Year          int    `json:"year"`
+		TMDBID        int    `json:"tmdbId"`
 		MediaType     string `json:"mediaType"`
 	}
 	if err := decodeBody(r, &in); err != nil || strings.TrimSpace(in.Title) == "" {
 		writeErr(w, 400, "缺少标题")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	res, err := s.jy().Find115(ctx, in.Title, in.OriginalTitle, in.Year, in.MediaType)
+	res, err := s.jy().Find115(ctx, in.Title, in.OriginalTitle, in.Year, in.TMDBID, in.MediaType)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
