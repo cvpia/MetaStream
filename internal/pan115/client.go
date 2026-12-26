@@ -15,8 +15,9 @@ import (
 	"time"
 )
 
-// UserAgent used for 115 web/app APIs. 115 rejects default Go user agents.
-const UserAgent = "Mozilla/5.0 115Browser/27.0.5.7"
+// UserAgent used for 115 web APIs. 115's WAF returns HTTP 405 for the old
+// "115Browser" UA on /share/snap, so use a standard browser UA instead.
+const UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 // flexInt tolerates JSON numbers and numeric strings.
 type flexInt int64
@@ -650,14 +651,14 @@ func (c *Client) EnsureFolder(ctx context.Context, parentCID, name string) (stri
 
 // ShareItem is one entry in a share snapshot.
 type ShareItem struct {
-	FID    string  `json:"fid"`
-	CID    string  `json:"cid"`
-	Name   string  `json:"n"`
-	Size   flexInt `json:"s"`
-	Ico    string  `json:"ico"`
-	IsFile int     `json:"fc"` // 0 = folder, >0 = file
-	IsDir  bool    `json:"-"`
-	IsVideo bool   `json:"-"`
+	FID     string  `json:"fid"`
+	CID     string  `json:"cid"`
+	Name    string  `json:"n"`
+	Size    flexInt `json:"s"`
+	Ico     string  `json:"ico"`
+	IsFile  int     `json:"fc"` // 0 = folder, >0 = file
+	IsDir   bool    `json:"-"`
+	IsVideo bool    `json:"-"`
 }
 
 // ShareSnap is the parsed share snapshot.
@@ -734,6 +735,9 @@ func (c *Client) ShareSnapDir(ctx context.Context, shareCode, receiveCode, dirCI
 	if shareCode == "" {
 		return nil, errors.New("分享码为空")
 	}
+	if dirCID == "" {
+		dirCID = "0"
+	}
 	q := url.Values{}
 	q.Set("share_code", shareCode)
 	q.Set("receive_code", receiveCode)
@@ -743,9 +747,10 @@ func (c *Client) ShareSnapDir(ctx context.Context, shareCode, receiveCode, dirCI
 	q.Set("asc", "0")
 	q.Set("format", "json")
 	headers := map[string]string{
+		"Origin":  "https://115cdn.com",
 		"Referer": fmt.Sprintf("https://115cdn.com/s/%s?password=%s&", shareCode, receiveCode),
 	}
-	body, err := c.do(ctx, http.MethodGet, "https://115cdn.com/webapi/share/snap", q, nil, headers, true)
+	body, err := c.do(ctx, http.MethodGet, "https://webapi.115.com/share/snap", q, nil, headers, true)
 	if err != nil {
 		return nil, err
 	}
@@ -753,13 +758,13 @@ func (c *Client) ShareSnapDir(ctx context.Context, shareCode, receiveCode, dirCI
 		basicResp
 		Data struct {
 			Shareinfo struct {
-				ShareTitle string  `json:"share_title"`
-				ShareState flexInt `json:"share_state"`
-				FileSize   flexInt `json:"file_size"`
-				ReceiveCode string `json:"receive_code"`
+				ShareTitle  string  `json:"share_title"`
+				ShareState  flexInt `json:"share_state"`
+				FileSize    flexInt `json:"file_size"`
+				ReceiveCode string  `json:"receive_code"`
 			} `json:"shareinfo"`
-			ShareState flexInt      `json:"share_state"`
-			List       []ShareItem  `json:"list"`
+			ShareState flexInt     `json:"share_state"`
+			List       []ShareItem `json:"list"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
@@ -801,9 +806,9 @@ func (c *Client) ShareReceive(ctx context.Context, shareCode, receiveCode string
 		form.Set("receive_code", receiveCode)
 		form.Set("file_id", strings.Join(fileIDs[start:end], ","))
 		form.Set("cid", cid)
-		form.Set("is_check", "0")
 		body, err := c.do(ctx, http.MethodPost, "https://webapi.115.com/share/receive", nil, form, map[string]string{
-			"Referer":          "https://115.com/",
+			"Origin":           "https://115cdn.com",
+			"Referer":          "https://115cdn.com/",
 			"X-Requested-With": "XMLHttpRequest",
 		}, true)
 		if err != nil {

@@ -295,12 +295,22 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wait for the files to show up.
+	// Wait for the files to show up and stabilise: 115 receives large folders
+	// incrementally, so stopping at the first non-empty listing misses episodes.
 	var videos []pan115.FileEntry
-	for attempt := 0; attempt < 6; attempt++ {
-		videos, err = s.recursiveVideos(ctx, client, targetCID, 3)
-		if err == nil && len(videos) > 0 {
-			break
+	prevCount, stable := -1, 0
+	for attempt := 0; attempt < 12; attempt++ {
+		v, err := s.recursiveVideos(ctx, client, targetCID, 4)
+		if err == nil {
+			if len(v) > 0 && len(v) == prevCount {
+				stable++
+			} else {
+				stable = 0
+			}
+			prevCount, videos = len(v), v
+			if stable >= 2 {
+				break
+			}
 		}
 		select {
 		case <-ctx.Done():
