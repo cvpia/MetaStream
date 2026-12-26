@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"meta/internal/media"
 	"meta/internal/server"
 	"meta/internal/store"
 )
@@ -19,9 +20,27 @@ func main() {
 	flag.Parse()
 
 	abs, _ := filepath.Abs(*dataDir)
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		log.Fatalf("创建数据目录失败: %v", err)
+	}
+	// Extract the embedded ffmpeg/ffprobe (Windows build) into <data>/bin so
+	// playback works with no manual path configuration.
+	media.InitBundled(abs)
 	st, err := store.Open(filepath.Join(abs, "config.json"))
 	if err != nil {
 		log.Fatalf("加载配置失败: %v", err)
+	}
+	if bff, _ := media.BundledPaths(); bff != "" {
+		// Built-in binaries always win: drop stale manual paths and force a
+		// fresh hardware detection against the bundled version.
+		_ = st.Update(func(d *store.Data) {
+			p := &d.Config.Play
+			p.FFmpeg = ""
+			p.FFprobe = ""
+			if p.HWCache != nil && p.HWCache.FFmpegPath != bff {
+				p.HWCache = nil
+			}
+		})
 	}
 	cfg := st.Snapshot().Config
 	listen := cfg.Listen

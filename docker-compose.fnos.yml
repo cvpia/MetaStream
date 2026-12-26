@@ -1,0 +1,15 @@
+services:
+  metastream:
+    image: xxoo520zls/metastream:latest
+    container_name: metastream
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      # 飞牛默认存储路径：/vol1/1000/docker/<项目名>，可改成自己的目录
+      - /vol1/1000/docker/metastream:/data
+    # Intel / AMD 核显硬件转码；没有 /dev/dri 或纯软件转码时整段删掉
+    devices:
+      - /dev/dri:/dev/dri

@@ -95,8 +95,8 @@
     let data = {};
     try { data = await res.json(); } catch (e) {}
     if (res.status === 401 && data && data.authRequired) {
-      if (typeof onAuthRequired === 'function') onAuthRequired();
-      throw new Error('登录状态已过期，请重新输入访问密码');
+      if (typeof onAuthRequired === 'function') onAuthRequired(!!data.setupRequired);
+      throw new Error(data.setupRequired ? '请先设置访问密码' : '登录状态已过期，请重新输入访问密码');
     }
     if (!res.ok) throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
     if (data && data.ok === false && data.error) throw new Error(data.error);
@@ -144,6 +144,39 @@
     rootEl.style.setProperty('--accent-ink', inkFor(ui.accent));
     try { localStorage.setItem('ms-ui', JSON.stringify({ theme: pref, accent: ui.accent, ink: inkFor(ui.accent) })); } catch (e) {}
     S.ui = { theme: pref, accent: ui.accent };
+    scheduleSyncSystemBars();
+  }
+
+  /* Android 壳：状态栏 / 导航栏颜色跟随当前主题背景（无 window.MSApp 时为空操作） */
+  function syncSystemBars() {
+    const app = window.MSApp;
+    if (!app || typeof app.setSystemBars !== 'function') return;
+    try {
+      const rootEl = document.documentElement;
+      const playing = rootEl.classList.contains('in-mplayer') || rootEl.classList.contains('in-tvplayer');
+      let r = 12, g = 14, b = 19;
+      if (!playing) {
+        const col = (getComputedStyle(rootEl).getPropertyValue('--bg') || '').trim();
+        const m = /^#([0-9a-fA-F]{6})$/.exec(col);
+        if (m) {
+          r = parseInt(m[1].slice(0, 2), 16); g = parseInt(m[1].slice(2, 4), 16); b = parseInt(m[1].slice(4, 6), 16);
+        } else {
+          const rgb = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/.exec(getComputedStyle(document.body).backgroundColor || '');
+          if (rgb) { r = Math.round(+rgb[1]); g = Math.round(+rgb[2]); b = Math.round(+rgb[3]); }
+        }
+      }
+      const hex = '#' + [r, g, b].map((v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0')).join('');
+      const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      app.setSystemBars(hex, lum > 0.62);
+    } catch (e) {}
+  }
+  let barsSyncRaf = 0;
+  function scheduleSyncSystemBars() {
+    if (barsSyncRaf) return;
+    barsSyncRaf = requestAnimationFrame(() => {
+      barsSyncRaf = 0;
+      requestAnimationFrame(syncSystemBars);
+    });
   }
 
   function emptyState(icon, title, desc, action = '') {
@@ -336,6 +369,7 @@
     } catch (e) {
       view.innerHTML = emptyState(ICON.alert, '页面加载失败', e.message || String(e), `<button class="btn primary" data-goto="discover">返回发现页</button>`);
     }
+    scheduleSyncSystemBars();
   }
 
   // Global delegation for data-goto / data-href
@@ -638,48 +672,107 @@
      ============================================================ */
   const candTypeLabel = (t) => ({ movie: '电影', tv: '剧集', anime: '动画', doc: '纪录', other: '其他' }[t] || t || '影片');
 
+  function isMagnetRes(r) {
+    const sl = String(r.share_link || '').trim().toLowerCase();
+    if (sl.startsWith('magnet:')) return true;
+    const t = String((r.resource_type || '') + ' ' + (r.resource_type_display || '')).toLowerCase();
+    return t.includes('magnet') || t.includes('磁力');
+  }
+
   function resourceItemHTML(r, c) {
+    const mg = isMagnetRes(r);
+    const link = String(r.share_link || '');
     const metaBits = [];
     if (r.added_at) metaBits.push(`<span>收录 ${esc(fmtDate(r.added_at))}</span>`);
     if (r.added_by) metaBits.push(`<span>by ${esc(r.added_by)}</span>`);
     if (r.extraction_code) metaBits.push(`<span>提取码 ${esc(r.extraction_code)}</span>`);
-    return `<div class="res-item">
+    return `<div class="res-item" data-kind="${mg ? 'magnet' : '115'}">
       <div class="rt">
-        <span class="badge accent">${ICON.cloud} 115 网盘</span>
+        <span class="badge ${mg ? 'warn' : 'accent'}">${mg ? ICON.link : ICON.cloud} ${mg ? '磁力链接' : '115 网盘'}</span>
         ${r.resource_type_display ? `<span class="badge">${esc(r.resource_type_display)}</span>` : ''}
         ${r.file_size ? `<span class="badge">${esc(r.file_size)}</span>` : ''}
         <span class="badge blue">匹配度 ${Math.round(c.score)}</span>
       </div>
-      <div class="desc">${esc(r.description || '115 分享资源')}</div>
+      <div class="desc">${esc(r.description || (mg ? '磁力资源' : '115 分享资源'))}</div>
       <div class="meta">${metaBits.join('')}</div>
       <div class="actions">
-        <span class="link">${esc(r.share_link)}</span>
-        <button class="btn sm ghost" data-copy="${esc(r.share_link)}">${ICON.copy} 复制</button>
-        <button class="btn sm primary" data-transfer="1" data-link="${esc(r.share_link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}">${ICON.play} 转存并播放</button>
+        <span class="link" data-ltext="${esc(r.id)}">${esc(link || '链接待解析 · 仅在点击复制 / ' + (mg ? '云下载' : '转存') + ' 时获取')}</span>
+        <button class="btn sm ghost" data-res-copy="1" data-mag="${mg ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ICON.copy} ${mg ? '复制磁力' : '复制'}</button>
+        ${mg
+          ? `<button class="btn sm primary" data-offline="1" data-link="${esc(link)}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}">${ICON.cloud} 115云下载</button>`
+          : `<button class="btn sm primary" data-transfer="1" data-link="${esc(link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}">${ICON.play} 转存并播放</button>`}
       </div>
     </div>`;
+  }
+
+  function applyResFilter(layers, kind) {
+    layers.querySelectorAll('.res-item[data-kind]').forEach((el) => {
+      el.style.display = (kind === 'all' || el.dataset.kind === kind) ? '' : 'none';
+    });
+    layers.querySelectorAll('[data-res-filter]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.resFilter === kind);
+      b.classList.toggle('primary', b.dataset.resFilter === kind);
+    });
+    layers.querySelectorAll('.cand').forEach((card) => {
+      const items = card.querySelectorAll('.res-item[data-kind]');
+      if (!items.length) return;
+      let vis = 0;
+      items.forEach((el) => { if (el.style.display !== 'none') vis++; });
+      card.style.display = vis > 0 ? '' : 'none';
+    });
+  }
+
+  // 已解析出的链接同步回当前弹层的所有按钮与展示文本，后续复制/转存直接复用。
+  function syncResolvedLink(rid, link, code) {
+    $('#layers').querySelectorAll(`[data-rid="${rid}"]`).forEach((el) => { el.dataset.link = link; if (code) el.dataset.code = code; });
+    $('#layers').querySelectorAll(`[data-ltext="${rid}"]`).forEach((el) => { el.textContent = link; });
+  }
+
+  async function ensureCopyLink(btn) {
+    let link = String(btn.dataset.link || '').trim();
+    if (btn.dataset.mag === '1' && !link.toLowerCase().startsWith('magnet:')) link = '';
+    if (link) return { link, used: 0 };
+    const res = await api('/api/resources/link', {
+      method: 'POST',
+      body: { resourceId: parseInt(btn.dataset.rid, 10) || 0, shareLink: '' },
+    });
+    if (!res.link) throw new Error('聚影未返回有效链接');
+    syncResolvedLink(parseInt(btn.dataset.rid, 10) || 0, res.link, res.extractionCode || '');
+    return { link: res.link, used: res.access || 0 };
   }
 
   async function openResourceDrawer(d) {
     document.body.style.overflow = 'hidden';
     const layers = $('#layers');
     layers.innerHTML = `<div class="backdrop" data-close="1"></div>
-      <aside class="drawer" role="dialog" aria-label="115 资源">
+      <aside class="drawer" role="dialog" aria-label="115 与磁力资源">
         <div class="drawer-head">
-          <div style="flex:1;min-width:0"><h3 style="margin:0">115 资源 · ${esc(d.title)}</h3>
-          <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(d.year || '')} · 通过聚影（jying.top）仅筛选 115 分享，转存后自动生成 STRM</div></div>
+          <div style="flex:1;min-width:0"><h3 style="margin:0">115 与磁力资源 · ${esc(d.title)}</h3>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(d.year || '')} · 聚影（jying.top）列出 115 分享与磁力；仅点击复制 / 转存 / 115云下载 时才取链接</div></div>
           <button class="icon-btn" data-close="1" title="关闭">${ICON.x}</button>
         </div>
         <div class="drawer-body" id="drawerBody">
-          <div class="empty-state" style="padding:40px 16px;border:none;background:transparent"><div class="spinner" style="border-color:var(--border);border-top-color:var(--accent)"></div><div class="t">正在聚影检索 115 资源…</div><div class="d">按片名 + 年份匹配，只保留 115 网盘分享</div></div>
+          <div class="empty-state" style="padding:40px 16px;border:none;background:transparent"><div class="spinner" style="border-color:var(--border);border-top-color:var(--accent)"></div><div class="t">正在聚影检索 115 与磁力资源…</div><div class="d">只读取列表与票据，不在查找阶段预取真实链接</div></div>
         </div>
       </aside>`;
-    layers.onclick = (e) => {
+    layers.onclick = async (e) => {
       if (e.target.closest('[data-close]')) { closeLayers(); return; }
-      const cp = e.target.closest('[data-copy]');
-      if (cp) { copyText(cp.dataset.copy, '分享链接已复制'); return; }
+      const fl = e.target.closest('[data-res-filter]');
+      if (fl) { applyResFilter(layers, fl.dataset.resFilter); return; }
+      const cp = e.target.closest('[data-res-copy]');
+      if (cp && !cp.disabled) {
+        cp.disabled = true; const old = cp.innerHTML; cp.innerHTML = '获取中…';
+        try {
+          const { link, used } = await ensureCopyLink(cp);
+          copyText(link, (cp.dataset.mag === '1' ? '磁力链接已复制' : '分享链接已复制') + (used > 0 ? '（本次取链接 1 次）' : '（复用已解析链接）'));
+        } catch (err) { toast(err.message || '获取链接失败', 'err', 4500); }
+        finally { cp.disabled = false; cp.innerHTML = old; }
+        return;
+      }
       const tr = e.target.closest('[data-transfer]');
-      if (tr) { doTransfer(tr, d); return; }
+      if (tr && !tr.disabled) { doTransfer(tr, d); return; }
+      const ol = e.target.closest('[data-offline]');
+      if (ol && !ol.disabled) { doOfflinePush(ol, d); return; }
       const pl = e.target.closest('[data-play]');
       if (pl) { closeLayers(); go('play/' + pl.dataset.play); return; }
     };
@@ -701,17 +794,37 @@
           `<a class="btn" href="https://www.jying.top/" target="_blank" rel="noreferrer">${ICON.link} 打开聚影</a>`);
         return;
       }
-      const with115 = res.candidates.filter((c) => c.total115 > 0).length;
-      let html = `<div class="kv-line">
+      const sum115 = res.candidates.reduce((a, c) => a + (c.total115 || 0), 0);
+      const sumMag = res.candidates.reduce((a, c) => a + (c.totalMagnet || 0), 0);
+      const rq = res.requests || {};
+      const used = (rq.search || 0) + (rq.resources || 0) + (rq.access || 0) + (rq.login || 0);
+      const quotaText = res.cached
+        ? '缓存命中 · 本次查找访问聚影 0 次（结果 5 分钟内复用）'
+        : `本次查找访问聚影 ${used} 次：搜索 ${rq.search || 0} · 资源列表 ${rq.resources || 0} · 取链接 ${rq.access || 0}${rq.login ? ` · 登录 ${rq.login}` : ''}`;
+      let html = `<div class="kv-line" style="flex-wrap:wrap;gap:8px;align-items:center">
         <span class="badge accent">${ICON.cloud} 命中 ${res.candidates.length} 个条目</span>
-        <span class="badge ${with115 ? 'ok' : 'warn'}">${with115} 个含 115 分享</span>
-        <span style="font-size:12px">搜索词：<code>${esc(res.query || d.title)}</code></span>
-      </div>`;
+        <span class="badge ${sum115 ? 'ok' : ''}">115 分享 ${sum115} 条</span>
+        <span class="badge ${sumMag ? 'warn' : ''}">磁力 ${sumMag} 条</span>
+        <span class="badge ${res.cached ? 'ok' : 'blue'}" title="复制后再转存 / 云下载不会重复取链接">${ICON.shield} 查找取链接 0 次 · 已取链接缓存 30 分钟</span>
+      </div>
+      <div class="kv-line" style="flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px">
+        <button class="btn sm primary" data-res-filter="all">全部 (${sum115 + sumMag})</button>
+        <button class="btn sm" data-res-filter="115">仅 115 (${sum115})</button>
+        <button class="btn sm" data-res-filter="magnet">仅磁力 (${sumMag})</button>
+        <span style="font-size:11.5px;color:var(--muted);margin-left:auto">搜索词：<code>${esc(res.query || d.title)}</code></span>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin:-6px 0 12px">${esc(quotaText)}</div>`;
       html += res.candidates.map((c) => {
         const m = c.movie;
-        const resHtml = (c.resources && c.resources.length)
-          ? c.resources.map((r) => resourceItemHTML(r, c)).join('')
-          : `<div style="padding:12px 14px;color:var(--muted);font-size:12.5px">该条目下暂无 115 分享${c.allCount ? `（共 ${c.allCount} 条其他网盘资源，已过滤）` : ''}</div>`;
+        let resHtml;
+        if (!c.checked) {
+          resHtml = `<div style="padding:12px 14px;color:var(--muted);font-size:12.5px">本次未查询该条目的资源列表（每次查找只查询匹配度最高的一条，以节省聚影访问次数）</div>`;
+        } else if (c.resources && c.resources.length) {
+          resHtml = c.resources.map((r) => resourceItemHTML(r, c)).join('');
+        } else {
+          resHtml = `<div style="padding:12px 14px;color:var(--muted);font-size:12.5px">该条目下暂无 115 或磁力资源${c.allCount ? `（共 ${c.allCount} 条其他网盘资源，已过滤）` : ''}</div>`;
+        }
+        const total = (c.total115 || 0) + (c.totalMagnet || 0);
         return `<div class="cand">
           <div class="cand-head">
             ${m.cover ? `<img src="${esc(m.cover)}" style="width:40px;height:56px;border-radius:7px;object-fit:cover;flex:none" alt="">` : ''}
@@ -719,7 +832,7 @@
               <div class="ct">${esc(m.title)} ${m.release_year ? `<span style="color:var(--muted);font-weight:500">(${m.release_year})</span>` : ''}</div>
               <div style="font-size:11.5px;color:var(--muted)">聚影 #${m.id} · ${candTypeLabel(m.movie_type)}${m.region ? ' · ' + esc(m.region) : ''} · 匹配度 ${Math.round(c.score)}</div>
             </div>
-            <span class="badge ${c.total115 ? 'accent' : ''}">${c.total115 ? c.total115 + ' 条 115' : '无 115'}</span>
+            <span class="badge ${total ? 'accent' : ''}">${total ? `${c.total115 || 0} 个115 · ${c.totalMagnet || 0} 磁力` : (c.checked ? '无 115/磁力' : '未查询')}</span>
           </div>
           ${resHtml}
         </div>`;
@@ -732,40 +845,76 @@
     }
   }
 
+  function transferBodyFromBtn(btn, d) {
+    return {
+      shareLink: btn.dataset.link || '',
+      receiveCode: btn.dataset.code || '',
+      title: d.title,
+      poster: d.poster || '',
+      backdrop: d.backdrop || '',
+      mediaType: d.mediaType,
+      tmdbId: d.source === 'tmdb' ? (parseInt(d.id, 10) || 0) : 0,
+      season: d.mediaType === 'tv' ? 1 : 0,
+      episode: 0,
+      resourceId: parseInt(btn.dataset.rid, 10) || 0,
+      resourceDesc: btn.dataset.desc || '',
+      originalTitle: d.original || '',
+      overview: d.overview || '',
+      year: parseInt(d.year || '0', 10) || 0,
+      releaseDate: d.date || '',
+      runtime: d.runtime || 0,
+      genres: d.genres || [],
+      countries: d.countries || [],
+      vote: Number(d.vote) || 0,
+      voteCount: Number(d.voteCount) || 0,
+      popularity: Number(d.popularity) || 0,
+    };
+  }
+
   async function doTransfer(btn, d) {
     const old = btn.innerHTML;
     btn.disabled = true;
-    btn.innerHTML = '转存中…';
+    btn.innerHTML = btn.dataset.link ? '转存中…' : '取链接并转存中…';
     try {
-      const res = await api('/api/transfer', {
-        method: 'POST',
-        body: {
-          shareLink: btn.dataset.link,
-          receiveCode: btn.dataset.code || '',
-          title: d.title,
-          poster: d.poster || '',
-          backdrop: d.backdrop || '',
-          mediaType: d.mediaType,
-          tmdbId: d.source === 'tmdb' ? (parseInt(d.id, 10) || 0) : 0,
-          season: d.mediaType === 'tv' ? 1 : 0,
-          episode: 0,
-          resourceId: parseInt(btn.dataset.rid, 10) || 0,
-          resourceDesc: btn.dataset.desc || '',
-          originalTitle: d.original || '',
-          overview: d.overview || '',
-          year: parseInt(d.year || '0', 10) || 0,
-          releaseDate: d.date || '',
-          runtime: d.runtime || 0,
-          genres: d.genres || [],
-          countries: d.countries || [],
-          vote: Number(d.vote) || 0,
-          voteCount: Number(d.voteCount) || 0,
-          popularity: Number(d.popularity) || 0,
-        },
-      });
+      const res = await api('/api/transfer', { method: 'POST', body: transferBodyFromBtn(btn, d) });
       showTransferResult(res, d);
     } catch (e) {
       toast(e.message, 'err', 5200);
+      btn.disabled = false;
+      btn.innerHTML = old;
+    }
+  }
+
+  async function doOfflinePush(btn, d) {
+    const old = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '推送 115 云下载…';
+    try {
+      const body = transferBodyFromBtn(btn, d);
+      body.magnet = (btn.dataset.link || '').toLowerCase().startsWith('magnet:') ? btn.dataset.link : '';
+      const res = await api('/api/offline/push', { method: 'POST', body });
+      if (res.completed) {
+        showTransferResult(res, d);
+        return;
+      }
+      const mount = (S.boot && S.boot.mount) || 'MetaStream';
+      $('#layers').innerHTML = `<div class="backdrop" data-close="1"></div>
+        <div class="modal" role="dialog" aria-label="已推送 115 云下载">
+          <div class="modal-head">
+            <div style="width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);flex:none">${ICON.cloud}</div>
+            <div style="flex:1;min-width:0"><h3>已推送到 115 云下载</h3>
+            <div style="font-size:12px;color:var(--muted)">目标目录 <code>/${esc(mount)}/${esc(res.folder || '')}</code></div></div>
+            <button class="icon-btn" data-close="1">${ICON.x}</button>
+          </div>
+          <div class="modal-body">
+            <p style="margin:0 0 10px;line-height:1.7">${esc(res.message || '磁力已提交离线下载。')}</p>
+            <p style="margin:0;font-size:12.5px;color:var(--muted);line-height:1.7">后台正在监听该任务（最长 20 分钟），115 云下载完成后会自动转存并生成 STRM 加入影视库。热门磁力通常秒下；非秒下资源也可稍后在 115 云下载查看进度。</p>
+          </div>
+          <div class="modal-foot"><button class="btn primary" data-close="1">知道了</button></div>
+        </div>`;
+      $('#layers').onclick = (e) => { if (e.target.closest('[data-close]')) closeLayers(); };
+    } catch (e) {
+      toast(e.message || '115 云下载推送失败', 'err', 5600);
       btn.disabled = false;
       btn.innerHTML = old;
     }
@@ -855,7 +1004,7 @@
   }
   function audioDescOf(p) {
     if (!p || !p.audios || !p.audios.length) return '无音频';
-    return p.audios.slice(0, 2).map((a) => `${(a.codecName || '').toUpperCase()} ${a.channels || '?'} 声道${a.channelLayout ? ' (' + a.channelLayout + ')' : ''}`).join(' / ');
+    return p.audios.slice(0, 2).map((a) => `${a.codecName ? a.codecName.toUpperCase() : ((a.codecTag || 'AV3A').toUpperCase() + '(无解码器)')} ${a.channels || '?'} 声道${a.channelLayout ? ' (' + a.channelLayout + ')' : ''}`).join(' / ');
   }
 
   async function viewPlayer(view, r) {
@@ -869,8 +1018,12 @@
     let timers = [], watchdog = null, autoNextTimer = null, encOverride = '';
     let streamKind = '', streamMode = '', pendingResume = 0;
     let totalDuration = 0, seekBase = 0, dragging = false;
+    let left = false, infoPoll = null, pollGen = 0;
+    onLeave(() => { left = true; pollGen++; if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; } });
     let audioIndex = 0, activeMenu = '';
+    let subCtl = null, subDrawerCleanup = null;
     let rate = Number(localStorage.getItem('ms_rate') || 1) || 1;
+    let colorFix = localStorage.getItem('ms_colorfix') === '1'; // 转码正色：HDR/广色域不直通，强制色调映射转码
     let playlistOpen = localStorage.getItem('ms_pl_open') === '1';
     let autoplay = localStorage.getItem('ms_autoplay') !== '0';
     let moviePlaylist = null;
@@ -887,6 +1040,17 @@
     // beyond buffered data, so we track the real duration from ffprobe and the
     // offset of the current stream (-ss) ourselves.
     const displayTime = () => (streamKind === 'stream' ? seekBase : 0) + (video ? (video.currentTime || 0) : 0);
+    // 直连/转发时浏览器原生 duration 可用；流式 fMP4 的 video.duration 只是
+    // 已缓冲的一小段或 Infinity，必须忽略，否则进度条会显示错误时长。
+    const nativeDuration = () => {
+      if (streamKind === 'stream' || !video) return 0;
+      const d = Number(video.duration);
+      return isFinite(d) && d > 0 ? d : 0;
+    };
+    // 时长只接受有效正数：探测中/失败的 /info 响应（duration=0）绝不能把
+    // 已知时长清成 --:--，否则进度条 max 会被压成 1 而无法拖动定位。
+    const setDuration = (v) => { const d = Number(v) || 0; if (d > 0) totalDuration = d; return totalDuration; };
+    const knownDuration = () => totalDuration || (info && Number(info.duration)) || nativeDuration() || 0;
     const qualityLabel = () => {
       const q = quality === 'original' ? ((info && info.probe && info.probe.video && info.probe.video.height >= 2000) ? '4K' : '原画') : (QLABEL[quality] || quality);
       return q;
@@ -894,19 +1058,23 @@
     const updateControls = () => {
       const seek = $('#pSeek'), label = $('#pTime'), btn = $('#pToggle');
       if (!video || !seek || !label) return;
-      const pos = Math.min(displayTime(), totalDuration || Infinity);
+      const dur = knownDuration();
+      const pos = Math.min(displayTime(), dur || Infinity);
+      // 时长可能是探测回填或浏览器原生 duration 后到的，随时校正可拖动范围
+      const maxStr = String(Math.max(1, Math.floor(dur)));
+      if (seek.max !== maxStr) seek.max = maxStr;
       if (!dragging) seek.value = String(Math.floor(pos));
-      seek.style.setProperty('--pct', (totalDuration > 0 ? Math.min(100, (pos / totalDuration) * 100) : 0) + '%');
-      label.textContent = fmtTime(pos) + ' / ' + (totalDuration > 0 ? fmtTime(totalDuration) : '--:--');
+      seek.style.setProperty('--pct', (dur > 0 ? Math.min(100, (pos / dur) * 100) : 0) + '%');
+      label.textContent = fmtTime(pos) + ' / ' + (dur > 0 ? fmtTime(dur) : '--:--');
       if (btn) btn.innerHTML = video.paused ? ICON.play : ICON.pause;
       const qp = $('#pQuality2'); if (qp) qp.textContent = qualityLabel();
       const rp = $('#pRate'); if (rp) rp.textContent = rate + 'x';
-      const pl = $('#plList .pl-item.active .pl-prog > i'); if (pl && totalDuration > 0) pl.style.width = Math.min(100, (pos / totalDuration) * 100) + '%';
+      const pl = $('#plList .pl-item.active .pl-prog > i'); if (pl && dur > 0) pl.style.width = Math.min(100, (pos / dur) * 100) + '%';
     };
     const saveProgress = (beacon) => {
       if (!video || !info) return;
       const pos = Math.floor(displayTime());
-      const dur = Math.floor(totalDuration || info.duration || 0);
+      const dur = Math.floor(knownDuration());
       if (pos < 1 && !info.position) return;
       const payload = JSON.stringify({ pos, duration: dur });
       if (beacon && navigator.sendBeacon) {
@@ -916,6 +1084,9 @@
     };
     onLeave(() => {
       clearTimers();
+      if (subDrawerCleanup) { try { subDrawerCleanup(); } catch (e) {} subDrawerCleanup = null; }
+      if (subCtl) { try { subCtl.destroy(); } catch (e) {} subCtl = null; }
+      closeLayers();
       if (video) {
         try { saveProgress(true); } catch (e) {}
         try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) {}
@@ -925,30 +1096,37 @@
 
     async function loadInfo() {
       info = await api(`/api/play/${encodeURIComponent(id)}/info`);
-      totalDuration = Number(info.duration) || 0;
+      setDuration(info.duration);
       const rawArt = info.backdrop || info.poster || '';
       const artUrl = rawArt ? rawArt + (rawArt.includes('?') ? '&' : '?') + 'v=2' : '';
       const art = artUrl.replace(/'/g, '%27');
       view.style.setProperty('--player-art', art ? `url('${art}')` : 'none');
       render(art);
-      if (info.durationPending && !info.iso) pollInfoDuration(0);
+      // 未探测过或探测暂时失败时都要回查：服务端每次 /info 都会重试后台探测。
+      if (!info.iso && knownDuration() <= 0) pollInfoDuration(0);
     }
     // 远端 ffprobe 在后台跑，拿到时长/编码信息后回填进度条与播放策略，
-    // 不阻塞起播请求。
+    // 不阻塞起播请求。轮询只保留一条链，页面离开/画质切换后的旧响应不会覆盖状态。
     function pollInfoDuration(tries) {
-      if (tries > 8) return;
-      const t = setTimeout(async () => {
+      if (left || tries > 40) return;
+      if (knownDuration() > 0 && !info.durationPending) return;
+      if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; }
+      const gen = pollGen;
+      infoPoll = setTimeout(async () => {
+        infoPoll = null;
+        if (left || gen !== pollGen) return;
+        if (knownDuration() > 0 && !info.durationPending) return;
         try {
           const j = await api(`/api/play/${encodeURIComponent(id)}/info`);
-          if (Number(j.duration) > 0) {
-            Object.assign(info, j);
-            totalDuration = Number(j.duration);
-            const seek = $('#pSeek');
-            if (seek) seek.max = String(Math.max(1, Math.floor(totalDuration)));
+          if (left || gen !== pollGen) return;
+          const d = Number(j.duration) || 0;
+          if (d > 0 || j.probe) {
+            if (d > 0) Object.assign(info, j); // 0 不能覆盖已知时长
+            setDuration(d);
             const strat = $('#pStrategy');
             if (strat && j.reason) strat.textContent = j.reason;
             const badge = $('#pModeBadge');
-            if (badge && j.mode === 'remux') { badge.textContent = j.toneMap ? (j.hdr || 'HDR') + ' 原画直通' : '无损转封装'; badge.className = 'badge ok'; }
+            if (badge && j.mode === 'remux' && !(colorFix && j.toneMap)) { badge.textContent = j.toneMap ? (j.hdr || 'HDR') + ' 原画直通' : '无损转封装'; badge.className = 'badge ok'; }
             const vcell = view.querySelectorAll('.info-cell .v');
             if (vcell && vcell.length >= 4 && j.probe) {
               vcell[1].textContent = probeDesc(j.probe);
@@ -960,8 +1138,7 @@
           }
         } catch (e) {}
         pollInfoDuration(tries + 1);
-      }, 1200);
-      timers.push(t);
+      }, tries < 8 ? 1200 : 3000);
     }
     function overlayHTML(kind, title, desc, extra = '') {
       const icon = kind === 'spin' ? `<div class="spinner"></div>` : kind === 'err' ? `<div style="width:44px;height:44px;color:#ff8a95">${ICON.alert}</div>` : '';
@@ -990,7 +1167,7 @@
       } else if (moviePlaylist) {
         items = moviePlaylist.map((it) => Object.assign({}, it, { active: it.id === info.id }));
       } else {
-        items = [{ id: info.id, title: info.title, sub: info.fileName, duration: totalDuration, pos: displayTime(), thumb: info.poster || info.backdrop || '', active: true }];
+        items = [{ id: info.id, title: info.title, sub: info.fileName, duration: knownDuration(), pos: displayTime(), thumb: info.poster || info.backdrop || '', active: true }];
       }
       aside.innerHTML = `<div class="pl-head">
           <h3>播放列表 (${items.length})</h3>
@@ -1025,6 +1202,40 @@
       const m = $('#pcMenu');
       if (m) { m.hidden = true; m.innerHTML = ''; }
     }
+    function updateSubBtn() {
+      const b = $('#pSubBtn');
+      if (!b || !subCtl) return;
+      const st = subCtl.state();
+      b.classList.toggle('active', !!st.active);
+      b.title = st.active ? ('当前字幕：' + st.label + ' · 点击更换或搜索字幕') : '字幕与在线字幕搜索（快捷键 C）';
+    }
+    function openSubtitleDrawer() {
+      if (!subCtl || !window.MSSub) return;
+      closeMenu();
+      if (subDrawerCleanup) { try { subDrawerCleanup(); } catch (e) {} subDrawerCleanup = null; }
+      document.body.style.overflow = 'hidden';
+      const layers = $('#layers');
+      layers.innerHTML = `<div class="backdrop" data-close="1"></div>
+        <aside class="drawer" role="dialog" aria-label="字幕与在线搜索">
+          <div class="drawer-head">
+            <h3 style="margin:0">字幕 · 在线搜索与导入</h3>
+            <span class="badge accent">支持 SRT / ASS / VTT</span>
+            <button class="icon-btn" data-close="1" title="关闭">${ICON.x}</button>
+          </div>
+          <div class="drawer-body" id="subDrawerBody"></div>
+        </aside>`;
+      const closeSub = () => {
+        if (subDrawerCleanup) { try { subDrawerCleanup(); } catch (e) {} subDrawerCleanup = null; }
+        closeLayers();
+      };
+      layers.onclick = (e) => { if (e.target.closest('[data-close]')) closeSub(); };
+      subDrawerCleanup = window.MSSub.mountPanel($('#subDrawerBody'), subCtl, {
+        api,
+        toast: (m, k) => toast(m, k),
+        onApplied: updateSubBtn,
+      });
+      updateSubBtn();
+    }
     function openMenu(kind) {
       const menu = $('#pcMenu');
       if (!menu || !video) return;
@@ -1038,7 +1249,8 @@
         if (!auds.length) html += `<div class="pm-empty">未检测到音轨信息</div>`;
         auds.forEach((a, i) => {
           const lab = [a.language, a.title].filter(Boolean).join(' · ') || ('音轨 ' + (i + 1));
-          const sub = [(a.codecName || '').toUpperCase(), a.channels ? a.channels + ' 声道' : ''].filter(Boolean).join(' ');
+          const codecLab = a.codecName ? a.codecName.toUpperCase() : ((a.codecTag || '未知编码').toUpperCase() + '（无解码器）');
+          const sub = [codecLab, a.channels ? a.channels + ' 声道' : ''].filter(Boolean).join(' ');
           html += row(audioIndex === i, 'a:' + i, esc(lab), esc(sub));
         });
       } else if (kind === 'quality') {
@@ -1054,7 +1266,7 @@
       if (streamKind === 'stream') {
         startStreamWithMode(streamMode === 'transcode' ? 'transcode' : 'remux', at);
       } else {
-        startStreamWithMode(info.mode === 'direct' || !info.mode ? 'remux' : info.mode, at);
+        startStreamWithMode(colorFix && info.toneMap ? 'transcode' : (info.mode === 'direct' || !info.mode ? 'remux' : info.mode), at);
       }
       const auds = (info.probe && info.probe.audios) || [];
       const a = auds[audioIndex];
@@ -1109,6 +1321,17 @@
         : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (streamMode || 'remux') + (audioIndex ? '&aidx=' + audioIndex : '');
       copyText(u, '当前浏览器不支持投屏，已复制播放地址');
     }
+    // 播放列表侧栏高度与 16:9 舞台保持同步，避免侧栏内容把整行网格撑高
+    function syncPlaylistHeight() {
+      const body = $('#pBody'), stage = $('#pStage'), pl = $('#pPlaylist');
+      if (!body || !stage || !pl) return;
+      if (!body.classList.contains('pl-open') || window.matchMedia('(max-width: 980px)').matches) {
+        pl.style.maxHeight = '';
+        return;
+      }
+      const h = Math.round(stage.getBoundingClientRect().height);
+      if (h > 0) pl.style.maxHeight = h + 'px';
+    }
     function togglePlaylist() {
       playlistOpen = !playlistOpen;
       localStorage.setItem('ms_pl_open', playlistOpen ? '1' : '0');
@@ -1116,6 +1339,7 @@
       if (body) body.classList.toggle('pl-open', playlistOpen);
       if (btn) btn.classList.toggle('active', playlistOpen);
       if (playlistOpen && !(info.episodes && info.episodes.length > 1) && !moviePlaylist) loadMoviePlaylist();
+      requestAnimationFrame(syncPlaylistHeight);
     }
 
     function render(art) {
@@ -1132,7 +1356,7 @@
           </div>
           <div class="player-badges">
             <span class="badge accent" id="pModeBadge">直连优先</span>
-            ${info.hdr ? `<span class="badge warn">${esc(info.hdr)} 原画</span>` : ''}
+            ${info.hdr ? `<span class="badge warn">${esc(info.hdr)}${colorFix ? ' 转码正色' : ' 原画'}</span>` : ''}
             ${info.episodeCount ? `<span class="badge blue">第 ${(info.episodeIndex || 0) + 1} / ${info.episodeCount} 集</span>` : ''}
             ${!info.iso ? `<span class="badge">${esc(info.encoderLabel || ENC_LABEL[info.encoder] || info.encoder)} · 兜底</span>` : '<span class="badge warn">ISO</span>'}
           </div>
@@ -1144,8 +1368,8 @@
             <div class="player-controls" id="pControls">
               <div class="pc-menu" id="pcMenu" hidden></div>
               <div class="pc-progress">
-                <input type="range" id="pSeek" min="0" max="${Math.max(1, Math.floor(totalDuration))}" step="1" value="0" aria-label="播放进度">
-                <span class="pc-time" id="pTime">00:00 / ${totalDuration > 0 ? fmtTime(totalDuration) : '--:--'}</span>
+                <input type="range" id="pSeek" min="0" max="${Math.max(1, Math.floor(knownDuration()))}" step="1" value="0" aria-label="播放进度">
+                <span class="pc-time" id="pTime">00:00 / ${knownDuration() > 0 ? fmtTime(knownDuration()) : '--:--'}</span>
               </div>
               <div class="pc-row">
                 <button class="pc-btn" id="pToggle" title="播放 / 暂停">${ICON.play}</button>
@@ -1154,8 +1378,10 @@
                 <button class="pc-btn pc-volume" id="pMute" title="静音 / 取消静音">${ICON.audio}</button>
                 <span class="pc-spacer"></span>
                 <button class="pc-pill" id="pAudio" data-menu-btn="audio" title="音轨">${ICON.audio}<span>音轨</span></button>
+                <button class="pc-pill" id="pSubBtn" title="字幕与在线字幕搜索（快捷键 C）">字幕</button>
                 <button class="pc-pill" id="pQuality2" data-menu-btn="quality" title="画质">${qualityLabel()}</button>
                 <button class="pc-pill" id="pRate" data-menu-btn="rate" title="倍速">${rate}x</button>
+                ${info.toneMap ? `<button class="pc-pill ${colorFix ? 'active' : ''}" id="pColor" title="直通播放偏色（发灰 / 发绿 / 发紫）？点击切换原画直通 / 转码正色（HDR→SDR 色调映射）">${colorFix ? '转码正色' : '原画直通'}</button>` : ''}
                 <button class="pc-btn" id="pShot" title="截图">${ICON.camera}</button>
                 <button class="pc-btn" id="pPip" title="画中画">${ICON.pip}</button>
                 <button class="pc-btn" id="pCast" title="投屏 / 复制播放地址">${ICON.cast}</button>
@@ -1182,6 +1408,16 @@
         </div>
       </div>`;
       video = $('#video');
+      if (window.MSSub) {
+        subCtl = window.MSSub.create({
+          itemId: id, video, api,
+          getBase: () => (streamKind === 'stream' ? seekBase : 0),
+          onChange: updateSubBtn,
+        });
+        subCtl.restore();
+        updateSubBtn();
+      }
+      $('#pSubBtn').addEventListener('click', openSubtitleDrawer);
       const seek = $('#pSeek');
       $('#pBack').addEventListener('click', () => (history.length > 1 ? history.back() : go('library')));
       $('#pRestart').addEventListener('click', () => { encOverride = ''; seekTo(0); });
@@ -1224,7 +1460,13 @@
           closeMenu();
           const at = Math.floor(displayTime());
           toast('画质已切换为 ' + qualityLabel() + '，从 ' + fmtTime(at) + ' 继续', 'info', 2000);
+          // 换流前固定时长并立即重绘，避免重新起播期间进度条退回 --:-- / max=1
+          if (knownDuration() > 0) setDuration(knownDuration());
+          pollGen++;
+          updateControls();
           startPlayback(at);
+          updateControls();
+          if (!info.iso && knownDuration() <= 0) pollInfoDuration(0);
         } else if (activeMenu === 'rate') {
           rate = Number(val) || 1;
           localStorage.setItem('ms_rate', String(rate));
@@ -1238,13 +1480,23 @@
       $('#pPip').addEventListener('click', togglePip);
       $('#pCast').addEventListener('click', castVideo);
       $('#pPl').addEventListener('click', togglePlaylist);
+      if ($('#pColor')) $('#pColor').addEventListener('click', () => {
+        colorFix = !colorFix;
+        localStorage.setItem('ms_colorfix', colorFix ? '1' : '0');
+        const b = $('#pColor');
+        if (b) { b.textContent = colorFix ? '转码正色' : '原画直通'; b.classList.toggle('active', colorFix); }
+        const at = Math.max(0, Math.floor(displayTime()));
+        toast(colorFix ? '已切换为转码正色：' + (info.hdr || 'HDR') + ' 色调映射为 SDR BT.709' : '已切回原画直通（不重新编码）', 'info', 2400);
+        startPlayback(at);
+      });
       const onDocClick = (e) => { if (!e.target.closest('#pcMenu') && !e.target.closest('[data-menu-btn]')) closeMenu(); };
       document.addEventListener('click', onDocClick);
       onLeave(() => document.removeEventListener('click', onDocClick));
       seek.addEventListener('input', () => {
         dragging = true;
-        $('#pTime').textContent = fmtTime(Number(seek.value)) + ' / ' + (totalDuration > 0 ? fmtTime(totalDuration) : '--:--');
-        seek.style.setProperty('--pct', (totalDuration > 0 ? (Number(seek.value) / totalDuration) * 100 : 0) + '%');
+        const dur = knownDuration();
+        $('#pTime').textContent = fmtTime(Number(seek.value)) + ' / ' + (dur > 0 ? fmtTime(dur) : '--:--');
+        seek.style.setProperty('--pct', (dur > 0 ? (Number(seek.value) / dur) * 100 : 0) + '%');
       });
       seek.addEventListener('change', () => {
         dragging = false;
@@ -1253,15 +1505,18 @@
       const onKey = (e) => {
         if (e.target && /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
         if (e.code === 'Space') { e.preventDefault(); $('#pToggle').click(); }
-        else if (e.code === 'ArrowRight') { e.preventDefault(); seekTo(Math.min(totalDuration || Infinity, displayTime() + 10)); }
+        else if (e.code === 'ArrowRight') { e.preventDefault(); seekTo(Math.min(knownDuration() || Infinity, displayTime() + 10)); }
         else if (e.code === 'ArrowLeft') { e.preventDefault(); seekTo(Math.max(0, displayTime() - 10)); }
         else if (e.key === 'f' || e.key === 'F') { $('#pFull').click(); }
         else if (e.key === 'm' || e.key === 'M') { $('#pMute').click(); }
+        else if (e.key === 'c' || e.key === 'C') { openSubtitleDrawer(); }
       };
       window.addEventListener('keydown', onKey);
       onLeave(() => window.removeEventListener('keydown', onKey));
       video.addEventListener('loadedmetadata', () => {
         try { video.playbackRate = rate; } catch (e) {}
+        // 直连/转发时浏览器在此给出真实时长，固化下来，之后降级为流式 fMP4 也不会丢
+        if (knownDuration() > 0) setDuration(knownDuration());
         if ((streamKind === 'direct' || streamKind === 'proxy') && pendingResume > 0) {
           try { video.currentTime = pendingResume; } catch (e) {}
           pendingResume = 0;
@@ -1325,6 +1580,15 @@
         };
       }
       renderPlaylist();
+      requestAnimationFrame(syncPlaylistHeight);
+      if (window.ResizeObserver) {
+        const ro = new ResizeObserver(syncPlaylistHeight);
+        const st = $('#pStage');
+        if (st) ro.observe(st);
+        onLeave(() => ro.disconnect());
+      }
+      window.addEventListener('resize', syncPlaylistHeight);
+      onLeave(() => window.removeEventListener('resize', syncPlaylistHeight));
       if (playlistOpen && !(info.episodes && info.episodes.length > 1)) loadMoviePlaylist();
       const tick = setInterval(updateControls, 500);
       timers.push(tick);
@@ -1369,7 +1633,8 @@
     // Range seeking (instant); streamed fMP4 restarts ffmpeg at -ss.
     function seekTo(sec) {
       if (!video || !info) return;
-      const target = Math.max(0, Math.min(Number(sec) || 0, totalDuration || Infinity));
+      if (knownDuration() <= 0) pollInfoDuration(0);
+      const target = Math.max(0, Math.min(Number(sec) || 0, knownDuration() || Infinity));
       closeMenu();
       if (streamKind === 'direct' || streamKind === 'proxy') {
         try { video.currentTime = target; video.play().catch(() => {}); return; } catch (e) {}
@@ -1387,6 +1652,7 @@
       streamKind = 'direct';
       streamMode = '';
       seekBase = 0;
+      if (subCtl) subCtl.syncBase();
       pendingResume = at;
       setStrategy('115 CDN 直连', 'ok', '优先尝试浏览器原生直连，能正常播放就不转码；不支持时自动降级');
       setOverlay(overlayHTML('spin', '正在连接 115 直链…', '浏览器原生优先，若不支持会自动切换，无需等待转码'));
@@ -1402,6 +1668,7 @@
       streamKind = 'proxy';
       streamMode = '';
       seekBase = 0;
+      if (subCtl) subCtl.syncBase();
       pendingResume = at;
       setStrategy('服务器转发', 'blue', '直链受浏览器或 CDN 限制时，由服务器携带 115 凭证转发原始数据流');
       setOverlay(overlayHTML('spin', '正在切换服务器转发…', '不转码，仅转发原始数据'));
@@ -1419,6 +1686,7 @@
       streamMode = mode;
       streamKind = 'stream';
       seekBase = at;
+      if (subCtl) subCtl.syncBase();
       pendingResume = 0;
       const tone = !!info.toneMap;
       const encName = encOverride === 'software' ? 'x264 软件编码' : (info.encoderLabel || info.encoder);
@@ -1448,6 +1716,8 @@
       const at = Math.max(0, Math.floor(startAt || 0));
       // 原画直通优先：能直连就直连（302 跳 115，浏览器原生拖进度），不能直连就
       // 无损转封装（不重新编码，秒开）；浏览器确实解不了原画时才回退到转码。
+      const forceColor = colorFix && !!info.toneMap; // 转码正色：跳过直通，强制 HDR→SDR 色调映射
+      if (forceColor) { startStreamWithMode('transcode', at); return; }
       if (!info.iso && !encOverride && (info.mode === 'direct' || !info.mode)) {
         tryDirect(at);
         return;
@@ -1475,16 +1745,16 @@
       if (streamKind === 'direct') {
         if (reason !== 'timeout' && code === 2) {
           toast('直链访问受限，切换为服务器转发', 'info', 2600);
-          tryProxy(pendingResume || seekBase);
+          tryProxy(pendingResume || video.currentTime || seekBase);
           return;
         }
         toast('浏览器无法原生播放该格式，自动切换无损转封装 / 转码', 'info', 3000);
-        startStreamWithMode('remux', seekBase);
+        startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', pendingResume || video.currentTime || seekBase);
         return;
       }
       if (streamKind === 'proxy') {
         toast('服务器转发仍不可用，切换为无损转封装', 'info', 2600);
-        startStreamWithMode('remux', seekBase);
+        startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', pendingResume || video.currentTime || seekBase);
         return;
       }
       if (streamKind === 'stream' && streamMode === 'remux') {
@@ -1542,7 +1812,7 @@
         return;
       }
       let start = 0;
-      if (info.position > 20 && (!totalDuration || info.position < totalDuration - 30)) {
+      if (info.position > 20 && (!knownDuration() || info.position < knownDuration() - 30)) {
         start = info.position;
         toast(`已定位到上次观看位置 ${fmtTime(start)}`, 'info', 2600);
       }
@@ -1904,7 +2174,7 @@
     if (!hw) return `<div class="kv-line">尚未检测</div>`;
     if (!hw.ffmpegOk) {
       return `<div class="empty-state" style="padding:28px 16px">${ICON.chip}<div class="t">${esc(hw.message || '未找到 ffmpeg')}</div>
-        <div class="d">请安装 ffmpeg 并在此填写 ffmpeg.exe 的完整路径，或在系统 PATH 中配置。Windows 推荐使用带硬件编码器的 gpl 构建。</div></div>`;
+        <div class="d">已内置 ffmpeg，出现此提示说明解压或执行失败。请检查数据目录的 bin 子目录是否可写，或查看服务端日志。</div></div>`;
     }
     const encKeys = [['nvenc', 'NVIDIA NVENC（独显）'], ['qsv', 'Intel Quick Sync（核显/Arc）'], ['amf', 'AMD AMF（独显/核显）'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 libx264']];
     const encs = hw.encoders || {};
@@ -2088,18 +2358,17 @@
 
         <!-- 聚影 -->
         <section class="pane ${tab === 'jying' ? '' : 'hidden'}" data-pane="jying">
-          <div class="pane-head"><div class="ico">${ICON.key}</div><div><h3>聚影（jying.top）账号登录</h3><p>使用聚影网站账号密码直接登录：系统自动完成 /api/app/login/ 登录并保存登录 token 与 csrf cookie，用来检索站内影片、申请访问 115 分享链接；登录失效时自动重新登录，不再使用个人 API Key。</p></div></div>
+          <div class="pane-head"><div class="ico">${ICON.key}</div><div><h3>聚影（jying.top）账号</h3><p>使用聚影网站账号密码调用站内接口。每次点击「查找资源」固定 1 次搜索 + 1 次资源列表，查找阶段 0 次取链接（结果缓存 5 分钟、查找冷却 3 秒）；仅当你点击「复制」「转存」或「115云下载」时才按资源取 1 次真实链接（间隔 ≥1.2 秒，已解析链接缓存 30 分钟，先复制再转存 / 云下载不重复扣次数）。</p></div></div>
           <div class="form-grid">
             <div class="field"><label>站点地址</label><input class="input" id="setJyBase" value="${esc(jy.baseUrl || 'https://www.jying.top')}" placeholder="https://www.jying.top"></div>
             <div class="field"><label>聚影账号（用户名或邮箱）</label><input class="input" id="setJyUser" value="${esc(jy.username || '')}" placeholder="聚影登录用户名 / 邮箱" autocomplete="username"></div>
             <div class="field"><label>密码</label>
               <div class="input-wrap"><input class="input" id="setJyPass" type="password" value="" placeholder="${jy.hasPassword ? '已保存，留空则不修改' : '聚影登录密码'}" autocomplete="current-password"><button class="reveal" data-reveal="setJyPass">${ICON.eye}</button></div>
-              <div class="hint">${jy.loggedIn ? `当前登录状态：已保存${jy.loginAt ? '（' + esc(String(jy.loginAt).slice(0, 19).replace('T', ' ')) + ' 登录）' : ''}，失效将自动重新登录` : '尚未登录，保存后将自动尝试登录并保存登录状态'}。账号密码只保存在本机数据文件中。</div>
+              <div class="hint">${jy.hasPassword ? '账号密码已保存' : '尚未保存账号密码'}。保存不会登录聚影，仅在点击「查找 115 资源」时使用；登录态失效会在那次查找中自动重新登录。账号密码只保存在本机数据文件中。</div>
             </div>
           </div>
           <div class="form-actions">
-            <button class="btn primary" id="btnJySave">${ICON.check} 保存并登录</button>
-            <button class="btn" id="btnJyPing">${ICON.server} 测试登录</button>
+            <button class="btn primary" id="btnJySave">${ICON.check} 保存账号</button>
             <span id="jyResult"></span>
           </div>
         </section>
@@ -2130,8 +2399,7 @@
         <section class="pane ${tab === 'play' ? '' : 'hidden'}" data-pane="play">
           <div class="pane-head"><div class="ico">${ICON.chip}</div><div><h3>播放与硬件加速</h3><p>浏览器原生支持的格式直接 302 跳转 115 CDN；其余格式由 ffmpeg 转封装或调用核显/独显硬件编码器（NVENC / QSV / AMF）实时转码为 H.264 + AAC。ISO 镜像会先缓存到本地再播放。</p></div></div>
           <div class="form-grid">
-            <div class="field"><label>ffmpeg 路径</label><input class="input" id="setPlFfmpeg" value="${esc(pl.ffmpeg || '')}" placeholder="留空自动探测（PATH / 常见目录）"></div>
-            <div class="field"><label>ffprobe 路径</label><input class="input" id="setPlFfprobe" value="${esc(pl.ffprobe || '')}" placeholder="留空则使用 ffmpeg 同目录"></div>
+            <div class="field full"><label>解码内核</label><div class="hint">已内置 ffmpeg / ffprobe（随程序提供，启动时自动解压到数据目录 bin），无需填写路径；检测结果见下方。</div></div>
             <div class="field"><label>硬件编码器</label><select class="select" id="setPlEncoder">
               ${selOpt([['auto', '自动选择（推荐）'], ['nvenc', 'NVIDIA NVENC'], ['qsv', 'Intel Quick Sync (QSV)'], ['amf', 'AMD AMF'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 x264（兼容优先）']], pl.encoder || 'auto')}
             </select><div class="hint">自动模式优先独显 NVENC，其次核显 QSV / AMF；所选编码器不可用时会自动回退。</div></div>
@@ -2141,6 +2409,7 @@
             <div class="field"><label>STRM 输出目录</label><input class="input" id="setPlStrm" value="${esc(pl.strmDir || './data/strm')}"></div>
             <div class="field"><label>ISO 缓存目录</label><input class="input" id="setPlCache" value="${esc(pl.cacheDir || './data/cache')}"></div>
             <div class="field full"><label>对外访问地址（可选，用于写入 STRM）</label><input class="input" id="setPlPublic" value="${esc(pl.publicUrl || '')}" placeholder="例如 http://192.168.1.10:8080（留空则使用当前访问地址）"></div>
+            <div class="field full"><label>在线字幕搜索 API Key（OpenSubtitles）</label><input class="input" id="setPlSubKey" type="password" value="${esc(pl.subKey || '')}" placeholder="留空则使用本地上传 / 字幕链接导入（无需 Key）" autocomplete="off"><div class="hint">用于播放器内「字幕 → 在线搜索」（桌面 / 手机 / TV 共用此 Key）。可在 opensubtitles.com 免费注册后在 API Consumers 页面生成；下载过的字幕缓存 6 小时，不重复消耗每日下载额度。</div></div>
           </div>
           <div class="form-actions">
             <button class="btn primary" id="btnPlSave">${ICON.check} 保存并重新检测</button>
@@ -2371,27 +2640,14 @@
     async function saveJY() {
       const res = await api('/api/settings/jying', { method: 'POST', body: { baseUrl: $('#setJyBase').value.trim(), username: $('#setJyUser').value.trim(), password: $('#setJyPass').value } });
       await refreshBoot();
-      if (res && res.loggedIn === false) throw new Error(res.error || '聚影登录失败');
       return res;
     }
     $('#btnJySave').addEventListener('click', async () => {
       try {
         const res = await saveJY();
         $('#setJyPass').value = '';
-        toast((res && res.message) || '聚影账号已保存并登录', 'ok', 2400);
+        toast((res && res.message) || '聚影账号已保存', 'ok', 2800);
       } catch (e) { toast(e.message, 'err', 4000); }
-    });
-    $('#btnJyPing').addEventListener('click', async (e) => {
-      const btn = e.currentTarget, box = $('#jyResult');
-      btn.disabled = true; box.innerHTML = '<span class="test-result">测试中…</span>';
-      try {
-        await saveJY();
-        const res = await api('/api/jying/ping', { method: 'POST', body: {} });
-        box.innerHTML = `<span class="test-result ok">${ICON.check} ${esc(res.message || '登录成功')} · ${res.latencyMs} ms</span>`;
-      } catch (err) {
-        box.innerHTML = `<span class="test-result err">${ICON.alert} ${esc(err.message)}</span>`;
-      }
-      btn.disabled = false;
     });
 
     /* ----- TMDB ----- */
@@ -2425,11 +2681,11 @@
     /* ----- play ----- */
     async function savePlay() {
       const body = {
-        ffmpeg: $('#setPlFfmpeg').value.trim(), ffprobe: $('#setPlFfprobe').value.trim(),
         encoder: $('#setPlEncoder').value, quality: $('#setPlQuality').value,
         strmDir: $('#setPlStrm').value.trim(), cacheDir: $('#setPlCache').value.trim(), publicUrl: $('#setPlPublic').value.trim(),
       };
       await api('/api/settings/play', { method: 'POST', body });
+      if ($('#setPlSubKey')) await api('/api/subtitle/config', { method: 'POST', body: { apiKey: $('#setPlSubKey').value.trim() } });
       await refreshBoot();
     }
     $('#btnPlSave').addEventListener('click', async () => {
@@ -2482,12 +2738,12 @@
   /* ============================================================
      Auth gate & start
      ============================================================ */
-  function onAuthRequired() {
-    if (!S.boot || S.authScreen) return;
+  function onAuthRequired(setupRequired = false) {
+    if (S.authScreen) return;
     leaveView();
     S.boot = null;
-    S.auth = { configured: true, authenticated: false };
-    renderAuthScreen(true);
+    S.auth = { configured: !setupRequired, authenticated: false };
+    renderAuthScreen(!setupRequired);
   }
 
   function renderAuthScreen(expired = false) {
@@ -2551,6 +2807,10 @@
       const [boot, meta] = await Promise.all([api('/api/bootstrap'), api('/api/meta')]);
       S.boot = boot; S.meta = meta;
       applyUI(boot.ui);
+      scheduleSyncSystemBars();
+      try {
+        new MutationObserver(scheduleSyncSystemBars).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class', 'data-device'] });
+      } catch (e) {}
       renderShell();
       window.addEventListener('hashchange', route);
       matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
@@ -2579,6 +2839,8 @@
     app.innerHTML = `<div style="min-height:100vh;display:grid;place-items:center"><div style="display:flex;flex-direction:column;align-items:center;gap:14px"><div class="brand-mark" style="width:52px;height:52px;font-size:24px;border-radius:15px">M</div><div class="spinner"></div><div style="color:var(--muted);font-size:13px">正在加载 MetaStream…</div></div></div>`;
     try {
       S.auth = await api('/api/auth/status');
+      S.authScreen = false;
+      if (!S.auth.configured) { renderAuthScreen(false); return; }
       if (!S.auth.authenticated) { renderAuthScreen(false); return; }
       await bootApp();
     } catch (e) {
@@ -2589,6 +2851,13 @@
   /* ============================================================
      Shared API for device bundles (mobile.js / tv.js / player-core.js)
      ============================================================ */
+  async function logoutToAuth() {
+    try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch (e) {}
+    S.boot = null; S.auth = { configured: true, authenticated: false }; S.authScreen = false;
+    leaveView();
+    renderAuthScreen(false);
+  }
+
   window.MS = {
     shared: {
       api, esc, ICON, fmtTime, fmtSize, fmtDate, imgProxy, toast, copyText, go,
@@ -2596,6 +2865,8 @@
       onLeave: (fn) => onLeave(fn),
       S,
       get boot() { return S.boot; },
+      applyUI, refreshBoot, tmdbConfigured, logout: logoutToAuth,
+      MODE_LABEL, QLABEL, ENC_LABEL, candTypeLabel, probeDesc, audioDescOf,
     },
   };
 

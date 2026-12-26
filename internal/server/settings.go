@@ -22,11 +22,9 @@ type bootstrapResp struct {
 	UI      store.UI   `json:"ui"`
 	TMDB    store.TMDB `json:"tmdb"`
 	JYing   struct {
-		BaseURL     string    `json:"baseUrl"`
-		Username    string    `json:"username"`
-		HasPassword bool      `json:"hasPassword"`
-		LoggedIn    bool      `json:"loggedIn"`
-		LoginAt     time.Time `json:"loginAt,omitempty"`
+		BaseURL     string `json:"baseUrl"`
+		Username    string `json:"username"`
+		HasPassword bool   `json:"hasPassword"`
 	} `json:"jying"`
 	Pan115 struct {
 		HasCookie bool              `json:"hasCookie"`
@@ -48,8 +46,6 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	resp.JYing.BaseURL = cfg.JYing.BaseURL
 	resp.JYing.Username = cfg.JYing.Username
 	resp.JYing.HasPassword = cfg.JYing.Password != ""
-	resp.JYing.LoggedIn = cfg.JYing.Token != ""
-	resp.JYing.LoginAt = cfg.JYing.LoginAt
 	resp.Pan115.HasCookie = strings.TrimSpace(cfg.Pan115.Cookie) != ""
 	resp.Pan115.Account = cfg.Pan115.Account
 	resp.Pan115.Cookie = cfg.Pan115.Cookie
@@ -139,12 +135,22 @@ func (s *Server) handleSaveJYing(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
+	user := strings.TrimSpace(in.Username)
+	if user == "" {
+		writeErr(w, 400, "请输入聚影账号（用户名或邮箱）")
+		return
+	}
+	if in.Password == "" && s.cfg().JYing.Password == "" {
+		writeErr(w, 400, "请输入聚影登录密码")
+		return
+	}
+	// Saving credentials never contacts jying: the account is only used when
+	// the user explicitly clicks "查找 115 资源".
 	_ = s.st.Update(func(d *store.Data) {
 		base := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
 		if base == "" {
 			base = "https://www.jying.top"
 		}
-		user := strings.TrimSpace(in.Username)
 		changed := d.Config.JYing.Username != user || d.Config.JYing.BaseURL != base || (in.Password != "" && d.Config.JYing.Password != in.Password)
 		d.Config.JYing.BaseURL = base
 		d.Config.JYing.Username = user
@@ -152,21 +158,15 @@ func (s *Server) handleSaveJYing(w http.ResponseWriter, r *http.Request) {
 			d.Config.JYing.Password = in.Password
 		}
 		if changed {
-			// credentials changed: drop cached session and log in again below
+			// credentials changed: drop cached session, re-login lazily on next find
 			d.Config.JYing.Token = ""
 			d.Config.JYing.CSRF = ""
+			d.Config.JYing.LoginAt = time.Time{}
 		}
 	})
-	// Try to log in immediately so the user gets feedback and the session
-	// token/csrf cookie is persisted right away.
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	loginErr := s.jy().Login(ctx)
-	if loginErr != nil {
-		writeJSON(w, 200, map[string]any{"ok": true, "loggedIn": false, "error": loginErr.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "loggedIn": true, "message": "聚影账号登录成功，登录状态已保存"})
+	// Credentials or endpoint may have changed: drop cached find results.
+	s.clearFindCache()
+	writeJSON(w, 200, map[string]any{"ok": true, "saved": true, "message": "聚影账号已保存（不会立即登录，点击「查找 115 资源」时才会使用）"})
 }
 
 func (s *Server) handleSavePlay(w http.ResponseWriter, r *http.Request) {
@@ -197,8 +197,14 @@ func (s *Server) handleSavePlay(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.st.Update(func(d *store.Data) {
 		p := &d.Config.Play
-		p.FFmpeg = strings.TrimSpace(in.FFmpeg)
-		p.FFprobe = strings.TrimSpace(in.FFprobe)
+		// The built-in ffmpeg is always used; path fields are kept only for
+		// backwards compatibility, so an omitted/empty value must not wipe them.
+		if v := strings.TrimSpace(in.FFmpeg); v != "" {
+			p.FFmpeg = v
+		}
+		if v := strings.TrimSpace(in.FFprobe); v != "" {
+			p.FFprobe = v
+		}
 		p.Encoder = in.Encoder
 		p.Quality = in.Quality
 		if v := strings.TrimSpace(in.STRMDir); v != "" {
@@ -285,18 +291,6 @@ func (s *Server) handleTMDBPing(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "latencyMs": d.Milliseconds(), "message": "TMDB 连接正常"})
 }
 
-func (s *Server) handleJYingPing(w http.ResponseWriter, r *http.Request) {
-	client := s.jy()
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	d, err := client.Ping(ctx)
-	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "latencyMs": d.Milliseconds(), "error": err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "latencyMs": d.Milliseconds(), "message": "聚影账号登录成功"})
-}
-
 func (s *Server) clearProbeCache() {
 	s.probeMu.Lock()
 	s.probes = map[string]*probeEntry{}
@@ -308,16 +302,23 @@ func (s *Server) ensureHW(force bool) *store.HWCache {
 	defer s.hwMu.Unlock()
 	cfg := s.cfg()
 	ff, fp := media.FindFFmpeg(cfg.Play.FFmpeg, cfg.Play.FFprobe)
-	if !force && cfg.Play.HWCache != nil && cfg.Play.HWCache.FFmpegPath == ff && time.Since(cfg.Play.HWCache.CheckedAt) < 12*time.Hour {
+	ttl := 12 * time.Hour
+	if cfg.Play.HWCache != nil && !cfg.Play.HWCache.FFmpegOK {
+		// A failed probe (e.g. transient environment issue) must not stick for 12h.
+		ttl = 30 * time.Second
+	}
+	if !force && cfg.Play.HWCache != nil && cfg.Play.HWCache.FFmpegPath == ff && time.Since(cfg.Play.HWCache.CheckedAt) < ttl {
 		return cfg.Play.HWCache
 	}
 	hw := media.Detect(context.Background(), ff)
 	_ = s.st.Update(func(d *store.Data) {
 		d.Config.Play.HWCache = hw
-		if ff != "" && d.Config.Play.FFmpeg == "" {
+		// Built-in binaries are resolved automatically on every start, so never
+		// persist their extracted path into the config file.
+		if ff != "" && !media.IsBundled(ff) && d.Config.Play.FFmpeg == "" {
 			d.Config.Play.FFmpeg = ff
 		}
-		if fp != "" && d.Config.Play.FFprobe == "" {
+		if fp != "" && !media.IsBundled(fp) && d.Config.Play.FFprobe == "" {
 			d.Config.Play.FFprobe = fp
 		}
 	})
@@ -328,8 +329,10 @@ func (s *Server) ensureHW(force bool) *store.HWCache {
 func (s *Server) handleHW(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfg()
 	if cfg.Play.HWCache != nil && cfg.Play.HWCache.FFmpegPath == resolveFFmpegCfg(cfg) {
-		writeJSON(w, 200, cfg.Play.HWCache)
-		return
+		if cfg.Play.HWCache.FFmpegOK || time.Since(cfg.Play.HWCache.CheckedAt) < 30*time.Second {
+			writeJSON(w, 200, cfg.Play.HWCache)
+			return
+		}
 	}
 	writeJSON(w, 200, s.ensureHW(false))
 }

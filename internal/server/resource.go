@@ -31,44 +31,32 @@ func (s *Server) jy() *jying.Client {
 	})
 }
 
-func (s *Server) handleJYingMovies(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	page, _ := strconv.Atoi(q.Get("page"))
-	year, _ := strconv.Atoi(q.Get("year"))
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	res, err := s.jy().Search(ctx, q.Get("q"), q.Get("type"), year, page, 20)
-	if err != nil {
-		writeErr(w, 502, err.Error())
-		return
-	}
-	for i := range res.Results {
-		res.Results[i].Cover = s.proxyImg(res.Results[i].Cover)
-	}
-	writeJSON(w, 200, res)
+// findCacheTTL: repeat clicks on the same title are served from memory and
+// never touch jying again until the entry expires.
+const (
+	findCacheTTL = 5 * time.Minute
+	findCooldown = 3 * time.Second
+)
+
+type findCacheEntry struct {
+	res *jying.FindResult
+	at  time.Time
 }
 
-func (s *Server) handleJYingMovie(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
-		writeErr(w, 400, "无效的影片 ID")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	movie, err := s.jy().Detail(ctx, id)
-	if err != nil {
-		writeErr(w, 502, err.Error())
-		return
-	}
-	movie.Cover = s.proxyImg(movie.Cover)
-	resources, _ := s.jy().Resources(ctx, id)
-	if resources == nil {
-		resources = []jying.Resource{}
-	}
-	writeJSON(w, 200, map[string]any{"movie": movie, "resources": resources})
+func (s *Server) clearFindCache() {
+	s.findMu.Lock()
+	s.finds = map[string]*findCacheEntry{}
+	s.findMu.Unlock()
+	s.resMu.Lock()
+	s.resMeta = map[int]*resCacheMeta{}
+	s.lastAccess = time.Time{}
+	s.resMu.Unlock()
 }
 
+// handleFindResources is the ONLY endpoint that talks to jying, and only when
+// the user explicitly clicks "查找 115 资源". One click resolves to a bounded
+// request budget inside Find115 (search → resource list → one link access);
+// repeat clicks within findCacheTTL cost zero upstream requests.
 func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Title         string `json:"title"`
@@ -81,6 +69,35 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "缺少标题")
 		return
 	}
+	key := fmt.Sprintf("%d|%d|%s", in.TMDBID, in.Year, strings.ToLower(strings.TrimSpace(in.Title)))
+	now := time.Now()
+
+	s.findMu.Lock()
+	for k, e := range s.finds {
+		if now.Sub(e.at) >= findCacheTTL {
+			delete(s.finds, k)
+		}
+	}
+	if e := s.finds[key]; e != nil {
+		out := snapshotFindResult(e.res)
+		s.findMu.Unlock()
+		out.Cached = true
+		out.Requests = jying.RequestStats{}
+		writeJSON(w, 200, out)
+		return
+	}
+	if !s.lastFind.IsZero() && now.Sub(s.lastFind) < findCooldown {
+		wait := int((findCooldown - now.Sub(s.lastFind) + time.Second - 1) / time.Second)
+		if wait < 1 {
+			wait = 1
+		}
+		s.findMu.Unlock()
+		writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("操作过于频繁，请 %d 秒后再试", wait))
+		return
+	}
+	s.lastFind = now
+	s.findMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	res, err := s.jy().Find115(ctx, in.Title, in.OriginalTitle, in.Year, in.TMDBID, in.MediaType)
@@ -88,10 +105,36 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
+	nowMeta := time.Now()
 	for i := range res.Candidates {
 		res.Candidates[i].Movie.Cover = s.proxyImg(res.Candidates[i].Movie.Cover)
+		// Stash access tickets / pre-exposed links server-side so later copy /
+		// transfer / cloud-download actions resolve by resourceId without
+		// sending tickets from the client.
+		s.resMu.Lock()
+		for j := range res.Candidates[i].Resources {
+			r := res.Candidates[i].Resources[j]
+			nm := &resCacheMeta{
+				Ticket: r.AccessTicket, IsMagnet: r.IsMagnet(),
+				ShareLink: r.ShareLink, ExtractionCode: r.ExtractionCode,
+				Desc: r.Description, CachedAt: nowMeta,
+			}
+			// Preserve an already-resolved link cache if the ticket is unchanged.
+			if old := s.resMeta[r.ID]; old != nil && old.Ticket == r.AccessTicket && old.Link != "" {
+				nm.Link, nm.ResolvedAt = old.Link, old.ResolvedAt
+				if nm.ShareLink == "" {
+					nm.ShareLink = old.Link
+				}
+			}
+			s.resMeta[r.ID] = nm
+		}
+		s.resMu.Unlock()
 	}
-	writeJSON(w, 200, res)
+	s.findMu.Lock()
+	s.finds[key] = &findCacheEntry{res: res, at: time.Now()}
+	out := snapshotFindResult(res)
+	s.findMu.Unlock()
+	writeJSON(w, 200, out)
 }
 
 // ---------- Transfer ----------
@@ -248,6 +291,28 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
+	// Check 115 login before spending a 聚影 Access request.
+	if strings.TrimSpace(s.cfg().Pan115.Cookie) == "" {
+		writeErr(w, 400, "请先在「系统设置 → 115 网盘」登录账号")
+		return
+	}
+	// Lazy link resolution: if the user clicks 转存 directly without copying
+	// first, resolve once via 聚影 Access (cached afterwards). If they already
+	// copied, the link is in cache and costs ZERO extra Access requests.
+	if strings.TrimSpace(in.ShareLink) == "" && in.ResourceID != 0 {
+		ctx0, cancel0 := context.WithTimeout(r.Context(), 30*time.Second)
+		link, _, _, err := s.resolveResourceLink(ctx0, in.ResourceID)
+		cancel0()
+		if err != nil {
+			writeErr(w, 502, "获取分享链接失败："+err.Error())
+			return
+		}
+		in.ShareLink = link
+	}
+	s.runTransfer(w, r, in)
+}
+
+func (s *Server) runTransfer(w http.ResponseWriter, r *http.Request, in transferReq) {
 	cfg := s.cfg()
 	if strings.TrimSpace(cfg.Pan115.Cookie) == "" {
 		writeErr(w, 400, "请先在「系统设置 → 115 网盘」登录账号")
@@ -291,22 +356,46 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Ensure mount folder in the user's pan.
-	mountCID := cfg.MountCID
+	mountCID, folderName, targetCID, title, err := s.prepareTargetFolder(ctx, client, cfg, in.Title, snap.ShareTitle)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	_ = mountCID
+
+	if err := client.ShareReceive(ctx, shareCode, pwd, fileIDs, targetCID); err != nil {
+		writeErr(w, 502, "115 转存失败："+err.Error())
+		return
+	}
+
+	items, err := s.importTargetFolder(ctx, client, r, targetCID, title, in)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "folder": folderName, "shareTitle": snap.ShareTitle,
+		"targetCid": targetCID, "items": items, "count": len(items),
+	})
+}
+
+// prepareTargetFolder creates/reuses <mount>/<title> inside the user's 115 pan.
+func (s *Server) prepareTargetFolder(ctx context.Context, client *pan115.Client, cfg store.Config, titleIn, fallbackTitle string) (mountCID, folderName, targetCID, title string, err error) {
+	mountCID = cfg.MountCID
 	if mountCID == "" {
 		mountCID, err = client.EnsureFolder(ctx, "0", cfg.Mount)
 		if err != nil {
-			writeErr(w, 502, "创建 115 转存目录失败："+err.Error())
+			err = fmt.Errorf("创建 115 转存目录失败：%w", err)
 			return
 		}
 		_ = s.st.Update(func(d *store.Data) { d.Config.MountCID = mountCID })
 	}
-	title := strings.TrimSpace(in.Title)
+	title = strings.TrimSpace(titleIn)
 	if title == "" {
-		title = snap.ShareTitle
+		title = strings.TrimSpace(fallbackTitle)
 	}
-	folderName := sanitizeName(title)
-	targetCID, err := client.EnsureFolder(ctx, mountCID, folderName)
+	folderName = sanitizeName(title)
+	targetCID, err = client.EnsureFolder(ctx, mountCID, folderName)
 	if err != nil {
 		// mount folder may have been deleted on 115 side: recreate once
 		mountCID, err2 := client.EnsureFolder(ctx, "0", cfg.Mount)
@@ -315,16 +404,16 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 			targetCID, err = client.EnsureFolder(ctx, mountCID, folderName)
 		}
 		if err != nil {
-			writeErr(w, 502, "创建 115 目标目录失败："+err.Error())
-			return
+			err = fmt.Errorf("创建 115 目标目录失败：%w", err)
 		}
 	}
+	return
+}
 
-	if err := client.ShareReceive(ctx, shareCode, pwd, fileIDs, targetCID); err != nil {
-		writeErr(w, 502, "115 转存失败："+err.Error())
-		return
-	}
-
+// importTargetFolder waits for videos to appear in targetCID, builds library
+// entries, writes .strm files and upserts them into the local library.
+func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, r *http.Request, targetCID, title string, in transferReq) ([]store.LibItem, error) {
+	cfg := s.cfg()
 	// Wait for the files to show up and stabilise: 115 receives large folders
 	// incrementally, so stopping at the first non-empty listing misses episodes.
 	var videos []pan115.FileEntry
@@ -348,8 +437,15 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(videos) == 0 {
-		writeErr(w, 502, "转存成功但未在目标目录发现视频文件（可能转存延迟，或分享内没有视频）")
-		return
+		return nil, errors.New("已在目标目录检查但未发现视频文件（可能尚未下载完成，或内容没有视频）")
+	}
+	if strings.TrimSpace(in.ShareLink) == "" {
+		// keep resource source info on items when resolved via offline push
+		s.resMu.Lock()
+		if m := s.resMeta[in.ResourceID]; m != nil && m.ShareLink != "" {
+			in.ShareLink = m.ShareLink
+		}
+		s.resMu.Unlock()
 	}
 
 	mediaType := in.MediaType
@@ -390,12 +486,206 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		items = append(items, it)
 	}
 	if err := s.st.UpsertLibrary(items...); err != nil {
-		writeErr(w, 500, "保存影视库失败："+err.Error())
+		return nil, fmt.Errorf("保存影视库失败：%w", err)
+	}
+	return items, nil
+}
+
+// ---------- Lazy link resolution (聚影 Access) ----------
+// One user action = at most ONE Access API request; cached for 30 minutes so
+// copy -> transfer -> retry never burns extra quota or triggers rate limits.
+
+type resCacheMeta struct {
+	Ticket         string
+	IsMagnet       bool
+	ShareLink      string
+	ExtractionCode string
+	Desc           string
+	Link           string
+	ResolvedAt     time.Time
+	CachedAt       time.Time
+}
+
+const (
+	resLinkTTL        = 30 * time.Minute
+	resAccessCooldown = 1200 * time.Millisecond
+)
+
+type resFlight struct {
+	done chan struct{}
+	link string
+	code string
+	err  error
+}
+
+func snapshotFindResult(res *jying.FindResult) *jying.FindResult {
+	if res == nil {
+		return nil
+	}
+	out := *res
+	out.Candidates = make([]jying.Candidate, len(res.Candidates))
+	copy(out.Candidates, res.Candidates)
+	for i := range out.Candidates {
+		rs := make([]jying.Resource, len(res.Candidates[i].Resources))
+		copy(rs, res.Candidates[i].Resources)
+		out.Candidates[i].Resources = rs
+	}
+	return &out
+}
+
+func (s *Server) resolveResourceLink(ctx context.Context, resourceID int) (link, extractionCode string, usedAccess int, err error) {
+	if resourceID <= 0 {
+		return "", "", 0, errors.New("缺少资源 ID")
+	}
+	s.resMu.Lock()
+	// expire stale metadata entries (>2h) to bound memory
+	now := time.Now()
+	for id, m := range s.resMeta {
+		if now.Sub(m.CachedAt) > 2*time.Hour {
+			delete(s.resMeta, id)
+		}
+	}
+	m := s.resMeta[resourceID]
+	if m != nil {
+		if m.Link != "" && now.Sub(m.ResolvedAt) < resLinkTTL {
+			l, c := m.Link, m.ExtractionCode
+			s.resMu.Unlock()
+			return l, c, 0, nil
+		}
+		lm := strings.ToLower(strings.TrimSpace(m.ShareLink))
+		if m.ShareLink != "" && (!m.IsMagnet || strings.HasPrefix(lm, "magnet:")) {
+			// List API already exposed the link (or magnet URI directly): no Access needed.
+			m.Link = m.ShareLink
+			m.ResolvedAt = now
+			l, c := m.Link, m.ExtractionCode
+			s.resMu.Unlock()
+			return l, c, 0, nil
+		}
+	}
+	// Single-flight per resource: concurrent copy/transfer clicks on the same
+	// entry share ONE Access request instead of hammering 聚影.
+	if s.accessFlight == nil {
+		s.accessFlight = map[int]*resFlight{}
+	}
+	if f := s.accessFlight[resourceID]; f != nil {
+		s.resMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", "", 0, ctx.Err()
+		case <-f.done:
+			return f.link, f.code, 0, f.err
+		}
+	}
+	f := &resFlight{done: make(chan struct{})}
+	s.accessFlight[resourceID] = f
+	// Enforce gentle spacing between Access calls so rapid clicks never burst.
+	last := s.lastAccess
+	wait := time.Duration(0)
+	if !last.IsZero() {
+		wait = resAccessCooldown - now.Sub(last)
+	}
+	s.resMu.Unlock()
+
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			s.resMu.Lock()
+			delete(s.accessFlight, resourceID)
+			f.link, f.code, f.err = "", "", ctx.Err()
+			close(f.done)
+			s.resMu.Unlock()
+			return "", "", 0, ctx.Err()
+		case <-t.C:
+		}
+	}
+	ticket := ""
+	s.resMu.Lock()
+	s.lastAccess = time.Now()
+	if m := s.resMeta[resourceID]; m != nil {
+		ticket = m.Ticket
+	}
+	s.resMu.Unlock()
+	if ticket == "" {
+		err := errors.New("该资源缺少访问票据，请重新点击「查找 115 资源」")
+		s.resMu.Lock()
+		delete(s.accessFlight, resourceID)
+		f.err = err
+		close(f.done)
+		s.resMu.Unlock()
+		return "", "", 0, err
+	}
+
+	actx, acancel := context.WithTimeout(ctx, 15*time.Second)
+	target, aerr := s.jy().Access(actx, resourceID, ticket)
+	acancel()
+	if aerr != nil {
+		s.resMu.Lock()
+		delete(s.accessFlight, resourceID)
+		f.err = aerr
+		close(f.done)
+		s.resMu.Unlock()
+		return "", "", 1, aerr
+	}
+	s.resMu.Lock()
+	ec := ""
+	if m := s.resMeta[resourceID]; m != nil {
+		m.Link = target
+		m.ResolvedAt = time.Now()
+		ec = m.ExtractionCode
+	}
+	s.resMu.Unlock()
+	s.updateCachedFindLink(resourceID, target)
+	s.resMu.Lock()
+	f.link, f.code = target, ec
+	delete(s.accessFlight, resourceID)
+	close(f.done)
+	s.resMu.Unlock()
+	return target, ec, 1, nil
+}
+
+func (s *Server) updateCachedFindLink(resourceID int, link string) {
+	s.findMu.Lock()
+	defer s.findMu.Unlock()
+	for _, e := range s.finds {
+		if e == nil || e.res == nil {
+			continue
+		}
+		for ci := range e.res.Candidates {
+			rs := e.res.Candidates[ci].Resources
+			for ri := range rs {
+				if rs[ri].ID == resourceID {
+					rs[ri].ShareLink = link
+				}
+			}
+		}
+	}
+}
+
+func (s *Server) handleResourceLink(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ResourceID int    `json:"resourceId"`
+		ShareLink  string `json:"shareLink"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if strings.TrimSpace(in.ShareLink) != "" && in.ResourceID == 0 {
+		writeJSON(w, 200, map[string]any{"ok": true, "link": strings.TrimSpace(in.ShareLink), "extractionCode": "", "access": 0})
+		return
+	}
+	link, code, used, err := s.resolveResourceLink(ctx, in.ResourceID)
+	if err != nil {
+		writeErr(w, 502, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"ok": true, "folder": folderName, "shareTitle": snap.ShareTitle,
-		"targetCid": targetCID, "items": items, "count": len(items),
+		"ok": true, "link": link, "extractionCode": code, "access": used,
+		"requests": map[string]int{"access": used, "total": used},
 	})
 }
 

@@ -14,14 +14,9 @@
   const ICON = P.ICON;
   const fmtTime = P.fmtTime;
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
   const SET_SEEK_STEPS = [10, 15, 30, 60, 90];
-
-  function route(view, r, ctx) {
-    const rest = r.params.id || '';
-    if (rest.indexOf('play/') === 0) return viewPlay(view, decodeURIComponent(rest.slice(5)), ctx);
-    return viewHome(view, r, ctx);
-  }
 
   /* ============================================================
      遥控器焦点导航（空间寻路）
@@ -114,260 +109,307 @@
     }
   }
 
+  const D = window.MSDevice;
+
   /* ============================================================
-     TV 首页（遥控器焦点浏览影视库）
+     TV 会话：页面 / 图层焦点管理、遥控器按键分发、虚拟键盘输入
      ============================================================ */
-  async function viewHome(view, r, ctx) {
-    const { api, esc, fmtSize, go, onLeave, emptyState, S } = ctx;
-    const state = { items: [], counts: { all: 0, movie: 0, tv: 0 }, tab: 'all', hero: null };
-    let nav = null, alive = true, clockTimer = null;
+  function isTextLike(el) {
+    if (!el || !el.tagName) return false;
+    if (el.tagName === 'TEXTAREA') return true;
+    if (el.tagName === 'INPUT') return ['search', 'text', 'password', 'url', 'number', 'email', 'tel'].indexOf(el.type || 'text') >= 0;
+    return false;
+  }
+  function isSelectLike(el) {
+    if (!el || !el.tagName) return false;
+    return el.tagName === 'SELECT' || (el.tagName === 'INPUT' && el.type === 'color');
+  }
 
-    view.innerHTML = `<div class="tv-app fade-in" id="tvApp">
-      <div class="tv-bg" id="tvBg"></div>
-      <div class="tv-bg-shade"></div>
-      <header class="tv-head">
-        <div class="tv-brand"><span class="tv-logo">M</span><span class="tv-bname">MetaStream<em>TV</em></span></div>
-        <nav class="tv-tabs" id="tvTabs">
-          <button class="tv-tab on" data-tv-focus data-tab="all">全部 <small></small></button>
-          <button class="tv-tab" data-tv-focus data-tab="movie">电影 <small></small></button>
-          <button class="tv-tab" data-tv-focus data-tab="tv">剧集 <small></small></button>
-        </nav>
-        <div class="tv-head-right">
-          <button class="tv-tab tv-desk" data-tv-focus id="tvDesk">${ICON.desktop}<span>桌面版</span></button>
-          <div class="tv-clock" id="tvClock"></div>
-        </div>
-      </header>
-      <section class="tv-hero" id="tvHero"></section>
-      <section class="tv-section" id="tvSecContinue" hidden>
-        <h2>${ICON.play}<span>继续观看</span></h2>
-        <div class="tv-row" id="tvContinue"></div>
-      </section>
-      <section class="tv-section" id="tvSecAll">
-        <h2>${ICON.film || ''}<span>影视库</span><small id="tvCount"></small></h2>
-        <div class="tv-row" id="tvAll"></div>
-      </section>
-      <div class="tv-empty" id="tvEmpty" hidden></div>
-      <footer class="tv-foot"><span>方向键 移动</span><i></i><span>OK 确认播放</span><i></i><span>返回键 回到桌面版</span></footer>
-    </div>`;
+  function startSession(view, ctx) {
+    const layers = [];            // 图层栈：{ wrap, close, nav, opts, opener, lastFocus }
+    let backFn = null;
+    let alive = true;
+    let clockTimer = null;
+    let refreshSeq = 0;
+    let lastPageFocus = null;
 
-    const app = view.querySelector('#tvApp');
-    const bg = view.querySelector('#tvBg');
-    const hero = view.querySelector('#tvHero');
-    const secContinue = view.querySelector('#tvSecContinue');
-    const rowContinue = view.querySelector('#tvContinue');
-    const rowAll = view.querySelector('#tvAll');
-    const countEl = view.querySelector('#tvCount');
-    const emptyEl = view.querySelector('#tvEmpty');
-    const tabsEl = view.querySelector('#tvTabs');
-    const clockEl = view.querySelector('#tvClock');
+    const pageNav = createNav(view, (el) => { if (!isTextLike(el)) lastPageFocus = el; });
 
-    const fmtClock = () => {
-      const d = new Date();
-      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-    };
-    const paintClock = () => { clockEl.textContent = fmtClock(); };
+    const topLayer = () => layers[layers.length - 1] || null;
+    const activeNav = () => { const t = topLayer(); return t ? t.nav : pageNav; };
+    const activeRoot = () => { const t = topLayer(); return t ? t.wrap : view; };
 
-    const progressOf = (it) => it.episodeCount > 1 ? (it.seriesPct || 0) : (it.duration > 0 && it.playPos > 0 ? Math.min(100, Math.round(it.playPos / it.duration * 100)) : 0);
-    const epOf = (it) => (it.season || it.episode) ? `S${String(it.season || 0).padStart(2, '0')}E${String(it.episode || 0).padStart(2, '0')}` : '';
-    const hasProgress = (it) => it.episodeCount > 1 ? ((it.seriesPct || 0) > 0 || (it.watchedCount || 0) > 0) : it.playPos > 20;
-    const itemById = (id) => state.items.find((x) => x.id === id);
-
-    function cardHTML(it, idx) {
-      const pct = progressOf(it);
-      const art = it.poster || it.backdrop || '';
-      const ep = epOf(it);
-      const isSeries = it.mediaType === 'tv' && it.episodeCount > 1;
-      const tag = it.mediaType === 'tv' ? (isSeries ? `共 ${it.episodeCount} 集` : (ep || '剧集')) : '电影';
-      const sub = isSeries
-        ? `${fmtSize(it.size)} · 已看 ${it.watchedCount || 0}/${it.episodeCount} 集`
-        : `${fmtSize(it.size)}${pct > 0 ? ' · 已看 ' + pct + '%' : ''}`;
-      return `<button class="tv-card" data-tv-focus data-id="${esc(it.id)}" data-idx="${idx}">
-        <div class="tv-card-poster">
-          ${art ? `<img src="${esc(art)}" loading="lazy" alt="${esc(it.title)}">` : `<div class="tv-card-ph">${ICON.film || ''}</div>`}
-          <span class="tv-card-tag">${tag}</span>
-          ${pct > 0 ? `<div class="tv-card-bar"><i style="width:${pct}%"></i></div>` : ''}
-        </div>
-        <div class="tv-card-t">${esc(it.title)}</div>
-        <div class="tv-card-s">${sub}</div>
-      </button>`;
+    function pickIn(root, nav, sel, prefer) {
+      if (!root || !root.isConnected) return false;
+      let el = null;
+      if (sel) { try { el = root.querySelector(sel); } catch (e) {} }
+      const all = nav.list();
+      if (el && all.indexOf(el) >= 0) { nav.focus(el, { scroll: true }); return true; }
+      if (!all.length) return false;
+      const target = (prefer && all.indexOf(prefer) >= 0) ? prefer : all[0];
+      nav.focus(target, { scroll: true });
+      return true;
     }
 
-    function paintHero(it) {
-      if (!it) {
-        hero.innerHTML = '';
-        bg.style.backgroundImage = 'none';
-        return;
-      }
-      const art = it.backdrop || it.poster || '';
-      bg.style.backgroundImage = art ? `url('${art.replace(/'/g, '%27')}')` : 'none';
-      const pct = progressOf(it);
-      const ep = epOf(it);
-      const isSeries = it.mediaType === 'tv' && it.episodeCount > 1;
-      hero.innerHTML = `<div class="tv-hero-body">
-        <div class="tv-hero-eyebrow">${ICON.play}<span>${it.mediaType === 'tv' ? '剧集' : '电影'}${isSeries ? ` · 共 ${it.episodeCount} 集` : (ep ? ' · ' + ep : '')}</span></div>
-        <h1>${esc(it.title)}</h1>
-        <div class="tv-hero-meta">
-          <span>${fmtSize(it.size)}</span>
-          ${isSeries && (it.watchedCount > 0 || pct > 0) ? `<span>已看 ${it.watchedCount || 0} / ${it.episodeCount} 集</span>` : ''}
-          ${pct > 0 ? `<span>已观看 ${pct}%</span><span>上次看到 ${fmtTime(it.playPos)}${ep ? ' · ' + ep : ''}</span>` : ''}
-          ${it.strmPath ? '<span>STRM 已生成</span>' : ''}
-        </div>
-        ${pct > 0 ? `<div class="tv-hero-bar"><i style="width:${pct}%"></i></div>` : ''}
-        <div class="tv-hero-cta">${ICON.play}<span>${pct > 0 ? (pct >= 98 ? '重新播放' : '继续播放') : '开始播放'}</span><kbd>OK</kbd></div>
-      </div>`;
-    }
-
-    function paintTabs() {
-      const c = state.counts || {};
-      tabsEl.querySelectorAll('[data-tab]').forEach((b) => {
-        const k = b.dataset.tab;
-        b.classList.toggle('on', k === state.tab);
-        const s = b.querySelector('small');
-        if (s) s.textContent = c[k] != null ? c[k] : '';
+    function pageRefresh(sel) {
+      const seq = ++refreshSeq;
+      requestAnimationFrame(() => {
+        if (!alive || seq !== refreshSeq) return;
+        const top = topLayer();
+        if (top) {
+          if (!top.wrap.isConnected) return;
+          const cur = top.nav.current;
+          const prefer = cur && cur.isConnected ? cur : (top.lastFocus && top.lastFocus.isConnected ? top.lastFocus : null);
+          pickIn(top.wrap, top.nav, sel, prefer);
+        } else {
+          const cur = pageNav.current;
+          const prefer = cur && cur.isConnected ? cur : (lastPageFocus && lastPageFocus.isConnected ? lastPageFocus : null);
+          pickIn(view, pageNav, sel, prefer);
+        }
       });
     }
 
-    function paintRows(focusFirst) {
-      const list = state.items.filter((it) => state.tab === 'all' || (state.tab === 'tv' ? it.mediaType === 'tv' : it.mediaType !== 'tv'));
-      const cont = list.filter(hasProgress);
-      secContinue.hidden = !(state.tab === 'all' && cont.length > 0);
-      rowContinue.innerHTML = cont.map(cardHTML).join('');
-      rowAll.innerHTML = list.map(cardHTML).join('');
-      countEl.textContent = `共 ${list.length} 部`;
-      if (!list.length) {
-        secContinue.hidden = true;
-        secAllHidden(true);
-        emptyEl.hidden = false;
-        emptyEl.innerHTML = `<div class="tv-empty-in">
-          <div class="tv-empty-t">${state.items.length ? '这个分类下暂无内容' : '影视库还是空的'}</div>
-          <div class="tv-empty-d">${state.items.length ? '按方向键切换上方分类试试。' : '请先在桌面版「发现」页把 115 分享转存到影视库，这里会自动出现。'}</div>
-          <button class="tv-tab tv-empty-btn" data-tv-focus id="tvGoDesk">${ICON.desktop}<span>打开桌面版「发现」页</span></button>
-        </div>`;
-      } else {
-        emptyEl.hidden = true;
-        secAllHidden(false);
-      }
-      const first = list.length ? (secContinue.hidden ? rowAll.querySelector('.tv-card') : rowContinue.querySelector('.tv-card')) : emptyEl.querySelector('[data-tv-focus]');
-      const wantFocus = focusFirst != null ? focusFirst : true;
-      if (wantFocus && first && nav) {
-        nav.focus(first, { scroll: false });
-      } else if (nav) {
-        const cur = nav.current;
-        if (cur && cur.classList && cur.closest && !cur.isConnected) {
-          const fb = rowAll.querySelector('.tv-card') || tabsEl.querySelector('[data-tv-focus]');
-          if (fb) nav.focus(fb, { scroll: false });
+    function layerPush(wrap, close, opts) {
+      opts = opts || {};
+      const parent = topLayer();
+      const opener = parent ? (parent.nav.current || parent.lastFocus) : (pageNav.current || lastPageFocus);
+      const entry = { wrap, close, opts, opener, lastFocus: null, nav: null };
+      entry.nav = createNav(wrap, (el) => { if (!isTextLike(el)) entry.lastFocus = el; });
+      layers.push(entry);
+    }
+    function layerPop(wrap) {
+      const i = layers.findIndex((l) => l.wrap === wrap);
+      if (i < 0) return;
+      const entry = layers.splice(i, 1)[0];
+      try { entry.nav.blur(); } catch (e) {}
+      const seq = ++refreshSeq;
+      requestAnimationFrame(() => {
+        if (!alive || seq !== refreshSeq) return;
+        const top = topLayer();
+        if (top) {
+          const prefer = (top.nav.current && top.nav.current.isConnected) ? top.nav.current
+            : (entry.opener && top.wrap.contains(entry.opener) ? entry.opener : top.lastFocus);
+          pickIn(top.wrap, top.nav, null, prefer && prefer.isConnected ? prefer : null);
+        } else {
+          const prefer = entry.opener && view.contains(entry.opener) ? entry.opener : lastPageFocus;
+          pickIn(view, pageNav, null, prefer && prefer.isConnected ? prefer : null);
         }
-      }
-      const focused = nav && nav.current;
-      if (focused && focused.dataset && focused.dataset.id) {
-        const it = itemById(focused.dataset.id);
-        if (it) paintHero(it);
-      } else {
-        const base = state.tab === 'all' ? (cont[0] || list[0]) : list[0];
-        if (base) paintHero(base);
-      }
+      });
     }
-    function secAllHidden(v) {
-      const el = view.querySelector('#tvSecAll');
-      if (el) el.style.visibility = v ? 'hidden' : '';
+    function layerRefresh(wrap, sel) {
+      const top = topLayer();
+      if (!top || top.wrap !== wrap) return;
+      pageRefresh(sel);
     }
 
-    nav = createNav(app, (el) => {
-      if (el.dataset && el.dataset.id) {
-        const it = itemById(el.dataset.id);
-        if (it) paintHero(it);
-      }
-    });
+    const dev = {
+      kind: 'tv', tf: 'data-tv-focus',
+      go(p) { ctx.go('tv/' + p); },
+      exitToDesktop() { ctx.go('discover'); },
+      setBack(fn) { backFn = fn; },
+      pageRefresh, layerPush, layerPop, layerRefresh,
+    };
 
+    /* ---------- 时钟 ---------- */
+    function paintClock() {
+      const d = new Date();
+      const txt = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+      document.querySelectorAll('[data-tv-clock]').forEach((el) => { el.textContent = txt; });
+    }
+
+    /* ---------- 虚拟键盘（遥控器输入文本） ---------- */
+    const KB_LAYOUT = {
+      abc: ['1234567890', 'qwertyuiop', 'asdfghjkl', 'zxcvbnm'],
+      ABC: ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'],
+      sym: ['!@#$%^&*()', '-_=+[]{}', ';:\'",.<>', '/?\\|~`'],
+    };
+
+    function openKeyboard(input) {
+      let layout = 'abc';
+      let buf = String(input.value || '');
+      const multi = input.tagName === 'TEXTAREA';
+      const label = input.getAttribute('aria-label') || input.getAttribute('placeholder') || '输入内容';
+      const previewHTML = () => (buf ? `<span>${esc(buf)}</span>` : '<span class="ds-kb-empty">（空）</span>') + '<i class="ds-kb-caret"></i>';
+
+      function kbHTML() {
+        const rows = KB_LAYOUT[layout];
+        const nextLayout = layout === 'abc' ? 'ABC' : layout === 'ABC' ? 'sym' : 'abc';
+        const nextLabel = layout === 'abc' ? '大写' : layout === 'ABC' ? '符号' : '小写';
+        return `<div class="ds-kb">
+          <div class="ds-sheet-head">
+            <div class="ds-sheet-title"><b>${esc(label)}</b><span>方向键选字 · OK 输入字符 · 返回 取消</span></div>
+            <button class="ds-icon-btn" data-kb-cancel aria-label="关闭">${ICON.x}</button>
+          </div>
+          <div class="ds-kb-preview" id="dsKbPrev">${previewHTML()}</div>
+          <div class="ds-kb-keys">
+            ${rows.map((row) => `<div class="ds-kb-row">${Array.from(row).map((ch) => `<button class="ds-kb-key" data-tv-focus data-kb="${esc(ch)}">${esc(ch)}</button>`).join('')}</div>`).join('')}
+            <div class="ds-kb-row ds-kb-special">
+              <button class="ds-kb-key wide" data-tv-focus data-kb-layout="${nextLayout}">${nextLabel}</button>
+              ${multi ? `<button class="ds-kb-key wide" data-tv-focus data-kb="\n">换行</button>` : ''}
+              <button class="ds-kb-key wide" data-tv-focus data-kb=" ">空格</button>
+              <button class="ds-kb-key wide" data-tv-focus data-kb-bs>${ICON.back} 退格</button>
+              <button class="ds-kb-key wide" data-tv-focus data-kb-clear>清空</button>
+              <button class="ds-kb-key wide accent" data-tv-focus data-kb-done>${ICON.check} 完成</button>
+            </div>
+          </div>
+          <div class="ds-kb-hint">完成后会写入输入框并触发搜索 / 保存；按返回键取消不修改原内容。</div>
+        </div>`;
+      }
+
+      const layer = D.openLayer(dev, { variant: 'kb', html: kbHTML(), focusSel: '.ds-kb-row [data-tv-focus]' });
+      const paintPrev = () => {
+        const el = layer.panel.querySelector('#dsKbPrev');
+        if (el) el.innerHTML = previewHTML();
+      };
+      layer.panel.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-kb],[data-kb-bs],[data-kb-clear],[data-kb-layout],[data-kb-done],[data-kb-cancel]');
+        if (!b) return;
+        if (b.hasAttribute('data-kb-cancel')) { layer.close(); return; }
+        if (b.hasAttribute('data-kb-done')) {
+          const val = buf;
+          layer.close();
+          input.value = val;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          const bar = input.closest('.ds-searchbar');
+          if (bar) { const go = bar.querySelector('#dsGo'); if (go) go.click(); }
+          return;
+        }
+        if (b.hasAttribute('data-kb-layout')) {
+          layout = b.getAttribute('data-kb-layout') || 'abc';
+          layer.setHTML(kbHTML(), '.ds-kb-row [data-tv-focus]');
+          return;
+        }
+        if (b.hasAttribute('data-kb-bs')) { buf = buf.slice(0, -1); paintPrev(); return; }
+        if (b.hasAttribute('data-kb-clear')) { buf = ''; paintPrev(); return; }
+        const ch = b.getAttribute('data-kb');
+        if (ch != null) { buf += ch; paintPrev(); }
+      });
+    }
+
+    function stepSelectLike(el, dir) {
+      if (el.tagName === 'SELECT') {
+        const n = el.options.length;
+        if (!n) return;
+        el.selectedIndex = (el.selectedIndex + dir + n) % n;
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return;
+      }
+      if (el.tagName === 'INPUT' && el.type === 'color') {
+        const list = (D && D.ACCENTS) || [];
+        if (!list.length) return;
+        const cur = String(el.value || '').toLowerCase();
+        let i = list.indexOf(cur);
+        i = i < 0 ? (dir > 0 ? 0 : list.length - 1) : (i + dir + list.length) % list.length;
+        el.value = list[i];
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+
+    /* ---------- 遥控器按键 ---------- */
     function onKey(e) {
+      if (!alive) return;
+      if (e.defaultPrevented) return;
       const k = evKey(e);
       if (!k) return;
+      const top = topLayer();
+      const nav = top ? top.nav : pageNav;
+      const root = top ? top.wrap : view;
+      const ae = document.activeElement;
+      const editing = isTextLike(ae) && root.contains(ae);
+
+      if (top && typeof top.opts.onKey === 'function') {
+        if (top.opts.onKey(e, k) === true || e.defaultPrevented) return;
+      }
+
+      if (editing) {
+        if (k === 'left' || k === 'right') return;                       // 移动光标，交给输入框
+        if (k === 'ok' || k === 'menu') { e.preventDefault(); e.stopPropagation(); openKeyboard(ae); return; }
+        if (k === 'back') {
+          if (e.key === 'Backspace' || e.keyCode === 8) return;          // 退格删除字符
+          e.preventDefault(); e.stopPropagation();
+          const prev = top ? top.lastFocus : lastPageFocus;
+          ae.blur();
+          pickIn(root, nav, null, prev && prev.isConnected ? prev : null);
+          return;
+        }
+        if (k === 'up' || k === 'down') {
+          e.preventDefault(); e.stopPropagation();
+          ae.blur();
+          const moved = nav.current ? nav.move(k) : false;
+          if (!moved) pickIn(root, nav, null, null);
+          return;
+        }
+        return;                                                          // 其它可打印字符直接输入
+      }
+
+      if (isSelectLike(ae) && root.contains(ae)) {
+        if (k === 'left' || k === 'right' || k === 'ok') {
+          e.preventDefault(); e.stopPropagation();
+          stepSelectLike(ae, k === 'left' ? -1 : 1);
+          return;
+        }
+      }
+
       if (k === 'left' || k === 'right' || k === 'up' || k === 'down') {
-        e.preventDefault();
-        if (nav.move(k)) paintTabsActiveOnly();
+        e.preventDefault(); e.stopPropagation();
+        nav.move(k);
         return;
       }
       if (k === 'ok') {
-        e.preventDefault();
-        const c = nav.current;
-        if (c) c.click();
+        e.preventDefault(); e.stopPropagation();
+        const cur = nav.current;
+        if (cur) cur.click();
         return;
       }
       if (k === 'back') {
-        e.preventDefault();
-        go('discover');
+        e.preventDefault(); e.stopPropagation();
+        if (top) {
+          if (typeof top.opts.onBack === 'function') top.opts.onBack(); else top.close();
+          return;
+        }
+        if (backFn) backFn();
         return;
       }
-      if (k === 'menu') {
-        e.preventDefault();
-        go('m');
-      }
-    }
-    function paintTabsActiveOnly() {
-      const c = nav.current;
-      if (c && c.dataset && c.dataset.tab) {
-        // 焦点落在顶部分类上时，不改变筛选值，只有 OK 才切换
-      }
+      if (k === 'menu') { e.preventDefault(); e.stopPropagation(); }
     }
 
-    app.addEventListener('click', (e) => {
-      const card = e.target.closest('.tv-card');
-      if (card) { go('tv/play/' + encodeURIComponent(card.dataset.id)); return; }
-      const tab = e.target.closest('[data-tab]');
-      if (tab) {
-        if (state.tab === tab.dataset.tab) return;
-        state.tab = tab.dataset.tab;
-        paintTabs();
-        paintRows(false);
-        return;
-      }
-      if (e.target.closest('#tvDesk') || e.target.closest('#tvGoDesk')) { go('discover'); return; }
-      const b = e.target.closest('.tv-card') || e.target.closest('[data-tv-focus]');
-      if (b && nav) nav.focus(b, { scroll: false });
-    });
-    app.addEventListener('mousemove', (e) => {
-      // 桌面调试时鼠标悬停同步焦点
-      if (e.pointerType === 'touch') return;
-      const card = e.target.closest('[data-tv-focus]');
-      if (card && nav && nav.current !== card) nav.focus(card, { scroll: false });
-    });
-
-    window.addEventListener('keydown', onKey);
-    paintClock();
-    clockTimer = setInterval(paintClock, 15000);
-    onLeave(() => {
+    function destroy() {
+      if (!alive) return;
       alive = false;
       window.removeEventListener('keydown', onKey);
       clearInterval(clockTimer);
-      if (nav) nav.blur();
-    });
-
-    // 加载影视库
-    try {
-      const data = await api('/api/library?pageSize=200&sort=played&page=1');
-      if (!alive) return;
-      state.items = data.items || [];
-      state.counts = data.counts || { all: state.items.length, movie: 0, tv: 0 };
-      paintTabs();
-      paintRows(true);
-    } catch (e) {
-      if (!alive) return;
-      emptyEl.hidden = false;
-      emptyEl.innerHTML = `<div class="tv-empty-in">
-        <div class="tv-empty-t">加载影视库失败</div>
-        <div class="tv-empty-d">${esc(e.message || String(e))}</div>
-        <button class="tv-tab tv-empty-btn" data-tv-focus id="tvGoDesk">${ICON.desktop}<span>打开桌面版</span></button>
-      </div>`;
-      const b = emptyEl.querySelector('[data-tv-focus]');
-      if (b && nav) nav.focus(b, { scroll: false });
+      try { pageNav.blur(); } catch (e) {}
+      layers.forEach((l) => { try { l.nav.blur(); } catch (e) {} });
+      layers.length = 0;
+      document.querySelectorAll('#layers .ds-layer.ds-tv').forEach((el) => el.remove());
     }
+
+    window.addEventListener('keydown', onKey);
+    paintClock();
+    clockTimer = setInterval(paintClock, 10000);
+
+    return { dev, destroy, pageRefresh };
+  }
+
+  function route(view, r, ctx) {
+    const rest = r.params.id || '';
+    if (rest.indexOf('play/') === 0) return viewPlay(view, decodeURIComponent(rest.slice(5)), ctx);
+    const s = startSession(view, ctx);
+    ctx.onLeave(() => s.destroy());
+    if (rest.indexOf('detail') === 0) return D.viewDetail(view, r, ctx, s.dev);
+    if (rest.indexOf('search') === 0) return D.viewSearch(view, r, ctx, s.dev);
+    if (rest.indexOf('settings') === 0) return D.viewSettings(view, r, ctx, s.dev);
+    if (rest.indexOf('discover') === 0) return D.viewDiscover(view, r, ctx, s.dev);
+    return D.viewLibrary(view, r, ctx, s.dev);
   }
 
   /* ============================================================
      TV 播放器
      ============================================================ */
   async function viewPlay(view, id, ctx) {
-    const { esc, fmtSize, go, onLeave, emptyState } = ctx;
+    const { esc, fmtSize, go, onLeave, emptyState, copyText, probeDesc, audioDescOf, api } = ctx;
     if (!id) { view.innerHTML = emptyState(ICON.alert, '参数缺失', '缺少播放 ID'); return; }
 
     const prefs = P.loadPrefs('tv');
@@ -380,6 +422,7 @@
     let overlayKind = '', overlayRetry = null;
     let nav = null, lastAction = null, setIdx = 0;
     let booted = false;
+    let moviePlaylist = null;   // 非剧集时「片单」抽屉的电影列表
 
     document.documentElement.classList.add('in-tvplayer');
     view.innerHTML = `<div class="tvp" id="tvp">
@@ -411,18 +454,23 @@
           <button class="tvp-btn" data-tv-focus data-act="eps" id="tvpEps">${ICON.list}<span>选集</span></button>
           <button class="tvp-btn" data-tv-focus data-act="rate" id="tvpRate">${ICON.speed}<span>倍速 1.0x</span></button>
           <button class="tvp-btn" data-tv-focus data-act="quality" id="tvpQual">${ICON.zoom}<span>画质 1080P</span></button>
+          <button class="tvp-btn" data-tv-focus data-act="sub" id="tvpSubBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="M10.5 10a2.5 2.5 0 1 0 0 4M17.5 10a2.5 2.5 0 1 0 0 4"/></svg><span>字幕</span></button>
           <button class="tvp-btn" data-tv-focus data-act="settings" id="tvpSet">${ICON.gear}<span>设置</span></button>
           <button class="tvp-btn" data-tv-focus data-act="exit" id="tvpExit">${ICON.back}<span>退出</span></button>
         </div>
         <div class="tvp-hints" id="tvpHints"></div>
       </div>
       <aside class="tvp-drawer" id="tvpEpsDrawer" hidden>
-        <div class="tvp-drawer-head"><h3>${ICON.list} 选集</h3><span id="tvpEpsCount"></span></div>
+        <div class="tvp-drawer-head"><h3>${ICON.list} <b id="tvpEpsTitle">选集</b></h3><span id="tvpEpsCount"></span></div>
         <div class="tvp-eps" id="tvpEpsList"></div>
       </aside>
       <aside class="tvp-drawer tvp-set-drawer" id="tvpSetDrawer" hidden>
         <div class="tvp-drawer-head"><h3>${ICON.gear} 播放设置</h3><span>← → 调整 · OK 确认 · 返回</span></div>
         <div class="tvp-set" id="tvpSetList"></div>
+      </aside>
+      <aside class="tvp-drawer" id="tvpSubDrawer" hidden style="width:min(30em,48vw)">
+        <div class="tvp-drawer-head"><h3><b>字幕</b></h3><span>方向键选择 · OK 确认 · 返回关闭</span></div>
+        <div class="tvp-set" id="tvpSubList" style="display:block"></div>
       </aside>
     </div>`;
 
@@ -436,8 +484,10 @@
     const hintsEl = $('#tvpHints');
     const actionsEl = $('#tvpActions');
     const playBtn = $('#tvpPlay'), prevBtn = $('#tvpPrev'), nextBtn = $('#tvpNext'), epsBtn = $('#tvpEps'), rateBtn = $('#tvpRate'), qualBtn = $('#tvpQual'), setBtn = $('#tvpSet');
-    const epsDrawer = $('#tvpEpsDrawer'), epsList = $('#tvpEpsList'), epsCount = $('#tvpEpsCount');
+    const epsDrawer = $('#tvpEpsDrawer'), epsList = $('#tvpEpsList'), epsCount = $('#tvpEpsCount'), epsTitle = $('#tvpEpsTitle');
     const setDrawer = $('#tvpSetDrawer'), setList = $('#tvpSetList');
+    const subDrawer = $('#tvpSubDrawer'), subList = $('#tvpSubList'), subBtn = $('#tvpSubBtn');
+    let subDrawerCleanup = null, subFocusTimer = null, subObs = null;
 
     const HINT_PROGRESS = '← → 快退 / 快进（暂停并定位，OK 确认） · OK 播放/暂停 · ↑ 操作栏 · 菜单键 设置 · 返回 收起';
     const HINT_ACTIONS = '← → 选择按钮 · OK 确认 · ↓ 回到进度条 · 返回 收起';
@@ -547,6 +597,8 @@
     /* ---------- 进度条与按钮绘制 ---------- */
 
     function paintProgress(pos, dur, preview) {
+      // 快照过期导致 dur=0 时回查内核，避免切画质后显示 --:-- 且无法定位
+      dur = dur || (core ? (core.getState().duration || 0) : 0);
       const pct = dur > 0 ? clamp(pos / dur * 100, 0, 100) : 0;
       fillEl.style.width = pct + '%';
       knobEl.style.left = pct + '%';
@@ -563,7 +615,8 @@
       rateBtn.innerHTML = ICON.speed + `<span>倍速 ${Number(state.rate || 1)}x</span>`;
       qualBtn.innerHTML = ICON.zoom + `<span>画质 ${P.QLABEL[state.quality] || '1080P'}</span>`;
       const hasEps = !!(info && info.episodes && info.episodes.length > 1);
-      epsBtn.style.display = hasEps ? '' : 'none';
+      epsBtn.style.display = '';
+      epsBtn.innerHTML = ICON.list + `<span>${hasEps ? '选集' : '片单'}</span>`;
       const noPrev = !(info && info.prevId), noNext = !(info && info.nextId);
       prevBtn.classList.toggle('disabled', noPrev);
       nextBtn.classList.toggle('disabled', noNext);
@@ -665,29 +718,51 @@
       const st = core ? core.getState() : state;
       const sk = core ? core.getSkip() : { intro: 0, outro: 0 };
       const pr = core ? core.getPrefs() : prefs;
-      return [
+      const auds = (info && info.probe && info.probe.audios) || [];
+      const audioLabel = (a, i) => [a.language, a.title].filter(Boolean).join(' · ') || ('音轨 ' + (i + 1));
+      const curAudio = core ? core.getAudio() : 0;
+      const rows = [
         { key: 'rate', label: '倍速播放', value: Number(st.rate || 1) + 'x', hint: '← → 切换' },
         { key: 'quality', label: '画质', value: P.QLABEL[st.quality] || '1080P', hint: '← → 切换，从当前进度续播' },
+      ];
+      if (info && info.toneMap) rows.push({ key: 'colorFix', label: '转码正色', value: pr.colorFix ? '开启 · HDR→SDR' : '关闭 · 原画直通', hint: '直通偏色（发灰 / 发绿 / 发紫）时开启，强制色调映射转码' });
+      if (auds.length > 1) rows.push({ key: 'audio', label: '音轨', value: audioLabel(auds[curAudio] || auds[0], curAudio), hint: '← → 切换音轨，从当前进度重新起播' });
+      rows.push({ key: 'sub', label: '字幕', value: core && core.subLabel ? core.subLabel() : '关闭', hint: 'OK 打开字幕面板与在线搜索 · ← → 调整延迟偏移' });
+      rows.push(
         { key: 'intro', label: '跳过片头', value: sk.intro > 0 ? fmtTime(sk.intro) : '关闭', hint: '← → ±5 秒 · OK 设为当前 ' + fmtTime(st.pos || 0) },
         { key: 'outro', label: '跳过片尾', value: sk.outro > 0 ? fmtTime(sk.outro) : '关闭', hint: '← → ±5 秒 · OK 设为剩余 ' + fmtTime(Math.max(0, (st.duration || 0) - (st.pos || 0))) },
         { key: 'autoNext', label: '自动连播下一集', value: pr.autoNext ? '开启' : '关闭', hint: '← → / OK 切换' },
         { key: 'seekStep', label: '快进 / 快退步长', value: Math.max(5, Number(pr.seekStepTV) || 30) + ' 秒', hint: '← → 切换' },
-        { key: 'exit', label: '退出播放', value: '返回影视库', hint: 'OK 确认退出' },
-      ];
+        { key: 'restart', label: '从头播放', value: 'OK 重新起播', hint: '清除软件编码覆盖并从 0:00 开始' },
+        { key: 'copy', label: '复制播放地址', value: 'OK 复制', hint: '复制当前流地址，可粘贴到外部播放器' },
+        { key: 'shot', label: '截图', value: 'OK 保存', hint: '保存当前画面为 JPG 图片' },
+        { key: 'pip', label: '画中画', value: 'OK 切换', hint: '小窗播放，需浏览器支持' },
+        { key: 'cast', label: '投屏', value: 'OK 投屏', hint: '投屏到其他设备，不支持时复制播放地址' },
+        { key: 'exit', label: '退出播放', value: '返回影视库', hint: 'OK 确认退出' }
+      );
+      return rows;
     }
     function paintSet() {
       const rows = setRows();
       setIdx = clamp(setIdx, 0, rows.length - 1);
+      const infoHTML = `<div class="tvp-sinfo">
+        <div><span>播放策略</span><b>${esc((info && info.reason) || '—')}</b></div>
+        <div><span>视频流</span><b>${esc(probeDesc(info && info.probe))}</b></div>
+        <div><span>音频流</span><b>${esc(audioDescOf(info && info.probe))}</b></div>
+        <div><span>STRM 文件</span><b>${info && info.strm ? esc(info.strm) : '未生成（可在影视库中补生成）'}</b></div>
+        <div><span>文件</span><b>${esc((info && info.fileName) || '')}</b></div>
+      </div>`;
       setList.innerHTML = rows.map((r, i) => `<div class="tvp-srow ${i === setIdx ? 'tv-focused' : ''}" data-tv-focus data-row="${i}" tabindex="-1">
         <div class="tvp-slabel"><b>${esc(r.label)}</b><small>${esc(r.hint || '')}</small></div>
         <div class="tvp-sval">${r.value === '开启' ? '<em class="on">开启</em>' : r.value === '关闭' ? '<em class="off">关闭</em>' : esc(r.value)}</div>
-      </div>`).join('');
+      </div>`).join('') + infoHTML;
       const el = setList.querySelector('[data-row="' + setIdx + '"]');
       if (nav && el) nav.focus(el, { scroll: false });
     }
     function openSetDrawer() {
       if (!core || overlayKind) return;
       if (seeking) { seeking = false; tvp.classList.remove('seeking'); }
+      hideSubOnly();
       drawer = 'set'; setIdx = 0;
       tvp.classList.add('drawer-open');
       setDrawer.hidden = false;
@@ -719,6 +794,18 @@
         const cur = core.getSkip();
         cur[key] = Math.max(0, cur[key] + dir * 5);
         core.setSkip(cur);
+      } else if (key === 'audio') {
+        const auds = (info && info.probe && info.probe.audios) || [];
+        if (auds.length > 1) {
+          const cur = core.getAudio() || 0;
+          core.setAudio((cur + dir + auds.length) % auds.length);
+        }
+      } else if (key === 'sub') {
+        const s = core.getSub && core.getSub();
+        if (s) { s.setOffset(s.state().offset + dir * 0.5); pill('字幕延迟 ' + (s.state().offset >= 0 ? '+' : '') + s.state().offset.toFixed(1) + 's', 1400); }
+      } else if (key === 'colorFix') {
+        core.setColorFix(!core.getColorFix());
+        pill(core.getColorFix() ? '已开启转码正色（HDR→SDR 色调映射）' : '已切回原画直通（不重新编码）', 2000);
       } else if (key === 'autoNext') {
         pr.autoNext = !pr.autoNext;
         P.savePrefs('tv', pr);
@@ -729,6 +816,26 @@
         pr.seekStepTV = SET_SEEK_STEPS[i];
         P.savePrefs('tv', pr);
       }
+    }
+    function copyPlayUrl() {
+      if (!core) return;
+      const u = core.playUrl();
+      if (!u) { pill('播放地址尚未就绪', 1800); return; }
+      copyText(u, '播放地址已复制');
+    }
+    async function togglePip() {
+      try {
+        if (document.pictureInPictureElement) { await document.exitPictureInPicture(); pill('已退出画中画', 1600); return; }
+        if (video.requestPictureInPicture) { await video.requestPictureInPicture(); pill('已进入画中画', 1600); }
+        else pill('当前浏览器不支持画中画', 2200);
+      } catch (e) { pill('画中画不可用：' + ((e && e.message) || e), 2600); }
+    }
+    async function castVideo() {
+      const remote = video && video.remote;
+      if (remote && remote.state !== 'disconnected') {
+        try { await remote.prompt(); return; } catch (e) {}
+      }
+      copyPlayUrl();
     }
     function activateSetRow(key) {
       if (!core) return;
@@ -743,6 +850,19 @@
         cur.outro = Math.max(0, Math.ceil((st.duration || 0) - (st.pos || 0)));
         core.setSkip(cur);
         pill('片尾已设为 ' + fmtTime(cur.outro), 1800);
+      } else if (key === 'restart') {
+        core.restart();
+        pill('已从头开始播放', 1800);
+      } else if (key === 'copy') {
+        copyPlayUrl();
+      } else if (key === 'shot') {
+        D.takeShot({ video, id, title: (info && info.title) || '', kind: st.kind || state.kind, pos: st.pos || state.pos }, ctx);
+      } else if (key === 'pip') {
+        togglePip();
+      } else if (key === 'cast') {
+        castVideo();
+      } else if (key === 'sub') {
+        openSubDrawer();
       } else if (key === 'exit') {
         go('tv');
         return;
@@ -753,19 +873,48 @@
 
     /* ---------- 选集面板 ---------- */
 
+    function paintEpisodes() {
+      const eps = (info && info.episodes) || [];
+      epsTitle.textContent = '选集';
+      epsCount.textContent = `共 ${eps.length} 集`;
+      epsList.innerHTML = eps.map((ep) => `<button class="tvp-ep ${ep.id === id ? 'on' : ''}" data-tv-focus data-ep="${esc(ep.id)}">
+        <b>${esc(ep.label)}</b><span>${esc(String(ep.fileName || '').replace(/\.[^.]+$/, ''))}</span>${ep.id === id ? '<em>当前</em>' : ''}
+      </button>`).join('');
+      const act = epsList.querySelector('.tvp-ep.on') || epsList.querySelector('.tvp-ep');
+      if (nav && act) nav.focus(act, { scroll: true });
+    }
+    function paintMoviePlaylist() {
+      epsTitle.textContent = '片单';
+      const list = moviePlaylist || [];
+      epsCount.textContent = list.length ? `共 ${list.length} 部` : '';
+      epsList.innerHTML = list.length ? list.map((it) => `<button class="tvp-ep ${it.id === id ? 'on' : ''}" data-tv-focus data-pl="${esc(it.id)}">
+        <b>${esc(it.title)}</b><span>${esc([it.duration > 0 ? fmtTime(it.duration) : '', it.pos > 0 && it.duration > 0 ? '已看 ' + fmtTime(it.pos) : ''].filter(Boolean).join(' · ') || '待播放')}</span>${it.id === id ? '<em>当前</em>' : ''}
+      </button>`).join('') : `<div class="tvp-drawer-note">正在加载影片列表…</div>`;
+      if (nav) {
+        const act = epsList.querySelector('.tvp-ep.on') || epsList.querySelector('.tvp-ep');
+        if (act) nav.focus(act, { scroll: true });
+      }
+    }
+    async function loadMoviePlaylist() {
+      try {
+        const data = await api('/api/library?type=movie&sort=added&pageSize=30');
+        if (!alive) return;
+        moviePlaylist = (data.items || []).map((it) => ({ id: it.id, title: it.title, duration: it.duration || 0, pos: it.playPos || 0 }));
+      } catch (e) { moviePlaylist = []; }
+      if (!alive) return;
+      if (drawer === 'eps' && !epsDrawer.hidden && !(info && info.episodes && info.episodes.length > 1)) paintMoviePlaylist();
+    }
     function openEpsDrawer() {
-      if (!info || !info.episodes || info.episodes.length < 2) { pill('本片没有其他剧集'); return; }
+      if (!info) { pill('影片信息加载中…', 1600); return; }
       if (seeking) { seeking = false; tvp.classList.remove('seeking'); }
+      hideSubOnly();
       drawer = 'eps';
       tvp.classList.add('drawer-open');
       epsDrawer.hidden = false;
       clearTimeout(hideTimer);
-      epsList.innerHTML = info.episodes.map((ep) => `<button class="tvp-ep ${ep.id === id ? 'on' : ''}" data-tv-focus data-ep="${esc(ep.id)}">
-        <b>${esc(ep.label)}</b><span>${esc(String(ep.fileName || '').replace(/\.[^.]+$/, ''))}</span>${ep.id === id ? '<em>当前</em>' : ''}
-      </button>`).join('');
-      epsCount.textContent = `共 ${info.episodes.length} 集`;
-      const act = epsList.querySelector('.tvp-ep.on') || epsList.querySelector('.tvp-ep');
-      if (nav && act) nav.focus(act, { scroll: true });
+      const hasEps = !!(info.episodes && info.episodes.length > 1);
+      if (hasEps) paintEpisodes();
+      else { paintMoviePlaylist(); if (!moviePlaylist) loadMoviePlaylist(); }
     }
     function closeEpsDrawer() {
       if (drawer !== 'eps') return;
@@ -774,12 +923,60 @@
       showOsd('actions');
     }
     epsList.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-ep]');
+      const b = e.target.closest('[data-ep],[data-pl]');
       if (!b) return;
-      const eid = b.dataset.ep;
+      const eid = b.dataset.ep || b.dataset.pl;
       if (eid === id) { closeEpsDrawer(); return; }
       go('tv/play/' + encodeURIComponent(eid));
     });
+
+    /* ---------- 字幕抽屉 ---------- */
+
+    function focusSubFirst() {
+      if (!nav || drawer !== 'sub') return;
+      const first = subList.querySelector('.msub-btn.primary:not([disabled]), [data-msub]:not([disabled])');
+      if (first) nav.focus(first, { scroll: false });
+    }
+    function hideSubOnly() {
+      if (subDrawerCleanup) { try { subDrawerCleanup(); } catch (e) {} subDrawerCleanup = null; }
+      if (subObs) { try { subObs.disconnect(); } catch (e) {} subObs = null; }
+      clearTimeout(subFocusTimer);
+      subDrawer.hidden = true;
+      if (drawer === 'sub') drawer = '';
+    }
+    function openSubDrawer() {
+      if (!core || (overlayKind && overlayKind !== 'buffer')) return;
+      if (overlayKind === 'buffer') clearOverlay();
+      const sub = core.getSub && core.getSub();
+      if (!sub || !window.MSSub) { pill('字幕组件未加载', 1800); return; }
+      if (seeking) { seeking = false; tvp.classList.remove('seeking'); }
+      hideSubOnly();
+      drawer = 'sub';
+      epsDrawer.hidden = true; setDrawer.hidden = true;
+      tvp.classList.add('drawer-open');
+      subDrawer.hidden = false;
+      clearTimeout(hideTimer);
+      subDrawerCleanup = window.MSSub.mountPanel(subList, sub, {
+        tv: true,
+        toast: (m) => pill(m, 2200),
+      });
+      focusSubFirst();
+      if (window.MutationObserver) {
+        subObs = new MutationObserver(() => {
+          if (drawer !== 'sub') return;
+          if (nav && nav.current && subDrawer.contains(nav.current) && nav.current.isConnected) return;
+          focusSubFirst();
+        });
+        subObs.observe(subList, { childList: true, subtree: true });
+      }
+    }
+    function closeSubDrawer() {
+      if (drawer !== 'sub') return;
+      hideSubOnly();
+      tvp.classList.remove('drawer-open');
+      if (nav) nav.blur();
+      showOsd('actions');
+    }
 
     /* ---------- 操作栏按钮 ---------- */
 
@@ -804,7 +1001,8 @@
         i = (i + 1) % P.QUALITIES.length;
         core.setQuality(P.QUALITIES[i]); state.quality = P.QUALITIES[i];
         paintButtons(); pill('画质 ' + P.QLABEL[P.QUALITIES[i]] + ' · 从当前进度续播', 2200);
-      } else if (act === 'settings') openSetDrawer();
+      } else if (act === 'sub') openSubDrawer();
+      else if (act === 'settings') openSetDrawer();
       else if (act === 'exit') go('tv');
       scheduleHide();
     });
@@ -868,6 +1066,20 @@
         if (k === 'up' || k === 'down') { if (nav) nav.move(k); }
         else if (k === 'ok') { const c = nav && nav.current; if (c) c.click(); }
         else if (k === 'left' || k === 'right') { if (nav) nav.move(k === 'left' ? 'up' : 'down'); }
+        return;
+      }
+      if (drawer === 'sub') {
+        e.preventDefault();
+        if (k === 'back' || k === 'menu') { closeSubDrawer(); return; }
+        if (!nav || !nav.current || !subDrawer.contains(nav.current) || !nav.current.isConnected) { focusSubFirst(); return; }
+        if (k === 'up' || k === 'down' || k === 'left' || k === 'right') { nav.move(k); return; }
+        if (k === 'ok' || k === 'playpause') {
+          const c = nav.current;
+          if (c && !c.disabled) c.click();
+          clearTimeout(subFocusTimer);
+          subFocusTimer = setTimeout(() => { if (drawer === 'sub' && (!nav.current || !nav.current.isConnected)) focusSubFirst(); }, 120);
+          return;
+        }
         return;
       }
       if (drawer === 'set') {
@@ -976,6 +1188,7 @@
             video.poster = info.poster || '';
             state.duration = Number(info.duration) || state.duration;
             paintSub(); paintButtons();
+            if (drawer === 'set') paintSet();
             if (!info.iso || (info.isoState && info.isoState.cached)) {
               durEl.textContent = state.duration > 0 ? fmtTime(state.duration) : '--:--';
             }
@@ -1036,6 +1249,10 @@
             state.rate = data;
             paintButtons();
             break;
+          case 'subtitle':
+            if (subBtn) subBtn.classList.toggle('active', !!(data && data.active));
+            if (drawer === 'set') paintSet();
+            break;
           case 'time':
             state = Object.assign({}, state, data);
             if (!info) info = data.info;
@@ -1048,6 +1265,7 @@
 
     onLeave(() => {
       alive = false;
+      hideSubOnly();
       clearTimeout(hideTimer); clearTimeout(pillTimer); clearTimeout(flashTimer);
       clearInterval(nextTimer); nextTimer = null;
       window.removeEventListener('keydown', onKey);

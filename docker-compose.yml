@@ -1,0 +1,12 @@
+services:
+  metastream:
+    image: xxoo520zls/metastream:latest
+    container_name: metastream
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    # 硬件转码（可选）：挂载核显/独显设备后，在「设置 → 播放」里点「一键硬件检测」
+    # devices:
+    #   - /dev/dri:/dev/dri

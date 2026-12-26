@@ -664,87 +664,147 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 	if probe != nil && len(probe.Audios) > 0 && aidx >= len(probe.Audios) {
 		aidx = 0
 	}
+	// AV3A (av3a) and similar tracks have no ffmpeg decoder (codecName == "").
+	// Default to a compatible audio track (e.g. AAC) instead of failing to
+	// decode the unsupported default track.
+	if probe != nil && aidx < len(probe.Audios) && strings.TrimSpace(probe.Audios[aidx].CodecName) == "" {
+		aidx = media.DefaultAudioIndex(probe)
+	}
 	base := media.StreamOptions{
 		Mode: mode, Input: input, Start: start, Remote: !iso, UserAgent: playUA,
 		Probe: probe, Encoder: enc, Quality: quality, ISO: iso, HwDecode: true,
 		AudioIndex: aidx,
 	}
-	attempts := []media.StreamOptions{}
-	if mode == media.ModeRemux {
-		// Remux is lossless and starts almost instantly; if ffmpeg cannot copy
-		// the streams, fall back to transcoding within the same request.
-		attempts = append(attempts, base)
-		tr := base
-		tr.Mode = media.ModeTranscode
-		attempts = append(attempts, tr)
-		if enc != "software" {
-			sw := tr
-			sw.Encoder = "software"
-			sw.HwDecode = false
-			attempts = append(attempts, sw)
+	// attemptsForAudio builds an ordered fallback list for one audio track:
+	// lossless remux first, then libplacebo GPU tone-map transcode, then CPU
+	// zscale tone-map (for ffmpeg builds without libplacebo/Vulkan), then
+	// software-encoded variants that do not repeat a known-bad filter chain.
+	attemptsForAudio := func(ai int) []media.StreamOptions {
+		b := base
+		b.AudioIndex = ai
+		hasToneMap := probe != nil && media.NeedsToneMap(probe)
+		// dedupe identical configs while preserving order
+		var out []media.StreamOptions
+		seen := map[string]bool{}
+		add := func(s media.StreamOptions) {
+			k := fmt.Sprintf("%s|%s|%s|%t|%d", s.Mode, s.Encoder, s.ToneMapEngine, s.HwDecode, s.AudioIndex)
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, s)
+			}
 		}
-	} else {
-		attempts = append(attempts, base)
-		if probe != nil && media.NeedsToneMap(probe) {
-			// Legacy CPU zscale+tonemap chain in case this ffmpeg build has no
-			// libplacebo/Vulkan support (slower, but better than failing).
-			legacy := base
-			legacy.ToneMapEngine = "zscale"
-			legacy.HwDecode = false
-			attempts = append(attempts, legacy)
+		if mode == media.ModeRemux {
+			add(b)
+			tr := b
+			tr.Mode = media.ModeTranscode
+			add(tr)
+			if hasToneMap {
+				zt := tr
+				zt.ToneMapEngine = "zscale"
+				zt.HwDecode = false
+				add(zt)
+			}
+			if enc != "software" {
+				sw := tr
+				sw.Encoder = "software"
+				sw.HwDecode = false
+				if hasToneMap {
+					// Avoid retrying libplacebo on CPU when its filter chain already failed.
+					sw.ToneMapEngine = "zscale"
+				}
+				add(sw)
+			}
+		} else {
+			add(b)
+			if hasToneMap {
+				legacy := b
+				legacy.ToneMapEngine = "zscale"
+				legacy.HwDecode = false
+				add(legacy)
+			}
+			if enc != "software" {
+				sw := b
+				sw.Encoder = "software"
+				sw.HwDecode = false
+				add(sw)
+			}
+			if hasToneMap {
+				// Last tone-mapped resort: software encode + CPU zscale chain.
+				zsw := b
+				zsw.ToneMapEngine = "zscale"
+				zsw.HwDecode = false
+				zsw.Encoder = "software"
+				add(zsw)
+			}
 		}
-		if enc != "software" {
-			sw := base
-			sw.Encoder = "software"
-			sw.HwDecode = false
-			attempts = append(attempts, sw)
+		if iso {
+			extra := []media.StreamOptions{}
+			for _, a := range out {
+				dd := a
+				dd.PreInput = []string{"-f", "dvdvideo"}
+				extra = append(extra, dd)
+			}
+			br := b
+			br.Input = "bluray:" + input
+			br.ISO = false
+			extra = append(extra, br)
+			if enc != "software" {
+				brsw := br
+				brsw.Encoder = "software"
+				brsw.HwDecode = false
+				extra = append(extra, brsw)
+			}
+			out = append(out, extra...)
 		}
-	}
-	if iso {
-		// dvdvideo demuxer and libbluray give better results for disc images.
-		extra := []media.StreamOptions{}
-		for _, a := range attempts {
-			dd := a
-			dd.PreInput = []string{"-f", "dvdvideo"}
-			extra = append(extra, dd)
+		// If tone-mapped transcode is unavailable, still deliver playback via
+		// lossless remux rather than failing outright.
+		if mode == media.ModeTranscode && hasToneMap {
+			last := b
+			last.Mode = media.ModeRemux
+			last.ToneMapEngine = ""
+			out = append(out, last)
 		}
-		br := base
-		br.Input = "bluray:" + input
-		br.ISO = false
-		extra = append(extra, br)
-		if enc != "software" {
-			brsw := br
-			brsw.Encoder = "software"
-			brsw.HwDecode = false
-			extra = append(extra, brsw)
-		}
-		attempts = append(attempts, extra...)
+		return out
 	}
 
-	// If the tone-mapping filter chain is unavailable in this ffmpeg build,
-	// still deliver playback via lossless remux rather than failing outright.
-	if mode == media.ModeTranscode && probe != nil && media.NeedsToneMap(probe) {
-		last := base
-		last.Mode = media.ModeRemux
-		last.ToneMapEngine = ""
-		attempts = append(attempts, last)
+	if probe == nil {
+		// Probe cache was missing or stale (e.g. unknown audio codec from an
+		// older ffprobe): refresh it in the background for subsequent plays.
+		s.startBackgroundProbe(item, cfg)
 	}
+	attempts := attemptsForAudio(aidx)
+	switchedAudio := false
 
 	var lastErr error
-	for i, att := range attempts {
+	for i := 0; i < len(attempts); i++ {
 		if r.Context().Err() != nil {
 			return
 		}
+		att := attempts[i]
 		args := media.BuildStreamArgs(att)
 		n, err := runFFmpegAttempt(r.Context(), w, ffmpeg, args)
 		if n > 0 {
 			if err != nil {
-				log.Printf("play stream %s ended: %v (mode=%s enc=%s attempt=%d bytes=%d)", id, err, mode, att.Encoder, i, n)
+				log.Printf("play stream %s ended: %v (mode=%s enc=%s attempt=%d bytes=%d)", id, err, att.Mode, att.Encoder, i, n)
 			}
 			return
 		}
 		lastErr = err
-		log.Printf("play stream %s attempt %d failed (mode=%s enc=%s): %v", id, i, mode, att.Encoder, err)
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		log.Printf("play stream %s attempt %d failed (reqMode=%s attMode=%s enc=%s tone=%s aidx=%d): %v", id, i, mode, att.Mode, att.Encoder, att.ToneMapEngine, att.AudioIndex, err)
+		// If the audio stream itself cannot be decoded, retry remaining fallbacks
+		// with a compatible audio track (e.g. AAC) instead of repeating failures.
+		if !switchedAudio && strings.Contains(msg, "no decoder found") {
+			if altAudio := media.FallbackAudioIndex(probe, att.AudioIndex); altAudio >= 0 {
+				switchedAudio = true
+				log.Printf("play stream %s switching audio track %d -> %d after decoder failure", id, att.AudioIndex, altAudio)
+				attempts = attemptsForAudio(altAudio)
+				i = -1
+			}
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("ffmpeg 未输出任何数据")

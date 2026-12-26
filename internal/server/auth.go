@@ -27,6 +27,7 @@ type loginFail struct {
 var (
 	loginMu    sync.Mutex
 	loginFails = map[string]*loginFail{}
+	setupMu    sync.Mutex
 )
 
 func hashPassword(password, salt string) string {
@@ -45,10 +46,13 @@ func (s *Server) authConfigured() bool {
 	return a.PasswordHash != "" && a.Secret != ""
 }
 
+// validSession reports whether the request carries a valid session cookie.
+// It never returns true for an unconfigured instance: before the first-run
+// setup completes the only reachable API endpoints are /api/auth/*.
 func (s *Server) validSession(r *http.Request) bool {
 	a := s.cfg().Auth
 	if a.PasswordHash == "" || a.Secret == "" {
-		return true
+		return false
 	}
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || c.Value == "" {
@@ -149,14 +153,20 @@ func isPublicPath(p string) bool {
 	return strings.HasPrefix(p, "/api/auth/")
 }
 
-// authMiddleware protects all API endpoints once an access password is set.
+// authMiddleware gates every API endpoint behind the access password.
+// Before the first-run setup completes, only /api/auth/* is reachable, so an
+// unconfigured instance can never be used without setting a password first.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/") || isPublicPath(r.URL.Path) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") || isPublicPath(r.URL.Path) || r.Method == http.MethodOptions {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !s.authConfigured() || s.validSession(r) {
+		if !s.authConfigured() {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "首次使用请先设置访问密码", "authRequired": true, "setupRequired": true})
+			return
+		}
+		if s.validSession(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -175,13 +185,17 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	configured := s.authConfigured()
 	writeJSON(w, 200, map[string]any{
-		"configured":    s.authConfigured(),
-		"authenticated": s.validSession(r),
+		"configured":    configured,
+		"authenticated": configured && s.validSession(r),
+		"setupRequired": !configured,
 	})
 }
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
+	setupMu.Lock()
+	defer setupMu.Unlock()
 	if s.authConfigured() {
 		writeErr(w, 403, "访问密码已设置，请直接登录")
 		return

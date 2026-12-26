@@ -16,7 +16,7 @@ import (
 )
 
 // Version is the application version.
-const Version = "0.1.0-mvp"
+const Version = "0.2.0"
 
 // Server wires all HTTP handlers.
 type Server struct {
@@ -37,6 +37,21 @@ type Server struct {
 
 	metaMu      sync.Mutex
 	metaRunning bool
+
+	findMu       sync.Mutex
+	finds        map[string]*findCacheEntry
+	lastFind     time.Time
+	resMu        sync.Mutex
+	resMeta      map[int]*resCacheMeta
+	lastAccess   time.Time
+	accessFlight map[int]*resFlight
+
+	offlineMu   sync.Mutex
+	offlineJobs map[string]time.Time
+
+	subMu    sync.Mutex
+	subCache map[string]*subCacheEntry
+	lastSub  time.Time
 }
 
 type probeEntry struct {
@@ -55,13 +70,18 @@ type downEntry struct {
 // New builds the server.
 func New(st *store.Store) *Server {
 	s := &Server{
-		st:      st,
-		mux:     http.NewServeMux(),
-		qr:      map[string]*pan115.QRSession{},
-		probes:  map[string]*probeEntry{},
-		probing: map[string]chan struct{}{},
-		downs:   map[string]*downEntry{},
-		isos:    map[string]*isoJob{},
+		st:           st,
+		mux:          http.NewServeMux(),
+		qr:           map[string]*pan115.QRSession{},
+		probes:       map[string]*probeEntry{},
+		probing:      map[string]chan struct{}{},
+		downs:        map[string]*downEntry{},
+		isos:         map[string]*isoJob{},
+		finds:        map[string]*findCacheEntry{},
+		resMeta:      map[int]*resCacheMeta{},
+		accessFlight: map[int]*resFlight{},
+		offlineJobs:  map[string]time.Time{},
+		subCache:     map[string]*subCacheEntry{},
 	}
 	s.routes()
 	// Warm up hardware detection in the background.
@@ -109,7 +129,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/settings/play", s.handleSavePlay)
 	s.mux.HandleFunc("POST /api/settings/pan115", s.handleSavePanCookie)
 	s.mux.HandleFunc("POST /api/tmdb/ping", s.handleTMDBPing)
-	s.mux.HandleFunc("POST /api/jying/ping", s.handleJYingPing)
 	s.mux.HandleFunc("GET /api/hwaccel", s.handleHW)
 	s.mux.HandleFunc("POST /api/hwaccel/refresh", s.handleHWRefresh)
 
@@ -125,10 +144,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/search", s.handleSearch)
 	s.mux.HandleFunc("GET /api/img", s.handleImage)
 
-	s.mux.HandleFunc("GET /api/jying/movies", s.handleJYingMovies)
-	s.mux.HandleFunc("GET /api/jying/movie/{id}", s.handleJYingMovie)
 	s.mux.HandleFunc("POST /api/resources/find", s.handleFindResources)
+	s.mux.HandleFunc("POST /api/resources/link", s.handleResourceLink)
 	s.mux.HandleFunc("POST /api/transfer", s.handleTransfer)
+	s.mux.HandleFunc("POST /api/offline/push", s.handleOfflinePush)
+
+	s.mux.HandleFunc("GET /api/play/{id}/subtitles/search", s.handleSubSearch)
+	s.mux.HandleFunc("POST /api/subtitles/download", s.handleSubDownload)
+	s.mux.HandleFunc("POST /api/subtitles/fetch-url", s.handleSubFetchURL)
+	s.mux.HandleFunc("POST /api/subtitle/config", s.handleSaveSubConfig)
 
 	s.mux.HandleFunc("GET /api/library", s.handleLibrary)
 	s.mux.HandleFunc("POST /api/library/delete", s.handleLibraryDeleteBatch)

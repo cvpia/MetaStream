@@ -10,3 +10,13 @@
 # temp scratch
 /.tmp_*
 /tmp_url/
+/.zmk_*
+
+# android shell build outputs
+/android/build/
+/android/dist/
+/android/debug.keystore
+
+# embedded ffmpeg/ffprobe binaries (large; fetch with scripts/fetch-ffmpeg.sh)
+/internal/media/bundled/*
+!/internal/media/bundled/README.md

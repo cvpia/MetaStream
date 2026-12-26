@@ -15,7 +15,7 @@
   const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
   const QUALITIES = ['original', '1080', '720', '480'];
   const DEFAULTS = {
-    quality: '1080', rate: 1, autoNext: true,
+    quality: '1080', rate: 1, autoNext: true, colorFix: false,
     seekStepPhone: 15, seekStepTV: 30, nextCountdown: 5,
     volume: 1, brightness: 1,
   };
@@ -41,6 +41,11 @@
     fullExit: I('<path d="M3 8h5V3M21 8h-5V3M3 16h5v5M21 16h-5v5"/>'),
     sliders: I('<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'),
     list: I('<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>'),
+    copy: I('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>'),
+    camera: I('<path d="M4 8h3l1.5-2h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.2"/>'),
+    pip: I('<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5.5" rx="1.2" fill="currentColor" stroke="none"/>'),
+    cast: I('<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M3 15a4 4 0 0 1 4 4M3 11a8 8 0 0 1 8 8"/>'),
+    refresh: I('<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v5h5"/>'),
     speed: I('<path d="M5 18a8 8 0 1 1 14 0"/><path d="M12 14l4.2-4.2"/><circle cx="12" cy="14" r="1.2" fill="currentColor" stroke="none"/>'),
     zoom: I('<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6M11 8v6"/>'),
     x: I('<path d="M6 6l12 12M18 6L6 18"/>'),
@@ -124,6 +129,8 @@
     let encOverride = '';     // '' | 'software'
     let quality = QUALITIES.includes(prefs.quality) ? prefs.quality : '1080';
     let rate = Number(prefs.rate) || 1;
+    let colorFix = !!prefs.colorFix; // 转码正色：HDR/广色域不直通，强制色调映射转码为 SDR BT.709
+    let audioIndex = 0;       // index of selected audio track (0 = default)
     let watchdog = null;
     let destroyed = false;
     let started = false;
@@ -132,8 +139,23 @@
     let skip = { intro: 0, outro: 0 };
     let isoPoll = null;
     let infoPoll = null;
+    let pollGen = 0;
     let tickTimer = null;
     let lastTimeEmit = 0;
+    let subCtl = null;
+    if (window.MSSub) {
+      subCtl = window.MSSub.create({
+        itemId: id, video, api,
+        getBase: () => (streamKind === 'stream' ? seekBase : 0),
+        onChange: (st) => emit('subtitle', st),
+      });
+      subCtl.restore();
+    }
+    function subStateLabel() {
+      if (!subCtl) return '关闭';
+      const st = subCtl.state();
+      return st.active ? (st.label || '已开启') : '关闭';
+    }
 
     const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
     const clearWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null; } };
@@ -146,8 +168,29 @@
     function displayTime() {
       return (streamKind === 'stream' ? seekBase : 0) + (video ? (video.currentTime || 0) : 0);
     }
+    // 直连 / 服务器转发时浏览器能给出原生 duration；流式 fMP4 的
+    // video.duration 只有已缓冲的一小段（或 Infinity），必须忽略。
+    function nativeDuration() {
+      if (streamKind === 'stream' || !video) return 0;
+      const d = Number(video.duration);
+      return isFinite(d) && d > 0 ? d : 0;
+    }
+    // 时长只接受有效正数：后台探测 / 旧 /info 响应里的 0 不能把已知时长清掉，
+    // 否则进度条会退回 --:-- 且 max=1，表现为「不显示时长、拖不动进度」。
+    function setDuration(v) {
+      const d = Number(v) || 0;
+      if (d > 0) totalDuration = d;
+      return totalDuration;
+    }
     function duration() {
-      return totalDuration || (info && Number(info.duration)) || 0;
+      return totalDuration || (info && Number(info.duration)) || nativeDuration() || 0;
+    }
+    // 时长未知时重新回查 /info（服务端只用缓存探测结果，开销极小），
+    // 也会顺带重试后台 ffprobe。多次调用会合并成一条轮询链。
+    function ensureDuration() {
+      if (destroyed || duration() > 0) return;
+      pollGen++;
+      pollDuration(0);
     }
     function applyRate() {
       try {
@@ -159,7 +202,7 @@
       if (!video || !info) return;
       if (destroyed && !beacon) return;
       const pos = Math.floor(displayTime());
-      const dur = Math.floor(totalDuration || info.duration || 0);
+      const dur = Math.floor(duration());
       if (pos < 1 && !info.position) return;
       const payload = JSON.stringify({ pos, duration: dur });
       const url = '/api/library/' + encodeURIComponent(id) + '/progress';
@@ -172,7 +215,7 @@
     function snapshot() {
       return {
         id, pos: displayTime(), duration: duration(), paused: !!video.paused, ended: !!video.ended,
-        kind: streamKind, mode: streamMode, rate, quality,
+        kind: streamKind, mode: streamMode, rate, quality, colorFix,
         buffered: video.buffered && video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0,
         info,
       };
@@ -184,28 +227,38 @@
 
     async function load() {
       info = await api('/api/play/' + encodeURIComponent(id) + '/info');
-      totalDuration = Number(info.duration) || 0;
+      setDuration(info.duration);
       skip = loadSkip(id);
       emit('info', info);
-      if (info.durationPending && !info.iso) pollDuration(0);
+      // 未探测过或探测暂时失败时都要回查：服务端每次 /info 都会重试后台探测。
+      if (!info.iso && duration() <= 0) pollDuration(0);
       return info;
     }
     // 远端 ffprobe 在后台跑：拿到时长与编码信息后回填进度条与策略，不阻塞起播。
+    // 探测慢时不能只试 10 秒就放弃，否则时长会永远停在 --:--、进度条 max=1。
+    // destroyed / 代数检查保证切画质、离开页面后的旧响应不会覆盖状态。
     function pollDuration(tries) {
-      if (tries > 8 || destroyed) return;
+      if (destroyed || duration() > 0) return;
+      if (tries > 40) return; // 约 1 分钟后停止，期间每 3 秒回查一次
+      if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; }
+      const gen = pollGen;
       infoPoll = setTimeout(async () => {
+        infoPoll = null;
+        if (destroyed || gen !== pollGen || duration() > 0) return;
         try {
           const j = await api('/api/play/' + encodeURIComponent(id) + '/info');
-          if (destroyed) return;
-          if (Number(j.duration) > 0) {
+          if (destroyed || gen !== pollGen) return;
+          const d = Number(j.duration) || 0;
+          if (d > 0) {
             info = Object.assign({}, info, j);
-            totalDuration = Number(j.duration);
+            setDuration(d);
             emit('info', info);
+            emit('time', snapshot());
             return;
           }
         } catch (e) {}
         pollDuration(tries + 1);
-      }, 1300);
+      }, tries < 8 ? 1300 : 3000);
     }
 
     /* ---------- 起播策略 ---------- */
@@ -214,6 +267,7 @@
       streamKind = 'direct';
       streamMode = '';
       seekBase = 0;
+      if (subCtl) subCtl.syncBase();
       pendingResume = at;
       emit('state', { kind: 'direct', mode: '', label: '115 CDN 直连', tone: false });
       setBuffer('正在连接 115 直链…', '浏览器原生优先，不支持时自动降级', true);
@@ -228,6 +282,7 @@
       streamKind = 'proxy';
       streamMode = '';
       seekBase = 0;
+      if (subCtl) subCtl.syncBase();
       pendingResume = at;
       emit('state', { kind: 'proxy', mode: '', label: '服务器转发', tone: false });
       setBuffer('正在切换服务器转发…', '不转码，仅转发原始数据', true);
@@ -244,23 +299,31 @@
       streamMode = mode;
       streamKind = 'stream';
       seekBase = at;
+      if (subCtl) subCtl.syncBase();
       pendingResume = 0;
       const tone = !!info.toneMap;
       const encName = encOverride === 'software' ? 'x264 软件编码' : (info.encoderLabel || info.encoder);
       const isRemux = mode === 'remux';
+      const isColorFix = tone && colorFix && !isRemux;
       const label = isRemux ? (tone ? ((info.hdr || 'HDR') + ' 原画直通') : '无损转封装')
+        : isColorFix ? ((info.hdr || 'HDR') + ' 转码正色')
         : (tone ? ((info.hdr || 'HDR') + ' 色调映射') : (encOverride === 'software' ? '软件转码兜底' : '硬件转码兜底'));
-      emit('state', { kind: 'stream', mode, label, tone });
-      const title = ((isRemux ? (tone ? '原画直通 · 无损转封装…' : '正在无损转封装…') : (tone ? 'HDR 色调映射处理中…' : '转码兜底起播中…')) + (at ? ' · ' + fmtTime(at) : ''));
+      emit('state', { kind: 'stream', mode, label, tone, colorFix: isColorFix });
+      const title = ((isRemux ? (tone ? '原画直通 · 无损转封装…' : '正在无损转封装…') : (isColorFix ? '转码正色 · 色调映射处理中…' : (tone ? 'HDR 色调映射处理中…' : '转码兜底起播中…'))) + (at ? ' · ' + fmtTime(at) : ''));
       const desc = isRemux ? (tone ? '仅换封装不重新编码，秒开可拖进度' : '仅转换封装格式，秒开无损')
-        : (tone ? ('将 ' + (info.hdr || 'HDR') + ' 转换为标准 BT.709 SDR 色彩') : ('由 ' + encName + ' 加速'));
+        : (tone ? ('将 ' + (info.hdr || 'HDR') + ' 转换为标准 BT.709 SDR 色彩' + (isColorFix ? '（修正直通偏色）' : '')) : ('由 ' + encName + ' 加速'));
       setBuffer(title, desc, true);
       const qs = new URLSearchParams({ t: String(at), q: quality, mode });
       if (encOverride) qs.set('enc', encOverride);
+      if (audioIndex > 0) qs.set('aidx', String(audioIndex));
       video.src = info.streamUrl + '?' + qs.toString() + '&k=' + Date.now();
       video.load();
       applyRate();
       video.play().catch(() => {});
+      // 换流（切画质 / 切音轨 / 定位 / 编码兜底）后立刻用已知时长重绘进度条，
+      // 避免界面停在 --:--；时长未知时回查 /info。
+      ensureDuration();
+      emit('time', snapshot());
     }
 
     function startPlayback(startAt) {
@@ -271,6 +334,8 @@
       outroFired = false;
       // 原画直通优先：能直连就直连（浏览器的 HTTP Range 原生拖进度），不能直连就
       // 无损转封装；浏览器确实解不了原画时才回退到 GPU 色调映射转码。
+      // 用户开启「转码正色」时跳过直通，直接做 HDR→SDR 色调映射转码。
+      if (colorFix && info.toneMap) { startStreamWithMode('transcode', at); return; }
       if (!info.iso && !encOverride && (info.mode === 'direct' || !info.mode)) { tryDirect(at); return; }
       startStreamWithMode(info.mode === 'direct' || !info.mode ? 'remux' : info.mode, at);
     }
@@ -302,12 +367,12 @@
           return;
         }
         toastFn('浏览器无法原生播放该格式，自动切换无损转封装 / 转码', 'info');
-        startStreamWithMode('remux', fallbackAt);
+        startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', fallbackAt);
         return;
       }
       if (streamKind === 'proxy') {
         toastFn('服务器转发仍不可用，切换为无损转封装', 'info');
-        startStreamWithMode('remux', fallbackAt);
+        startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', fallbackAt);
         return;
       }
       if (streamKind === 'stream' && streamMode === 'remux') {
@@ -332,6 +397,7 @@
 
     function seekTo(sec) {
       if (!video || !info || destroyed) return;
+      if (duration() <= 0) ensureDuration();
       const target = clamp(Number(sec) || 0, 0, duration() || Number.MAX_SAFE_INTEGER);
       emit('seeking', { target });
       if (streamKind === 'direct' || streamKind === 'proxy') {
@@ -376,12 +442,17 @@
       emit('rate', rate);
     }
     function setQuality(q) {
-      if (!QUALITIES.includes(q) || q === quality) return;
+      if (!QUALITIES.includes(q) || q === quality || destroyed) return;
       quality = q;
       prefs.quality = q;
       savePrefs(dev, prefs);
       const at = Math.max(0, Math.floor(displayTime()));
       toastFn('画质已切换为 ' + QLABEL[q] + '，从 ' + fmtTime(at) + ' 继续', 'info');
+      // 切换画质会重启 ffmpeg 流，此处先固定并广播一次时长，
+      // 保证进度条在重新起播期间仍显示总时长、仍可拖动定位。
+      if (duration() > 0) setDuration(duration());
+      ensureDuration();
+      emit('time', snapshot());
       if (started) {
         introChecked = true;
         startPlayback(at);
@@ -392,7 +463,75 @@
       savePrefs(dev, prefs);
       if (key === 'rate') setRate(val);
       if (key === 'quality') setQuality(val);
+      if (key === 'colorFix') setColorFix(val);
       if (key === 'volume' && video) { try { video.volume = clamp(Number(val), 0, 1); } catch (e) {} }
+    }
+
+    // 转码正色：直通播放 HDR / 杜比视界出现偏色（发灰 / 发绿 / 发紫）时开启，
+    // 跳过 302 直连与无损转封装，强制走 GPU 色调映射转码输出 SDR BT.709。
+    function setColorFix(v) {
+      v = !!v;
+      if (v === colorFix) return;
+      colorFix = v;
+      prefs.colorFix = v;
+      savePrefs(dev, prefs);
+      emit('colorFix', v);
+      if (!info) return;
+      const tone = !!info.toneMap;
+      if (tone) toastFn(v ? '已开启转码正色：' + (info.hdr || 'HDR') + ' 色调映射为 SDR BT.709' : '已切回原画直通（不重新编码）', 'info');
+      if (!started) return;
+      introChecked = true;
+      const at = Math.max(0, Math.floor(displayTime()));
+      if (v && tone) startStreamWithMode('transcode', at);
+      else startPlayback(at);
+    }
+    function getColorFix() { return colorFix; }
+
+    // 切换音轨：直连/转发模式无法换轨，改为从当前位置以 remux / transcode 重新请求流。
+    function setAudio(idx) {
+      if (!info || destroyed) return;
+      idx = Math.max(0, Math.floor(Number(idx) || 0));
+      const auds = (info.probe && info.probe.audios) || [];
+      if (idx === audioIndex) return;
+      if (auds.length && idx >= auds.length) idx = 0;
+      audioIndex = idx;
+      emit('audio', audioIndex);
+      if (!started) return;
+      const at = Math.max(0, Math.floor(displayTime()));
+      introChecked = true;
+      let mode;
+      if (colorFix && info.toneMap) mode = 'transcode';
+      else if (streamKind === 'stream') mode = streamMode === 'transcode' ? 'transcode' : 'remux';
+      else mode = (info.mode === 'direct' || !info.mode) ? 'remux' : info.mode;
+      startStreamWithMode(mode, at);
+      const a = auds[audioIndex];
+      toastFn('已切换音轨' + (a ? '：' + [a.language, a.title].filter(Boolean).join(' · ') : ''), 'info');
+    }
+    function getAudio() { return audioIndex; }
+
+    // 从头播放：清除软件编码覆盖并重新起播。
+    function restart() {
+      if (!info || destroyed) return;
+      encOverride = '';
+      const at = 0;
+      introChecked = false;
+      outroFired = false;
+      if (!video.src) { startPlayback(0); return; }
+      if (streamKind === 'stream') { startStreamWithMode(streamMode || 'remux', at); return; }
+      try { video.currentTime = 0; } catch (e) {}
+      video.play().catch(() => {});
+    }
+
+    // 当前可复制的播放地址（供「复制播放地址 / 投屏」使用）。
+    function playUrl() {
+      if (!info) return '';
+      const origin = location.origin;
+      if (streamKind === 'direct') return origin + info.directUrl;
+      if (streamKind === 'proxy' && info.proxyUrl) return origin + info.proxyUrl;
+      const qs = new URLSearchParams({ t: String(Math.floor(seekBase)), q: quality, mode: streamMode || 'remux' });
+      if (audioIndex > 0) qs.set('aidx', String(audioIndex));
+      if (encOverride) qs.set('enc', encOverride);
+      return origin + (info.streamUrl || ('/api/play/' + encodeURIComponent(id) + '/stream')) + '?' + qs.toString();
     }
     function getSkip() { return { intro: skip.intro, outro: skip.outro }; }
     function setSkip(patch) {
@@ -413,6 +552,8 @@
         try { video.currentTime = pendingResume; } catch (e) {}
         pendingResume = 0;
       }
+      // 直连/转发时浏览器在这里才知道真实时长，立即回填给进度条
+      if (duration() > 0) { setDuration(duration()); emit('time', snapshot()); }
     }, { signal: sig });
     video.addEventListener('loadeddata', () => { clearWatchdog(); clearBuffer(); emit('time', snapshot()); }, { signal: sig });
     video.addEventListener('canplay', () => { clearWatchdog(); clearBuffer(); emit('time', snapshot()); }, { signal: sig });
@@ -499,8 +640,9 @@
           if (j.isoState && j.isoState.cached) {
             clearInterval(isoPoll); isoPoll = null;
             info = j;
-            totalDuration = Number(j.duration) || totalDuration;
+            setDuration(j.duration);
             emit('info', j);
+            emit('time', snapshot());
             startPlayback(0);
           }
         } catch (e) {} finally { busy = false; }
@@ -521,10 +663,12 @@
       if (destroyed) return;
       saveProgress(true);
       destroyed = true;
+      pollGen++;
       clearWatchdog();
       if (isoPoll) { clearInterval(isoPoll); isoPoll = null; }
       if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; }
       if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+      if (subCtl) { try { subCtl.destroy(); } catch (e) {} subCtl = null; }
       ac.abort();
       try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) {}
     }
@@ -533,11 +677,14 @@
 
     return {
       id, video, device: dev,
-      load, begin, startPlayback, seekTo, seekBy, toggle, play, pause, retry,
-      setRate, setQuality, setPref, getPrefs: () => prefs, getSkip, setSkip,
+      load, begin, startPlayback, seekTo, seekBy, toggle, play, pause, retry, restart,
+      setRate, setQuality, setPref, setAudio, getAudio, playUrl, setColorFix, getColorFix,
+      getPrefs: () => prefs, getSkip, setSkip,
       saveProgress, tick, destroy,
       getInfo: () => info,
       getState: snapshot,
+      getSub: () => subCtl,
+      subLabel: subStateLabel,
     };
   }
 

@@ -1,0 +1,14 @@
+.git
+.gitignore
+.workbuddy
+data
+meta
+meta.exe
+*.log
+.tmp_*
+tmp_url
+README.md
+docker-compose.yml
+
+# embedded Windows binaries are not needed in the linux image
+internal/media/bundled

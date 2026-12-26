@@ -29,9 +29,55 @@ type Client struct {
 	mu    sync.Mutex
 	token string
 	csrf  string
+	// stats counts every outbound HTTP request this client sends to jying.
+	// MetaStream must stay a very light client: one user click maps to a
+	// small, fixed number of requests (see Find115).
+	stats RequestStats
 	// onAuth is called after every successful login so the caller can persist
 	// the refreshed token / csrf cookie.
 	onAuth func(token, csrf string)
+}
+
+// RequestStats breaks down how many HTTP requests were sent to jying.
+type RequestStats struct {
+	Search    int `json:"search"`
+	Resources int `json:"resources"`
+	Access    int `json:"access"`
+	Login     int `json:"login"`
+}
+
+// Total returns the sum of all outbound requests.
+func (r RequestStats) Total() int { return r.Search + r.Resources + r.Access + r.Login }
+
+// Diff returns b - a per field.
+func DiffStats(a, b RequestStats) RequestStats {
+	return RequestStats{
+		Search:    b.Search - a.Search,
+		Resources: b.Resources - a.Resources,
+		Access:    b.Access - a.Access,
+		Login:     b.Login - a.Login,
+	}
+}
+
+func (c *Client) bump(kind string) {
+	c.mu.Lock()
+	switch kind {
+	case "search":
+		c.stats.Search++
+	case "resources":
+		c.stats.Resources++
+	case "access":
+		c.stats.Access++
+	case "login":
+		c.stats.Login++
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) statsSnapshot() RequestStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stats
 }
 
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -104,8 +150,20 @@ type Resource struct {
 	AddedAt          string `json:"added_at"`
 }
 
+// IsMagnet reports whether the resource is a magnet / BT magnet link.
+func (r Resource) IsMagnet() bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.ShareLink)), "magnet:") {
+		return true
+	}
+	t := strings.ToLower(r.ResourceType + " " + r.ResourceTypeDisp)
+	return strings.Contains(t, "magnet") || strings.Contains(t, "磁力")
+}
+
 // Is115 reports whether the resource is a 115 share.
 func (r Resource) Is115() bool {
+	if r.IsMagnet() {
+		return false
+	}
 	t := strings.ToLower(r.ResourceType + " " + r.ResourceTypeDisp + " " + r.ShareLink)
 	if strings.Contains(t, "115") {
 		return true
@@ -171,6 +229,7 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 	c.headers(req, false)
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	c.bump("login")
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("请求聚影失败: %w", err)
@@ -196,6 +255,7 @@ func (c *Client) Login(ctx context.Context) error {
 		req.Header.Set("X-CSRFToken", csrf)
 		req.AddCookie(&http.Cookie{Name: "csrftoken", Value: csrf})
 	}
+	c.bump("login")
 	resp, err = c.hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("登录聚影失败: %w", err)
@@ -250,11 +310,12 @@ func (c *Client) ensureAuth(ctx context.Context) error {
 
 // do performs an authenticated request. On 401/403 (expired token) it logs in
 // again and retries once.
-func (c *Client) do(ctx context.Context, method, path string, q url.Values, body any, out any) error {
+func (c *Client) do(ctx context.Context, kind, method, path string, q url.Values, body any, out any) error {
 	if err := c.ensureAuth(ctx); err != nil {
 		return err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
+		c.bump(kind)
 		env, raw, status, err := c.doOnce(ctx, method, path, q, body)
 		if err != nil {
 			return err
@@ -337,10 +398,6 @@ func (c *Client) doOnce(ctx context.Context, method, path string, q url.Values, 
 }
 
 // Search lists / searches movies. q may be empty for the latest list.
-func (c *Client) Search(ctx context.Context, q, movieType string, year, page, pageSize int) (*SearchResult, error) {
-	return c.search(ctx, q, movieType, year, page, pageSize, true)
-}
-
 func (c *Client) search(ctx context.Context, q, movieType string, year, page, pageSize int, fuzzy bool) (*SearchResult, error) {
 	v := url.Values{}
 	if strings.TrimSpace(q) != "" {
@@ -367,7 +424,7 @@ func (c *Client) search(ctx context.Context, q, movieType string, year, page, pa
 	v.Set("page", strconv.Itoa(page))
 	v.Set("page_size", strconv.Itoa(pageSize))
 	var out SearchResult
-	if err := c.do(ctx, http.MethodGet, "/api/app/movies/", v, nil, &out); err != nil {
+	if err := c.do(ctx, "search", http.MethodGet, "/api/app/movies/", v, nil, &out); err != nil {
 		return nil, err
 	}
 	if out.Results == nil {
@@ -376,40 +433,25 @@ func (c *Client) search(ctx context.Context, q, movieType string, year, page, pa
 	return &out, nil
 }
 
-// Detail fetches one movie.
-func (c *Client) Detail(ctx context.Context, id int) (*Movie, error) {
-	var out Movie
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/api/app/movie/%d/detail/", id), nil, nil, &out); err != nil {
+// Resources fetches resources of a movie in ONE request (first page, up to 50
+// entries). ShareLink is usually empty here; use Access to exchange the
+// access_ticket for the real link.
+func (c *Client) Resources(ctx context.Context, id int) ([]Resource, error) {
+	v := url.Values{}
+	v.Set("page", "1")
+	v.Set("page_size", "50")
+	var out struct {
+		MovieID   int        `json:"movie_id"`
+		Title     string     `json:"title"`
+		PageSize  int        `json:"page_size"`
+		HasMore   bool       `json:"has_more"`
+		Total     int        `json:"total_count"`
+		Resources []Resource `json:"resources"`
+	}
+	if err := c.do(ctx, "resources", http.MethodGet, fmt.Sprintf("/api/app/movie/%d/resources/", id), v, nil, &out); err != nil {
 		return nil, err
 	}
-	return &out, nil
-}
-
-// Resources fetches resources of a movie (up to 3 pages). ShareLink is usually
-// empty here; use Access to exchange the access_ticket for the real link.
-func (c *Client) Resources(ctx context.Context, id int) ([]Resource, error) {
-	all := []Resource{}
-	for page := 1; page <= 3; page++ {
-		v := url.Values{}
-		v.Set("page", strconv.Itoa(page))
-		v.Set("page_size", "20")
-		var out struct {
-			MovieID   int        `json:"movie_id"`
-			Title     string     `json:"title"`
-			PageSize  int        `json:"page_size"`
-			HasMore   bool       `json:"has_more"`
-			Total     int        `json:"total_count"`
-			Resources []Resource `json:"resources"`
-		}
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/api/app/movie/%d/resources/", id), v, nil, &out); err != nil {
-			return nil, err
-		}
-		all = append(all, out.Resources...)
-		if !out.HasMore || len(out.Resources) == 0 {
-			break
-		}
-	}
-	return all, nil
+	return out.Resources, nil
 }
 
 // Access exchanges a resource's access_ticket for its real share link.
@@ -417,6 +459,7 @@ func (c *Client) Access(ctx context.Context, resourceID int, ticket string) (str
 	if ticket == "" {
 		return "", errors.New("资源缺少访问票据")
 	}
+	c.bump("access")
 	env, raw, status, err := c.doOnce(ctx, http.MethodPost, fmt.Sprintf("/api/app/resource/%d/access/", resourceID), nil, map[string]string{"access_ticket": ticket})
 	if err != nil {
 		return "", err
@@ -425,6 +468,7 @@ func (c *Client) Access(ctx context.Context, resourceID int, ticket string) (str
 		if lerr := c.Login(ctx); lerr != nil {
 			return "", lerr
 		}
+		c.bump("access")
 		env, raw, status, err = c.doOnce(ctx, http.MethodPost, fmt.Sprintf("/api/app/resource/%d/access/", resourceID), nil, map[string]string{"access_ticket": ticket})
 		if err != nil {
 			return "", err
@@ -473,35 +517,31 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// Ping logs in (if needed) and verifies the session with a lightweight search.
-func (c *Client) Ping(ctx context.Context) (time.Duration, error) {
-	start := time.Now()
-	if err := c.Login(ctx); err != nil {
-		return time.Since(start), err
-	}
-	if _, err := c.search(ctx, "测试", "", 0, 1, 1, true); err != nil {
-		return time.Since(start), err
-	}
-	return time.Since(start), nil
-}
-
 // ---------- Matching ----------
 
-// Candidate is a matched jying movie with its 115 resources.
+// Candidate is a matched jying movie. Only the candidate chosen for resource
+// lookup has Checked=true and a populated Resources slice.
 type Candidate struct {
-	Movie     Movie      `json:"movie"`
-	Score     float64    `json:"score"`
-	Resources []Resource `json:"resources"`
-	AllCount  int        `json:"allCount"`
-	Total115  int        `json:"total115"`
+	Movie       Movie      `json:"movie"`
+	Score       float64    `json:"score"`
+	Resources   []Resource `json:"resources"` // all 115 share + magnet entries (links resolved lazily)
+	AllCount    int        `json:"allCount"`
+	Total115    int        `json:"total115"`
+	TotalMagnet int        `json:"totalMagnet"`
+	// More115 kept for API compatibility: all listed 115 resources are now
+	// included in Resources, so nothing is hidden from the list.
+	More115 int  `json:"more115"`
+	Checked bool `json:"checked"`
 }
 
 // FindResult is the result of resolving a title to 115 resources.
 type FindResult struct {
-	Title      string      `json:"title"`
-	Query      string      `json:"query"`
-	Candidates []Candidate `json:"candidates"`
-	First115   int         `json:"firstResourceId"`
+	Title      string       `json:"title"`
+	Query      string       `json:"query"`
+	Candidates []Candidate  `json:"candidates"`
+	First115   int          `json:"firstResourceId"`
+	Requests   RequestStats `json:"requests"`
+	Cached     bool         `json:"cached"`
 }
 
 func normTitle(s string) string {
@@ -599,157 +639,139 @@ func typeBonus(mediaType, movieType string) float64 {
 	return 0
 }
 
-// Find115 searches jying for the title (and optionally TMDB ID) and returns candidates with 115 resources.
+// Find115 resolves a title to 115 share + magnet resources under a strict
+// request budget. A single uncached lookup sends only TWO business requests to
+// jying (one search + one resource-list query for the best match); it never
+// calls the per-resource access endpoint. Real links are exchanged for later
+// via Access only when the user clicks copy / transfer / offline download.
+// If the cached session has expired, re-login adds two requests (csrf + login).
 func (c *Client) Find115(ctx context.Context, title, altTitle string, year, tmdbID int, mediaType string) (*FindResult, error) {
-	type querySpec struct {
-		q      string
-		fuzzy  bool
-		tmdbID string // non-empty when q is an exact TMDB ID lookup
-	}
-	queries := []querySpec{}
-	tmdbIDStr := ""
+	start := c.statsSnapshot()
+	q := strings.TrimSpace(title)
+	fuzzy := true
 	if tmdbID > 0 {
-		tmdbIDStr = strconv.Itoa(tmdbID)
-		// jying's q parameter also matches tmdb_id; this is the most reliable lookup.
-		queries = append(queries, querySpec{q: tmdbIDStr, fuzzy: false, tmdbID: tmdbIDStr})
+		// jying's q parameter also matches tmdb_id; an exact ID lookup is the
+		// most reliable single query and needs no fuzzy title pass.
+		q = strconv.Itoa(tmdbID)
+		fuzzy = false
 	}
-	if strings.TrimSpace(title) != "" {
-		queries = append(queries, querySpec{q: strings.TrimSpace(title), fuzzy: true})
-	}
-	if a := strings.TrimSpace(altTitle); a != "" && normTitle(a) != normTitle(title) {
-		queries = append(queries, querySpec{q: a, fuzzy: true})
-	}
-	if len(queries) == 0 {
+	if q == "" {
 		return nil, errors.New("标题为空")
 	}
-	res := &FindResult{Title: title, Candidates: []Candidate{}}
-	seen := map[int]bool{}
+	res := &FindResult{Title: title, Query: q, Candidates: []Candidate{}}
+
+	sr, err := c.search(ctx, q, "", 0, 1, 30, fuzzy)
+	if err != nil {
+		return nil, err
+	}
+
 	type scored struct {
 		m Movie
 		s float64
 	}
-	has115 := func() bool {
-		for _, cd := range res.Candidates {
-			if cd.Total115 > 0 {
-				return true
-			}
-		}
-		return false
+	list := []scored{}
+	tmdbIDStr := ""
+	if tmdbID > 0 {
+		tmdbIDStr = strconv.Itoa(tmdbID)
 	}
-	for _, spec := range queries {
-		for page := 1; page <= 2; page++ {
-			sr, err := c.search(ctx, spec.q, "", 0, page, 50, spec.fuzzy)
-			if err != nil {
-				return nil, err
+	for _, m := range sr.Results {
+		var score float64
+		if tmdbIDStr != "" {
+			if m.TMDBID != tmdbIDStr {
+				continue
 			}
-			res.Query = spec.q
-			list := []scored{}
-			for _, m := range sr.Results {
-				var score float64
-				if spec.tmdbID != "" {
-					// Exact TMDB ID match is authoritative; skip everything else.
-					if m.TMDBID != spec.tmdbID {
-						continue
-					}
-					score = 200
-				} else {
-					score = titleScore(spec.q, m.Title)
-					if altTitle != "" {
-						if alt := titleScore(altTitle, m.Title); alt > score {
-							score = alt
-						}
-					}
-					if tmdbIDStr != "" && m.TMDBID == tmdbIDStr {
-						score += 100
-					}
-					if year > 0 && m.ReleaseYear > 0 {
-						diff := m.ReleaseYear - year
-						if diff < 0 {
-							diff = -diff
-						}
-						switch {
-						case diff == 0:
-							score += 15
-						case diff == 1:
-							score += 5
-						case diff >= 3:
-							score -= 10
-						}
-					}
-					score += typeBonus(mediaType, m.MovieType)
-					if score < 40 && !(m.NetdiskCount > 0 && score >= 30) {
-						continue
-					}
+			score = 200 + typeBonus(mediaType, m.MovieType)
+		} else {
+			score = titleScore(q, m.Title)
+			if altTitle != "" {
+				if alt := titleScore(altTitle, m.Title); alt > score {
+					score = alt
 				}
-				list = append(list, scored{m, score})
 			}
-			sort.SliceStable(list, func(i, j int) bool { return list[i].s > list[j].s })
-			for _, it := range list {
-				if len(res.Candidates) >= 6 {
-					break
+			if year > 0 && m.ReleaseYear > 0 {
+				diff := m.ReleaseYear - year
+				if diff < 0 {
+					diff = -diff
 				}
-				if seen[it.m.ID] {
-					continue
+				switch {
+				case diff == 0:
+					score += 15
+				case diff == 1:
+					score += 5
+				case diff >= 3:
+					score -= 10
 				}
-				seen[it.m.ID] = true
-				rs, err := c.Resources(ctx, it.m.ID)
-				if err != nil {
-					continue
-				}
-				cand := Candidate{Movie: it.m, Score: it.s, AllCount: len(rs), Resources: make([]Resource, 0, len(rs))}
-				resolved := 0
-				for _, r := range rs {
-					if !r.Is115() {
-						continue
-					}
-					if r.ExtractionCode == "" {
-						r.ExtractionCode = r.AccessCode
-					}
-					if r.Description == "" {
-						r.Description = r.ResourceDesc
-					}
-					if r.ShareLink == "" {
-						// The website list API hides real links; exchange the
-						// access_ticket for the link (a few at a time to avoid
-						// tripping its access rate limit).
-						if r.AccessTicket == "" || resolved >= 8 {
-							continue
-						}
-						actx, acancel := context.WithTimeout(ctx, 10*time.Second)
-						link, aerr := c.Access(actx, r.ID, r.AccessTicket)
-						acancel()
-						if aerr != nil {
-							continue
-						}
-						resolved++
-						r.ShareLink = link
-					}
-					cand.Resources = append(cand.Resources, r)
-				}
-				cand.Total115 = len(cand.Resources)
-				res.Candidates = append(res.Candidates, cand)
 			}
-			if len(res.Candidates) >= 6 || !sr.HasMore || has115() {
-				break
+			score += typeBonus(mediaType, m.MovieType)
+			if score < 40 && !(m.NetdiskCount > 0 && score >= 30) {
+				continue
 			}
 		}
-		if has115() {
+		list = append(list, scored{m, score})
+	}
+	sort.SliceStable(list, func(i, j int) bool { return list[i].s > list[j].s })
+	if len(list) > 6 {
+		list = list[:6]
+	}
+	for _, it := range list {
+		res.Candidates = append(res.Candidates, Candidate{Movie: it.m, Score: it.s, Resources: []Resource{}})
+	}
+	if len(res.Candidates) == 0 {
+		res.Requests = DiffStats(start, c.statsSnapshot())
+		return res, nil
+	}
+
+	// Only the best match that actually carries netdisk resources gets its
+	// resource list fetched — one request, no pagination.
+	target := 0
+	for i, it := range list {
+		if it.m.NetdiskCount > 0 {
+			target = i
 			break
 		}
 	}
-	// Candidates with 115 resources first, then by score.
+	rs, err := c.Resources(ctx, list[target].m.ID)
+	if err != nil {
+		return nil, err
+	}
+	cand := &res.Candidates[target]
+	cand.Checked = true
+	cand.AllCount = len(rs)
+	cand.Resources = make([]Resource, 0, len(rs))
+	for _, r := range rs {
+		is115, isMag := r.Is115(), r.IsMagnet()
+		if !is115 && !isMag {
+			continue
+		}
+		if r.ExtractionCode == "" {
+			r.ExtractionCode = r.AccessCode
+		}
+		if r.Description == "" {
+			r.Description = r.ResourceDesc
+		}
+		// Hide nothing from the list: list all 115 shares and magnets with
+		// their metadata, and let the user decide which one to resolve.
+		// Real links are fetched one at a time via Access on explicit action.
+		if isMag {
+			cand.TotalMagnet++
+		} else {
+			cand.Total115++
+			if res.First115 == 0 {
+				res.First115 = r.ID
+			}
+		}
+		cand.Resources = append(cand.Resources, r)
+	}
+
+	// Candidates with 115 or magnet resources first, then by score.
 	sort.SliceStable(res.Candidates, func(i, j int) bool {
 		a, b := res.Candidates[i], res.Candidates[j]
-		if (a.Total115 > 0) != (b.Total115 > 0) {
-			return a.Total115 > 0
+		na, nb := a.Total115+a.TotalMagnet, b.Total115+b.TotalMagnet
+		if (na > 0) != (nb > 0) {
+			return na > nb
 		}
 		return a.Score > b.Score
 	})
-	for _, cd := range res.Candidates {
-		if len(cd.Resources) > 0 {
-			res.First115 = cd.Resources[0].ID
-			break
-		}
-	}
+	res.Requests = DiffStats(start, c.statsSnapshot())
 	return res, nil
 }

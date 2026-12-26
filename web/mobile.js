@@ -13,162 +13,35 @@
   const fmtTime = P.fmtTime;
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
+  const D = window.MSDevice;
+
+  function makeDev(ctx) {
+    return {
+      kind: 'mobile', tf: '',
+      go(p) { ctx.go('m/' + p); },
+      exitToDesktop() { ctx.go('discover'); },
+      setBack() {},
+      pageRefresh() {},
+      layerPush() {}, layerPop() {}, layerRefresh() {},
+    };
+  }
+
   function route(view, r, ctx) {
     const rest = r.params.id || '';
     if (rest.indexOf('play/') === 0) return viewPlay(view, decodeURIComponent(rest.slice(5)), ctx);
-    return viewHome(view, r, ctx);
-  }
-
-  /* ============================================================
-     手机版影视库首页
-     ============================================================ */
-  async function viewHome(view, r, ctx) {
-    const { api, esc, ICON: SI, fmtSize, fmtTime: ft, go, onLeave } = ctx;
-    const state = { items: [], counts: { all: 0, movie: 0, tv: 0 }, tab: 'all', q: '' };
-
-    view.innerHTML = `<div class="mh fade-in" id="mh">
-      <header class="mh-head">
-        <div class="mh-brand">
-          <span class="mh-logo">M</span>
-          <div><div class="mh-name">MetaStream</div><div class="mh-sub">手机版 · 115 影视库</div></div>
-        </div>
-        <div class="mh-tools">
-          <button class="mh-tool" id="mhRefresh" title="刷新">${SI.refresh}</button>
-          <button class="mh-tool" id="mhDesk" title="桌面版">${ICON.desktop}</button>
-        </div>
-      </header>
-      <div id="mhBody"></div>
-    </div>`;
-
-    const body = view.querySelector('#mhBody');
-
-    const skeleton = () => `<div class="mh-skel">
-      <div class="skeleton" style="height:186px;border-radius:20px"></div>
-      <div class="mh-skel-grid">${Array.from({ length: 9 }).map(() => `<div><div class="skeleton mh-sk-poster"></div><div class="skeleton mh-sk-line"></div></div>`).join('')}</div>
-    </div>`;
-
-    const progressOf = (it) => it.episodeCount > 1 ? (it.seriesPct || 0) : (it.duration > 0 && it.playPos > 0 ? Math.min(100, Math.round(it.playPos / it.duration * 100)) : 0);
-    const epOf = (it) => (it.season || it.episode) ? `S${String(it.season || 0).padStart(2, '0')}E${String(it.episode || 0).padStart(2, '0')}` : '';
-    const hasProgress = (it) => it.episodeCount > 1 ? ((it.seriesPct || 0) > 0 || (it.watchedCount || 0) > 0) : it.playPos > 20;
-
-    function cardHTML(it) {
-      const pct = progressOf(it);
-      const art = it.poster || it.backdrop || '';
-      const ep = epOf(it);
-      const isSeries = it.mediaType === 'tv' && it.episodeCount > 1;
-      const tag = it.mediaType === 'tv' ? (isSeries ? `共 ${it.episodeCount} 集` : (ep || '剧集')) : '电影';
-      const pctTxt = isSeries ? `已看 ${it.watchedCount || 0}/${it.episodeCount} 集` : `已看 ${pct}%`;
-      const sub = isSeries
-        ? `${fmtSize(it.size)} · ${it.watchedCount > 0 || pct > 0 ? `已看 ${it.watchedCount || 0}/${it.episodeCount} 集` : `共 ${it.episodeCount} 集`}`
-        : `${fmtSize(it.size)}${pct > 0 ? ' · 看到 ' + ft(it.playPos) : ''}`;
-      return `<button class="mh-card" data-play="${esc(it.id)}">
-        <div class="mh-poster">
-          ${art ? `<img src="${esc(art)}" loading="lazy" alt="${esc(it.title)}">` : `<div class="mh-ph">${SI.film}</div>`}
-          <span class="mh-tag">${tag}</span>
-          ${pct > 0 ? `<span class="mh-pct">${pctTxt}</span>` : ''}
-          ${pct > 0 ? `<div class="mh-card-bar"><i style="width:${pct}%"></i></div>` : ''}
-        </div>
-        <div class="mh-card-t" title="${esc(it.title)}">${esc(it.title)}</div>
-        <div class="mh-card-s">${esc(sub)}</div>
-      </button>`;
-    }
-
-    function heroHTML(it) {
-      const art = it.backdrop || it.poster || '';
-      const pct = progressOf(it);
-      const ep = epOf(it);
-      const isSeries = it.mediaType === 'tv' && it.episodeCount > 1;
-      const dur = it.duration > 0 ? it.duration : 0;
-      return `<button class="mh-hero" data-play="${esc(it.id)}" style="${art ? `background-image:url('${esc(art)}')` : ''}">
-        <div class="mh-hero-shade"></div>
-        <div class="mh-hero-body">
-          <div class="mh-hero-eyebrow">${SI.play} 继续观看</div>
-          <div class="mh-hero-title">${esc(it.title)}${isSeries ? ` <em>共 ${it.episodeCount} 集</em>` : (ep ? ` <em>${ep}</em>` : '')}</div>
-          <div class="mh-hero-sub">${isSeries
-            ? `已看 ${it.watchedCount || 0}/${it.episodeCount} 集${ep ? ` · 上次看到 ${ep}` : ''}`
-            : (pct > 0 ? `已看 ${pct}%${dur > 0 ? ' · 剩余 ' + ft(Math.max(0, dur - it.playPos)) : ''}` : (it.mediaType === 'tv' ? '剧集' : '电影'))}</div>
-          ${pct > 0 ? `<div class="mh-hero-bar"><i style="width:${pct}%"></i></div>` : ''}
-        </div>
-        <div class="mh-hero-orb">${SI.play}</div>
-      </button>`;
-    }
-
-    function paint() {
-      const { items, counts, tab, q } = state;
-      if (!items.length) {
-        body.innerHTML = ctx.emptyState(SI.library, '影视库还是空的', '在桌面版「发现」页选择影片并转存 115 分享后，文件就会出现在这里。',
-          `<button class="mh-empty-btn primary" data-go="discover">${SI.compass} 去发现页</button>`);
-        return;
-      }
-      const hero = tab === 'all' && !q ? (items.find(hasProgress) || items[0]) : null;
-      const list = items.filter((it) => {
-        if (tab === 'movie' && it.mediaType === 'tv') return false;
-        if (tab === 'tv' && it.mediaType !== 'tv') return false;
-        if (q) {
-          const k = q.toLowerCase();
-          if ((it.title || '').toLowerCase().indexOf(k) < 0 && (it.fileName || '').toLowerCase().indexOf(k) < 0) return false;
-        }
-        return true;
-      });
-      body.innerHTML = `
-        ${hero ? heroHTML(hero) : ''}
-        <div class="mh-bar">
-          <div class="mh-tabs">
-            ${[['all', '全部', counts.all], ['movie', '电影', counts.movie], ['tv', '剧集', counts.tv]].map(([k, label, n]) =>
-              `<button class="mh-tab ${tab === k ? 'on' : ''}" data-tab="${k}">${label}<small>${n || 0}</small></button>`).join('')}
-          </div>
-          <div class="mh-search">${SI.search}<input id="mhQ" type="search" placeholder="搜索片名 / 文件名" value="${esc(q)}" autocomplete="off"></div>
-        </div>
-        ${list.length ? `<div class="mh-grid">${list.map(cardHTML).join('')}</div>`
-          : ctx.emptyState(SI.search, '没有匹配的影片', '换个关键词或分类试试。')}
-        <div class="mh-foot">共 ${items.length} 部 · 点击海报开始播放</div>`;
-      const qi = body.querySelector('#mhQ');
-      if (qi) {
-        qi.addEventListener('input', () => {
-          state.q = qi.value.trim();
-          const pos = qi.selectionStart;
-          paint();
-          const q2 = body.querySelector('#mhQ');
-          if (q2) { q2.focus(); try { q2.setSelectionRange(pos, pos); } catch (e) {} }
-        });
-      }
-    }
-
-    async function loadHome() {
-      body.innerHTML = skeleton();
-      try {
-        const data = await api('/api/library?pageSize=200&sort=played&page=1');
-        state.items = data.items || [];
-        state.counts = data.counts || { all: state.items.length, movie: 0, tv: 0 };
-        paint();
-      } catch (e) {
-        body.innerHTML = ctx.emptyState(SI.alert, '加载影视库失败', e.message || String(e), `<button class="mh-empty-btn primary" id="mhRetry">${SI.refresh} 重试</button>`);
-        const rb = body.querySelector('#mhRetry');
-        if (rb) rb.addEventListener('click', loadHome);
-      }
-    }
-
-    const mh = view.querySelector('#mh');
-    mh.addEventListener('click', (e) => {
-      const pl = e.target.closest('[data-play]');
-      if (pl) { go('m/play/' + pl.dataset.play); return; }
-      const tb = e.target.closest('[data-tab]');
-      if (tb) { state.tab = tb.dataset.tab; paint(); return; }
-      const gb = e.target.closest('[data-go]');
-      if (gb) { go(gb.dataset.go); return; }
-      if (e.target.closest('#mhRefresh')) { loadHome(); return; }
-      if (e.target.closest('#mhDesk')) { go('discover'); }
-    });
-    onLeave(() => { if (view.dataset) delete view.dataset.mobileBound; });
-
-    await loadHome();
+    const dev = makeDev(ctx);
+    if (rest.indexOf('detail') === 0) return D.viewDetail(view, r, ctx, dev);
+    if (rest.indexOf('search') === 0) return D.viewSearch(view, r, ctx, dev);
+    if (rest.indexOf('settings') === 0) return D.viewSettings(view, r, ctx, dev);
+    if (rest.indexOf('discover') === 0) return D.viewDiscover(view, r, ctx, dev);
+    return D.viewLibrary(view, r, ctx, dev);
   }
 
   /* ============================================================
      手机版全屏播放器
      ============================================================ */
   async function viewPlay(view, id, ctx) {
-    const { esc, fmtSize, toast, go, onLeave, emptyState } = ctx;
+    const { esc, fmtSize, toast, go, onLeave, emptyState, copyText, probeDesc, audioDescOf, api } = ctx;
     if (!id) { view.innerHTML = emptyState(ICON.alert, '参数缺失', '缺少播放 ID'); return; }
 
     const prefs = P.loadPrefs('mobile');
@@ -177,6 +50,7 @@
     let modeLabel = '直连优先';
     let chromeTimer = null, singleTimer = null, nextTimer = null, flashTimers = {};
     let dragging = false, locked = false, sheetKind = '', overlayKind = '';
+    let moviePlaylist = null;   // 电影片单（非剧集时「片单」面板用）
     let zoom = 1, bright = clamp(Number(prefs.brightness) || 1, 0.3, 1.5);
     let wakeLock = null;
     const isTouch = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
@@ -211,6 +85,7 @@
               <button class="mp-chip" id="mpRate">${state.rate}x</button>
               <button class="mp-chip" id="mpQual">${P.QLABEL[state.quality] || '1080P'}</button>
               <button class="mp-chip" id="mpEpsBtn" hidden>选集</button>
+              <button class="mp-chip" id="mpCcBtn" aria-label="字幕">字幕</button>
               <span class="sp"></span>
               <button class="mp-ic" id="mpMore" aria-label="播放设置">${ICON.sliders}</button>
               <button class="mp-ic" id="mpFull" aria-label="全屏">${ICON.full}</button>
@@ -230,6 +105,8 @@
     const overlay = $('#mpOverlay'), sheetWrap = $('#mpSheetWrap'), sheet = $('#mpSheet');
     const seekEl = $('#mpSeek'), curEl = $('#mpCur'), durEl = $('#mpDur'), playBtn = $('#mpPlay');
     const titleEl = $('#mpTitle'), subEl = $('#mpSub'), rateBtn = $('#mpRate'), qualBtn = $('#mpQual'), epsBtn = $('#mpEpsBtn');
+    const ccBtn = $('#mpCcBtn');
+    let sheetSubCleanup = null;
     const bufferEl = $('#mpBuffer'), bufTxt = $('#mpBufTxt'), cardEl = $('#mpCard'), boostEl = $('#mpBoost');
     const flashL = $('#mpFlashL'), flashR = $('#mpFlashR'), flashC = $('#mpFlashC'), unlockBtn = $('#mpUnlock');
 
@@ -242,7 +119,9 @@
     /* ---------- 基础 UI ---------- */
 
     function paintTime(s) {
-      const dur = s.duration || 0;
+      // state 可能来自一次旧的快照；时长为 0 时回查内核，
+      // 避免切画质期间把进度条压成 max=1、时长显示 --:--。
+      const dur = s.duration || (core ? (core.getState().duration || 0) : 0);
       if (!dragging) {
         seekEl.max = String(Math.max(1, Math.floor(dur)));
         seekEl.value = String(Math.max(0, Math.min(Math.floor(s.pos), Math.floor(dur || s.pos))));
@@ -253,10 +132,15 @@
       playBtn.innerHTML = s.paused ? ICON.play : ICON.pause;
     }
     function paintSub() {
+      if (core && core.getSub) {
+        const on = core.getSub().state().active;
+        ccBtn.classList.toggle('on', !!on);
+      }
       if (!info) return;
       const ep = (info.season || info.episode) ? `S${String(info.season || 0).padStart(2, '0')}E${String(info.episode || 0).padStart(2, '0')}` : '';
       subEl.textContent = [ep, modeLabel, info.encoderLabel || ''].filter(Boolean).join(' · ');
-      epsBtn.hidden = !(info.episodes && info.episodes.length > 1);
+      epsBtn.hidden = false;
+      epsBtn.textContent = (info.episodes && info.episodes.length > 1) ? '选集' : '片单';
     }
     function setZoom(v) {
       zoom = clamp(v, 1, 3);
@@ -397,29 +281,50 @@
     /* ---------- 播放设置 / 选集面板 ---------- */
 
     function sheetHTML(kind) {
+      if (kind === 'sub') {
+        return `<div class="ms-head"><b>字幕</b><span>在线搜索 · 本地上传 · 延迟调整</span><button class="ms-close" data-close>${ICON.x}</button></div>
+          <div class="ms-body" id="mpSubPanel"></div>`;
+      }
       if (kind === 'eps') {
         const eps = (info && info.episodes) || [];
-        const groups = new Map();
-        eps.forEach((ep) => {
-          const s = ep.season || 0;
-          if (!groups.has(s)) groups.set(s, []);
-          groups.get(s).push(ep);
-        });
-        return `<div class="ms-head"><b>选集</b><span>${eps.length} 集</span><button class="ms-close" data-close>${ICON.x}</button></div>
-          <div class="ms-body">${Array.from(groups.entries()).map(([season, list]) => `
-            <div class="ms-group">第 ${season} 季 · ${list.length} 集</div>
-            <div class="ms-eps">${list.map((ep) => {
-              const pct = ep.duration > 0 && ep.playPos > 0 ? Math.min(100, Math.round(ep.playPos / ep.duration * 100)) : 0;
-              return `<button class="ms-ep ${ep.id === id ? 'on' : ''}" data-ep="${esc(ep.id)}">
-                <b>${esc(ep.label)}</b><span>${esc(String(ep.fileName || '').replace(/\.[^.]+$/, ''))}</span>
-                ${pct > 0 ? `<i style="width:${pct}%"></i>` : ''}
-              </button>`;
-            }).join('')}</div>`).join('')}</div>`;
+        if (eps.length > 1) {
+          const groups = new Map();
+          eps.forEach((ep) => {
+            const s = ep.season || 0;
+            if (!groups.has(s)) groups.set(s, []);
+            groups.get(s).push(ep);
+          });
+          return `<div class="ms-head"><b>选集</b><span>${eps.length} 集</span><button class="ms-close" data-close>${ICON.x}</button></div>
+            <div class="ms-body">${Array.from(groups.entries()).map(([season, list]) => `
+              <div class="ms-group">第 ${season} 季 · ${list.length} 集</div>
+              <div class="ms-eps">${list.map((ep) => {
+                const pct = ep.duration > 0 && ep.playPos > 0 ? Math.min(100, Math.round(ep.playPos / ep.duration * 100)) : 0;
+                return `<button class="ms-ep ${ep.id === id ? 'on' : ''}" data-ep="${esc(ep.id)}">
+                  <b>${esc(ep.label)}</b><span>${esc(String(ep.fileName || '').replace(/\.[^.]+$/, ''))}</span>
+                  ${pct > 0 ? `<i style="width:${pct}%"></i>` : ''}
+                </button>`;
+              }).join('')}</div>`).join('')}</div>`;
+        }
+        // 非剧集：显示电影片单（与 Web 端播放列表一致）
+        const list = moviePlaylist || [];
+        return `<div class="ms-head"><b>播放列表</b><span>${list.length ? list.length + ' 部' : '电影'}</span><button class="ms-close" data-close>${ICON.x}</button></div>
+          <div class="ms-body">${list.length
+            ? `<div class="ms-eps">${list.map((it) => {
+                const pct = it.duration > 0 && it.pos > 0 ? Math.min(100, Math.round(it.pos / it.duration * 100)) : 0;
+                return `<button class="ms-ep ${it.id === id ? 'on' : ''}" data-pl="${esc(it.id)}">
+                  <b>${esc(it.title)}</b><span>${esc([it.duration > 0 ? fmtTime(it.duration) : '', it.pos > 0 && it.duration > 0 ? '已看 ' + fmtTime(it.pos) : ''].filter(Boolean).join(' · ') || '待播放')}</span>
+                  ${pct > 0 ? `<i style="width:${pct}%"></i>` : ''}
+                </button>`;
+              }).join('')}</div>`
+            : '<div class="ms-tip">正在加载影片列表…</div>'}</div>`;
       }
       const st = core ? core.getState() : state;
       const sk = core ? core.getSkip() : { intro: 0, outro: 0 };
       const pr = core ? core.getPrefs() : prefs;
       const remain = Math.max(0, (st.duration || 0) - (st.pos || 0));
+      const auds = (info && info.probe && info.probe.audios) || [];
+      const curAudio = core ? core.getAudio() : 0;
+      const audioLabel = (a, i) => [a.language, a.title].filter(Boolean).join(' · ') || ('音轨 ' + (i + 1));
       return `<div class="ms-head"><b>播放设置</b><span>${esc(modeLabel)}</span><button class="ms-close" data-close>${ICON.x}</button></div>
         <div class="ms-body">
           <div class="ms-row"><label>倍速</label><div class="ms-chips">
@@ -428,6 +333,18 @@
           <div class="ms-row"><label>画质</label><div class="ms-chips">
             ${P.QUALITIES.map((q) => `<button class="ms-chip ${st.quality === q ? 'on' : ''}" data-quality="${q}">${P.QLABEL[q]}</button>`).join('')}
           </div></div>
+          ${info && info.toneMap ? `<div class="ms-row"><label>色彩模式</label><div class="ms-chips">
+            <button class="ms-chip ${!pr.colorFix ? 'on' : ''}" data-colorfix="0" title="直通 / 无损转封装，不重新编码">原画直通</button>
+            <button class="ms-chip ${pr.colorFix ? 'on' : ''}" data-colorfix="1" title="强制 HDR→SDR 色调映射转码，修正直通偏色'>转码正色</button>
+          </div></div>
+          ${pr.colorFix ? '<div class="ms-tip" style="margin:-4px 0 12px">转码正色：' + esc(info.hdr || 'HDR') + ' 色调映射为 SDR BT.709，画质略降但颜色正确</div>' : ''}` : ''}
+          ${auds.length > 1 ? `<div class="ms-row"><label>音轨</label><div class="ms-chips">
+            ${auds.map((a, i) => {
+              const codecLab = a.codecName ? a.codecName.toUpperCase() : ((a.codecTag || '未知编码').toUpperCase() + '（无解码器）');
+              const sub = [codecLab, a.channels ? a.channels + ' 声道' : ''].filter(Boolean).join(' ');
+              return `<button class="ms-chip ${curAudio === i ? 'on' : ''}" data-audio="${i}" title="${esc(sub)}">${esc(audioLabel(a, i))}</button>`;
+            }).join('')}
+          </div></div>` : ''}
           <div class="ms-row"><label>跳过片头</label><div class="ms-step">
             <button data-skip="intro" data-delta="-5">−5</button>
             <b>${sk.intro > 0 ? fmtTime(sk.intro) : '关闭'}</b>
@@ -446,35 +363,74 @@
           <div class="ms-row"><label>画面缩放</label>
             <div class="ms-step"><b>${Math.round(zoom * 100)}%</b><button class="ms-now" data-zoom-reset>恢复 100%</button></div>
           </div>
+          <div class="ms-row"><label>快捷操作</label><div class="ms-acts">
+            <button class="ms-chip" data-pact="sub">${ICON.list} 字幕</button>
+            <button class="ms-chip" data-pact="copy">${ICON.copy} 复制地址</button>
+            <button class="ms-chip" data-pact="restart">${ICON.refresh} 从头播放</button>
+            <button class="ms-chip" data-pact="shot">${ICON.camera} 截图</button>
+            <button class="ms-chip" data-pact="pip">${ICON.pip} 画中画</button>
+            <button class="ms-chip" data-pact="cast">${ICON.cast} 投屏</button>
+          </div></div>
           <div class="ms-tip">双击左/右两侧快退/快进 · 长按 3 倍速 · 左右滑动调进度 · 左侧上下调亮度 · 右侧上下调音量 · 双指缩放画面</div>
-          <div class="ms-info">${esc((info && info.reason) || '')}${info && info.fileName ? '<br>' + esc(info.fileName) : ''}</div>
+          <div class="ms-inforows">
+            <div><span>播放策略</span><b>${esc((info && info.reason) || '—')}</b></div>
+            <div><span>视频流</span><b>${esc(probeDesc(info && info.probe))}</b></div>
+            <div><span>音频流</span><b>${esc(audioDescOf(info && info.probe))}</b></div>
+            <div><span>STRM 文件</span><b>${info && info.strm ? esc(info.strm) : '未生成（可在影视库中补生成）'}</b></div>
+            <div><span>文件</span><b>${esc((info && info.fileName) || '')}</b></div>
+          </div>
         </div>`;
     }
     function openSheet(kind) {
       if (locked || !core) return;
+      if (sheetSubCleanup) { try { sheetSubCleanup(); } catch (e) {} sheetSubCleanup = null; }
       sheetKind = kind;
       sheet.innerHTML = sheetHTML(kind);
       sheetWrap.hidden = false;
       // force reflow so the slide-up transition plays
       void sheetWrap.offsetHeight;
       sheetWrap.classList.add('open');
+      mp.classList.add('sheet-open');
       clearTimeout(chromeTimer);
+      if (kind === 'sub' && core.getSub && window.MSSub) {
+        const host = sheet.querySelector('#mpSubPanel');
+        sheetSubCleanup = window.MSSub.mountPanel(host, core.getSub(), { toast: (m, k) => toast(m, k) });
+      }
     }
     function closeSheet() {
       if (sheetWrap.hidden) return;
+      if (sheetSubCleanup) { try { sheetSubCleanup(); } catch (e) {} sheetSubCleanup = null; }
       sheetWrap.classList.remove('open');
       sheetWrap.hidden = true;
+      mp.classList.remove('sheet-open');
       sheetKind = '';
       if (!locked && !state.paused) showChrome();
     }
     $('#mpSheetMask').addEventListener('click', closeSheet);
     sheet.addEventListener('click', (e) => {
       if (!core) return;
-      const t = e.target.closest('[data-close],[data-rate],[data-quality],[data-skip],[data-skip-set],[data-toggle],[data-zoom-reset],[data-ep]');
+      const t = e.target.closest('[data-close],[data-rate],[data-quality],[data-colorfix],[data-audio],[data-skip],[data-skip-set],[data-toggle],[data-zoom-reset],[data-pact],[data-ep],[data-pl]');
       if (!t) return;
       if (t.hasAttribute('data-close')) { closeSheet(); return; }
       if (t.dataset.rate) { core.setRate(Number(t.dataset.rate)); openSheet('settings'); return; }
       if (t.dataset.quality) { core.setQuality(t.dataset.quality); openSheet('settings'); return; }
+      if (t.dataset.colorfix != null) { core.setColorFix(t.dataset.colorfix === '1'); openSheet('settings'); return; }
+      if (t.dataset.audio != null) {
+        const idx = Number(t.dataset.audio) || 0;
+        if (idx !== core.getAudio()) core.setAudio(idx);
+        openSheet('settings');
+        return;
+      }
+      if (t.dataset.pact) {
+        const act = t.dataset.pact;
+        if (act === 'sub') { openSheet('sub'); }
+        else if (act === 'copy') { copyPlayUrl(); }
+        else if (act === 'restart') { core.restart(); toast('已从头开始播放', 'info', 1800); closeSheet(); }
+        else if (act === 'shot') { const o = core.getState(); D.takeShot({ video, id, title: (info && info.title) || '', kind: o.kind || state.kind, pos: o.pos || state.pos }, ctx); }
+        else if (act === 'pip') { togglePip(); }
+        else if (act === 'cast') { castVideo(); }
+        return;
+      }
       if (t.dataset.skip) {
         const k = t.dataset.skip;
         const cur = core.getSkip();
@@ -506,8 +462,46 @@
         const eid = t.dataset.ep;
         closeSheet();
         if (eid !== id) go('m/play/' + encodeURIComponent(eid));
+        return;
+      }
+      if (t.dataset.pl) {
+        const pid = t.dataset.pl;
+        closeSheet();
+        if (pid !== id) go('m/play/' + encodeURIComponent(pid));
       }
     });
+
+    /* ---------- 播放器扩展操作（对齐 Web 端） ---------- */
+
+    function copyPlayUrl() {
+      if (!core) return;
+      const u = core.playUrl();
+      if (!u) { toast('播放地址尚未就绪', 'info', 1800); return; }
+      copyText(u, '播放地址已复制');
+    }
+    async function castVideo() {
+      const remote = video && video.remote;
+      if (remote && remote.state !== 'disconnected') {
+        try { await remote.prompt(); return; } catch (e) {}
+      }
+      copyPlayUrl();
+    }
+    async function togglePip() {
+      try {
+        if (document.pictureInPictureElement) { await document.exitPictureInPicture(); return; }
+        if (video.requestPictureInPicture) { await video.requestPictureInPicture(); }
+        else toast('当前浏览器不支持画中画', 'info', 2200);
+      } catch (e) { toast('画中画不可用：' + (e.message || e), 'info', 2600); }
+    }
+    async function loadMoviePlaylist() {
+      try {
+        const data = await api('/api/library?type=movie&sort=added&pageSize=30');
+        moviePlaylist = (data.items || []).map((it) => ({
+          id: it.id, title: it.title, duration: it.duration || 0, pos: it.playPos || 0,
+        }));
+      } catch (e) { moviePlaylist = []; }
+      if (sheetKind === 'eps' && !sheetWrap.hidden) sheet.innerHTML = sheetHTML('eps');
+    }
 
     /* ---------- 控件事件 ---------- */
 
@@ -518,7 +512,12 @@
     rateBtn.addEventListener('click', () => openSheet('settings'));
     qualBtn.addEventListener('click', () => openSheet('settings'));
     $('#mpMore').addEventListener('click', () => openSheet('settings'));
-    epsBtn.addEventListener('click', () => openSheet('eps'));
+    epsBtn.addEventListener('click', () => {
+      openSheet('eps');
+      const hasEps = !!(info && info.episodes && info.episodes.length > 1);
+      if (!hasEps && !moviePlaylist) loadMoviePlaylist();
+    });
+    $('#mpCcBtn').addEventListener('click', (e) => { e.stopPropagation(); showChrome(); openSheet('sub'); });
     $('#mpFull').addEventListener('click', toggleFullscreen);
 
     seekEl.addEventListener('pointerdown', () => { dragging = true; clearTimeout(chromeTimer); });
@@ -750,11 +749,16 @@
             state.duration = Number(info.duration) || state.duration;
             paintSub();
             paintTime(Object.assign({}, state, { duration: state.duration }));
+            // 远端 ffprobe 回填后刷新已打开的设置面板（音轨 / 视频流 / 播放策略）
+            if (sheetKind === 'settings' && !sheetWrap.hidden) sheet.innerHTML = sheetHTML('settings');
             break;
           }
           case 'state':
             if (data.label) modeLabel = data.label;
             paintSub();
+            break;
+          case 'subtitle':
+            ccBtn.classList.toggle('on', !!(data && data.active));
             break;
           case 'buffer':
             if (data.show) {
@@ -827,6 +831,7 @@
 
     onLeave(() => {
       alive = false;
+      if (sheetSubCleanup) { try { sheetSubCleanup(); } catch (e) {} sheetSubCleanup = null; }
       clearTimeout(chromeTimer); clearTimeout(singleTimer); clearTimeout(G.lp);
       clearInterval(nextTimer); nextTimer = null;
       Object.keys(flashTimers).forEach((k) => clearTimeout(flashTimers[k]));

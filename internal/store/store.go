@@ -108,6 +108,7 @@ type Play struct {
 	STRMDir   string   `json:"strmDir"`
 	CacheDir  string   `json:"cacheDir"`
 	PublicURL string   `json:"publicUrl"`
+	SubKey    string   `json:"subKey,omitempty"` // OpenSubtitles API key for online subtitle search
 	HWCache   *HWCache `json:"hwCache,omitempty"`
 }
 

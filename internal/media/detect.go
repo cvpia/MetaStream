@@ -14,9 +14,14 @@ import (
 	"meta/internal/store"
 )
 
-// FindFFmpeg resolves ffmpeg/ffprobe paths from config, PATH or common dirs.
+// FindFFmpeg resolves ffmpeg/ffprobe paths. The built-in binaries embedded in
+// the program come first; then config, FFMPEG_PATH, PATH and common dirs.
 func FindFFmpeg(cfgFFmpeg, cfgFFprobe string) (string, string) {
-	ffmpeg := strings.TrimSpace(cfgFFmpeg)
+	bFF, bFP := BundledPaths()
+	ffmpeg := bFF
+	if ffmpeg == "" {
+		ffmpeg = strings.TrimSpace(cfgFFmpeg)
+	}
 	if ffmpeg == "" {
 		if v := strings.TrimSpace(os.Getenv("FFMPEG_PATH")); v != "" {
 			ffmpeg = v
@@ -30,7 +35,10 @@ func FindFFmpeg(cfgFFmpeg, cfgFFprobe string) (string, string) {
 	if ffmpeg == "" {
 		ffmpeg = searchCommonDirs("ffmpeg")
 	}
-	ffprobe := strings.TrimSpace(cfgFFprobe)
+	ffprobe := bFP
+	if ffprobe == "" {
+		ffprobe = strings.TrimSpace(cfgFFprobe)
+	}
 	if ffprobe == "" && ffmpeg != "" {
 		dir := filepath.Dir(ffmpeg)
 		base := "ffprobe"
@@ -146,7 +154,15 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 	}
 	ver, err := runOut(10*time.Second, ffmpegPath, "-hide_banner", "-version")
 	if err != nil {
-		hw.Message = "ffmpeg 无法执行: " + err.Error()
+		detail := strings.TrimSpace(ver)
+		if len(detail) > 300 {
+			detail = detail[len(detail)-300:]
+		}
+		if detail != "" {
+			hw.Message = "ffmpeg 无法执行: " + err.Error() + " (" + detail + ")"
+		} else {
+			hw.Message = "ffmpeg 无法执行: " + err.Error()
+		}
 		return hw
 	}
 	hw.FFmpegOK = true

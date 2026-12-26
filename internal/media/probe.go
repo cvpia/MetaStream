@@ -31,6 +31,7 @@ type StreamInfo struct {
 	Index          int     `json:"index"`
 	CodecType      string  `json:"codecType"`
 	CodecName      string  `json:"codecName"`
+	CodecTag       string  `json:"codecTag,omitempty"`
 	Profile        string  `json:"profile,omitempty"`
 	Width          int     `json:"width,omitempty"`
 	Height         int     `json:"height,omitempty"`
@@ -108,6 +109,7 @@ func ProbeURL(ctx context.Context, ffprobe, input, userAgent string, timeout tim
 			Index         int     `json:"index"`
 			CodecType     string  `json:"codec_type"`
 			CodecName     string  `json:"codec_name"`
+			CodecTagStr   string  `json:"codec_tag_string"`
 			Profile       string  `json:"profile"`
 			Width         int     `json:"width"`
 			Height        int     `json:"height"`
@@ -147,7 +149,7 @@ func ProbeURL(ctx context.Context, ffprobe, input, userAgent string, timeout tim
 	p.BitRate, _ = strconv.ParseInt(raw.Format.BitRate, 10, 64)
 	for _, s := range raw.Streams {
 		si := StreamInfo{
-			Index: s.Index, CodecType: s.CodecType, CodecName: s.CodecName, Profile: s.Profile,
+			Index: s.Index, CodecType: s.CodecType, CodecName: s.CodecName, CodecTag: s.CodecTagStr, Profile: s.Profile,
 			Width: s.Width, Height: s.Height, PixFmt: s.PixFmt, Channels: s.Channels,
 			ChannelLayout: s.ChannelLayout, Language: s.Tags.Language, Title: s.Tags.Title,
 			ColorPrimaries: s.ColorPrimaries, ColorTransfer: s.ColorTransfer,
@@ -392,15 +394,19 @@ func DecideMode(p *ProbeInfo, fileName string) (mode string, reason string) {
 		return ModeTranscode, "ISO 光盘镜像：需先缓存到本地再由 ffmpeg 读取并硬件转码"
 	}
 	vcodec := strings.ToLower(p.Video.CodecName)
+	aidx := DefaultAudioIndex(p)
 	acodec := ""
 	if len(p.Audios) > 0 {
-		acodec = strings.ToLower(p.Audios[0].CodecName)
+		acodec = strings.ToLower(p.Audios[aidx].CodecName)
 	}
+	// 首音轨无解码器（如 AV3A，codecName 为空）时不做原文件 302 直通，避免浏览器
+	// 默认选中该音轨后无声；改走 remux 以显式映射兼容音轨。
+	unknownDefaultAudio := len(p.Audios) > 0 && strings.TrimSpace(p.Audios[0].CodecName) == ""
 	// 原画直通优先：不重新编码。HDR/DV 也原样输出（保留 HDR/DV 元数据），
 	// 由浏览器/系统自带的硬件解码负责显示；只有浏览器确实播放失败时，
 	// 前端才回退到 GPU（libplacebo）色调映射转码。
 	hdr := HDRDescription(p)
-	if videoDirectCompatible(vcodec, ext) && (acodec == "" || audioDirectCompatible(acodec)) {
+	if !unknownDefaultAudio && videoDirectCompatible(vcodec, ext) && (acodec == "" || audioDirectCompatible(acodec)) {
 		if hdr != "" {
 			return ModeDirect, hdr + " 原画直通：直接 302 跳转 115 直链，由浏览器硬件解码"
 		}
@@ -408,7 +414,9 @@ func DecideMode(p *ProbeInfo, fileName string) (mode string, reason string) {
 	}
 	if vcodec == "h264" || vcodec == "hevc" {
 		audioNote := ""
-		if acodec != "" && acodec != "aac" {
+		if unknownDefaultAudio {
+			audioNote = "，首音轨无解码器已切换兼容音轨"
+		} else if acodec != "" && acodec != "aac" {
 			audioNote = "，音频转 AAC"
 		}
 		label := "H.264"
@@ -437,7 +445,12 @@ func AudioCanCopy(p *ProbeInfo) bool { return AudioCanCopyAt(p, 0) }
 
 // AudioCanCopyAt reports whether the selected audio stream can be copied into fMP4.
 func AudioCanCopyAt(p *ProbeInfo, idx int) bool {
-	if p == nil || len(p.Audios) == 0 {
+	if p == nil {
+		// Unknown codec without probe info: transcode audio to AAC instead of
+		// blindly copying (e.g. TrueHD cannot be decoded by browsers in MP4).
+		return false
+	}
+	if len(p.Audios) == 0 {
 		return true
 	}
 	if idx < 0 || idx >= len(p.Audios) {
@@ -448,4 +461,55 @@ func AudioCanCopyAt(p *ProbeInfo, idx int) bool {
 		return true
 	}
 	return false
+}
+
+// DefaultAudioIndex picks the default audio track index. Tracks with an empty
+// codecName (e.g. AV3A `av3a`, which ffmpeg has no decoder for) are skipped in
+// favour of AAC first, then the first track with a known codec.
+func DefaultAudioIndex(p *ProbeInfo) int {
+	if p == nil || len(p.Audios) == 0 {
+		return 0
+	}
+	if strings.TrimSpace(p.Audios[0].CodecName) != "" {
+		return 0
+	}
+	for i, a := range p.Audios {
+		if strings.ToLower(strings.TrimSpace(a.CodecName)) == "aac" {
+			return i
+		}
+	}
+	for i, a := range p.Audios {
+		if strings.TrimSpace(a.CodecName) != "" {
+			return i
+		}
+	}
+	return 0
+}
+
+// FallbackAudioIndex returns a browser-friendly alternative audio track index
+// (AAC preferred, then MP3, then any track with a known codec) other than cur,
+// or -1 when no alternative exists. Used when the selected audio track cannot
+// be decoded by the active ffmpeg build.
+func FallbackAudioIndex(p *ProbeInfo, cur int) int {
+	if p == nil || len(p.Audios) < 2 {
+		return -1
+	}
+	pick := func(match func(c string) bool) int {
+		for i, a := range p.Audios {
+			if i == cur {
+				continue
+			}
+			if match(strings.ToLower(strings.TrimSpace(a.CodecName))) {
+				return i
+			}
+		}
+		return -1
+	}
+	if i := pick(func(c string) bool { return c == "aac" }); i >= 0 {
+		return i
+	}
+	if i := pick(func(c string) bool { return c == "mp3" }); i >= 0 {
+		return i
+	}
+	return pick(func(c string) bool { return c != "" })
 }
