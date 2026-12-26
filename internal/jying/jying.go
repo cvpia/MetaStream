@@ -11,23 +11,47 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// Client talks to the jying.top personal read-only API (X-API-Key).
+// Client logs in to jying.top with a normal account (same flow as the
+// website: /api/csrf/ -> POST /api/app/login/) and calls the website's own
+// /api/app/... endpoints with the issued token + csrf cookie. It never uses the
+// personal X-API-Key read API. When a request comes back unauthorized it logs
+// in again automatically and retries once.
 type Client struct {
-	baseURL string
-	apiKey  string
-	hc      *http.Client
+	baseURL  string
+	username string
+	password string
+	hc       *http.Client
+
+	mu    sync.Mutex
+	token string
+	csrf  string
+	// onAuth is called after every successful login so the caller can persist
+	// the refreshed token / csrf cookie.
+	onAuth func(token, csrf string)
 }
 
-// New creates a jying client.
-func New(baseURL, apiKey string) *Client {
+const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+// New creates a jying client. token/csrf are the cached session from a previous
+// login and may be empty; username/password are used for (re)login.
+func New(baseURL, username, password, token, csrf string, onAuth func(token, csrf string)) *Client {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
 		baseURL = "https://www.jying.top"
 	}
-	return &Client{baseURL: baseURL, apiKey: strings.TrimSpace(apiKey), hc: &http.Client{Timeout: 20 * time.Second}}
+	return &Client{
+		baseURL:  baseURL,
+		username: strings.TrimSpace(username),
+		password: password,
+		token:    strings.TrimSpace(token),
+		csrf:     strings.TrimSpace(csrf),
+		hc:       &http.Client{Timeout: 20 * time.Second},
+		onAuth:   onAuth,
+	}
 }
 
 // Movie is a jying movie entry.
@@ -57,18 +81,25 @@ type Movie struct {
 	CreatedAt     string   `json:"created_at,omitempty"`
 }
 
-// Resource is a share link attached to a movie.
+// Resource is a share link attached to a movie. The website list API does not
+// include the real link: it exposes link_exposed + access_ticket and the link
+// must be requested per resource via Access.
 type Resource struct {
 	ID               int    `json:"id"`
 	ResourceType     string `json:"resource_type"`
 	ResourceTypeDisp string `json:"resource_type_display"`
 	ShareLink        string `json:"share_link"`
 	ExtractionCode   string `json:"extraction_code"`
+	AccessCode       string `json:"access_code,omitempty"`
 	Description      string `json:"description"`
+	ResourceDesc     string `json:"resource_description,omitempty"`
 	FileSize         string `json:"file_size"`
 	Resolution       string `json:"resolution"`
 	LinkExposed      bool   `json:"link_exposed"`
 	LinkHiddenReason string `json:"link_hidden_reason"`
+	AccessTicket     string `json:"access_ticket,omitempty"`
+	AccessMode       string `json:"access_mode,omitempty"`
+	AccessEndpoint   string `json:"access_endpoint,omitempty"`
 	AddedBy          string `json:"added_by"`
 	AddedAt          string `json:"added_at"`
 }
@@ -103,57 +134,206 @@ type SearchResult struct {
 type apiEnvelope struct {
 	Status  string          `json:"status"`
 	Message string          `json:"message"`
+	Token   string          `json:"token"`
+	Target  string          `json:"target"`
 	Data    json.RawMessage `json:"data"`
 }
 
-func (c *Client) get(ctx context.Context, path string, q url.Values, out any) error {
-	if c.apiKey == "" {
-		return errors.New("尚未配置聚影 API Key，请前往「系统设置 → 聚影 API」填写")
+func (c *Client) headers(req *http.Request, withAuth bool) {
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("User-Agent", browserUA)
+	req.Header.Set("Origin", c.baseURL)
+	req.Header.Set("Referer", c.baseURL+"/")
+	if withAuth {
+		c.mu.Lock()
+		token, csrf := c.token, c.csrf
+		c.mu.Unlock()
+		if token != "" {
+			req.Header.Set("X-App-User-Token", token)
+		}
+		if csrf != "" {
+			req.Header.Set("X-CSRFToken", csrf)
+			req.AddCookie(&http.Cookie{Name: "csrftoken", Value: csrf})
+		}
 	}
-	u := c.baseURL + path
-	if len(q) > 0 {
-		u += "?" + q.Encode()
+}
+
+// Login authenticates with username/password and stores the issued token.
+func (c *Client) Login(ctx context.Context) error {
+	if c.username == "" || c.password == "" {
+		return errors.New("尚未配置聚影账号密码，请前往「系统设置 → 聚影」填写")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	// 1) obtain csrftoken cookie
+	csrf := ""
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/csrf/", nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "MetaStream/1.0")
+	c.headers(req, false)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("请求聚影失败: %w", err)
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	for _, ck := range resp.Cookies() {
+		if ck.Name == "csrftoken" && ck.Value != "" {
+			csrf = ck.Value
+		}
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+
+	// 2) POST /api/app/login/
+	body, _ := json.Marshal(map[string]string{"username": c.username, "password": c.password})
+	req, err = http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/app/login/", strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
-	var env apiEnvelope
-	if err := json.Unmarshal(body, &env); err != nil {
-		return fmt.Errorf("聚影响应异常 (HTTP %d)", resp.StatusCode)
+	c.headers(req, false)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	if csrf != "" {
+		req.Header.Set("X-CSRFToken", csrf)
+		req.AddCookie(&http.Cookie{Name: "csrftoken", Value: csrf})
 	}
-	if env.Status != "success" {
+	resp, err = c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("登录聚影失败: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return err
+	}
+	for _, ck := range resp.Cookies() {
+		if ck.Name == "csrftoken" && ck.Value != "" {
+			csrf = ck.Value
+		}
+	}
+	var env apiEnvelope
+	_ = json.Unmarshal(raw, &env)
+	token := env.Token
+	if token == "" && len(env.Data) > 0 {
+		var inner struct {
+			Token string `json:"token"`
+		}
+		if json.Unmarshal(env.Data, &inner) == nil {
+			token = inner.Token
+		}
+	}
+	if token == "" {
 		msg := env.Message
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return fmt.Errorf("聚影: %s", msg)
+		return fmt.Errorf("聚影登录失败：%s", msg)
 	}
-	if out != nil {
-		// Most endpoints wrap the payload in {"status":"success","data":{...}},
-		// but /api/read/v1/movies/ and /api/read/v1/movie/{id}/resources/
-		// return the fields at the top level instead.
-		payload := body
-		if len(env.Data) > 0 {
+	c.mu.Lock()
+	c.token = token
+	c.csrf = csrf
+	c.mu.Unlock()
+	if c.onAuth != nil {
+		c.onAuth(token, csrf)
+	}
+	return nil
+}
+
+func (c *Client) ensureAuth(ctx context.Context) error {
+	c.mu.Lock()
+	has := c.token != ""
+	c.mu.Unlock()
+	if has {
+		return nil
+	}
+	return c.Login(ctx)
+}
+
+// do performs an authenticated request. On 401/403 (expired token) it logs in
+// again and retries once.
+func (c *Client) do(ctx context.Context, method, path string, q url.Values, body any, out any) error {
+	if err := c.ensureAuth(ctx); err != nil {
+		return err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		env, raw, status, err := c.doOnce(ctx, method, path, q, body)
+		if err != nil {
+			return err
+		}
+		if status == http.StatusUnauthorized || status == http.StatusForbidden ||
+			(env.Status == "error" && (strings.Contains(env.Message, "登录") || strings.Contains(env.Message, "凭证") || strings.Contains(env.Message, "权限"))) {
+			if attempt == 0 {
+				if lerr := c.Login(ctx); lerr != nil {
+					return lerr
+				}
+				continue
+			}
+			msg := env.Message
+			if msg == "" {
+				msg = fmt.Sprintf("HTTP %d", status)
+			}
+			return fmt.Errorf("聚影：%s", msg)
+		}
+		if env.Status != "" && env.Status != "success" {
+			msg := env.Message
+			if msg == "" {
+				msg = fmt.Sprintf("HTTP %d", status)
+			}
+			return fmt.Errorf("聚影：%s", msg)
+		}
+		if status < 200 || status >= 300 {
+			return fmt.Errorf("聚影响应异常 (HTTP %d)", status)
+		}
+		if out == nil {
+			return nil
+		}
+		payload := raw
+		if len(env.Data) > 0 && string(env.Data) != "null" {
 			payload = env.Data
 		}
 		if err := json.Unmarshal(payload, out); err != nil {
 			return fmt.Errorf("聚影数据解析失败: %w", err)
 		}
+		return nil
 	}
-	return nil
+	return errors.New("聚影登录状态失效，请检查账号密码")
+}
+
+func (c *Client) doOnce(ctx context.Context, method, path string, q url.Values, body any) (apiEnvelope, []byte, int, error) {
+	u := c.baseURL + path
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return apiEnvelope{}, nil, 0, err
+		}
+		rd = strings.NewReader(string(b))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, rd)
+	if err != nil {
+		return apiEnvelope{}, nil, 0, err
+	}
+	c.headers(req, true)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return apiEnvelope{}, nil, 0, fmt.Errorf("请求聚影失败: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return apiEnvelope{}, nil, resp.StatusCode, err
+	}
+	var env apiEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return apiEnvelope{}, raw, resp.StatusCode, fmt.Errorf("聚影响应异常 (HTTP %d)", resp.StatusCode)
+	}
+	return env, raw, resp.StatusCode, nil
 }
 
 // Search lists / searches movies. q may be empty for the latest list.
@@ -187,7 +367,7 @@ func (c *Client) search(ctx context.Context, q, movieType string, year, page, pa
 	v.Set("page", strconv.Itoa(page))
 	v.Set("page_size", strconv.Itoa(pageSize))
 	var out SearchResult
-	if err := c.get(ctx, "/api/read/v1/movies/", v, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/api/app/movies/", v, nil, &out); err != nil {
 		return nil, err
 	}
 	if out.Results == nil {
@@ -199,13 +379,14 @@ func (c *Client) search(ctx context.Context, q, movieType string, year, page, pa
 // Detail fetches one movie.
 func (c *Client) Detail(ctx context.Context, id int) (*Movie, error) {
 	var out Movie
-	if err := c.get(ctx, fmt.Sprintf("/api/read/v1/movie/%d/detail/", id), nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/api/app/movie/%d/detail/", id), nil, nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// Resources fetches valid resources of a movie (up to 3 pages).
+// Resources fetches resources of a movie (up to 3 pages). ShareLink is usually
+// empty here; use Access to exchange the access_ticket for the real link.
 func (c *Client) Resources(ctx context.Context, id int) ([]Resource, error) {
 	all := []Resource{}
 	for page := 1; page <= 3; page++ {
@@ -217,9 +398,10 @@ func (c *Client) Resources(ctx context.Context, id int) ([]Resource, error) {
 			Title     string     `json:"title"`
 			PageSize  int        `json:"page_size"`
 			HasMore   bool       `json:"has_more"`
+			Total     int        `json:"total_count"`
 			Resources []Resource `json:"resources"`
 		}
-		if err := c.get(ctx, fmt.Sprintf("/api/read/v1/movie/%d/resources/", id), v, &out); err != nil {
+		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/api/app/movie/%d/resources/", id), v, nil, &out); err != nil {
 			return nil, err
 		}
 		all = append(all, out.Resources...)
@@ -230,11 +412,77 @@ func (c *Client) Resources(ctx context.Context, id int) ([]Resource, error) {
 	return all, nil
 }
 
-// Ping verifies the API key with a lightweight request.
+// Access exchanges a resource's access_ticket for its real share link.
+func (c *Client) Access(ctx context.Context, resourceID int, ticket string) (string, error) {
+	if ticket == "" {
+		return "", errors.New("资源缺少访问票据")
+	}
+	env, raw, status, err := c.doOnce(ctx, http.MethodPost, fmt.Sprintf("/api/app/resource/%d/access/", resourceID), nil, map[string]string{"access_ticket": ticket})
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusUnauthorized {
+		if lerr := c.Login(ctx); lerr != nil {
+			return "", lerr
+		}
+		env, raw, status, err = c.doOnce(ctx, http.MethodPost, fmt.Sprintf("/api/app/resource/%d/access/", resourceID), nil, map[string]string{"access_ticket": ticket})
+		if err != nil {
+			return "", err
+		}
+	}
+	if env.Status == "error" {
+		msg := env.Message
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", status)
+		}
+		return "", errors.New(msg)
+	}
+	target := strings.TrimSpace(env.Target)
+	if target == "" && len(env.Data) > 0 {
+		var inner struct {
+			Target string `json:"target"`
+			URL    string `json:"url"`
+			Link   string `json:"share_link"`
+		}
+		if json.Unmarshal(env.Data, &inner) == nil {
+			target = firstNonEmpty(inner.Target, inner.URL, inner.Link)
+		}
+	}
+	if target == "" {
+		var inner struct {
+			Target string `json:"target"`
+			URL    string `json:"url"`
+			Link   string `json:"share_link"`
+		}
+		if json.Unmarshal(raw, &inner) == nil {
+			target = firstNonEmpty(inner.Target, inner.URL, inner.Link)
+		}
+	}
+	if target == "" {
+		return "", errors.New("资源链接为空")
+	}
+	return target, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// Ping logs in (if needed) and verifies the session with a lightweight search.
 func (c *Client) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
-	_, err := c.Search(ctx, "测试", "", 0, 1, 1)
-	return time.Since(start), err
+	if err := c.Login(ctx); err != nil {
+		return time.Since(start), err
+	}
+	if _, err := c.search(ctx, "测试", "", 0, 1, 1, true); err != nil {
+		return time.Since(start), err
+	}
+	return time.Since(start), nil
 }
 
 // ---------- Matching ----------
@@ -449,10 +697,34 @@ func (c *Client) Find115(ctx context.Context, title, altTitle string, year, tmdb
 					continue
 				}
 				cand := Candidate{Movie: it.m, Score: it.s, AllCount: len(rs), Resources: make([]Resource, 0, len(rs))}
+				resolved := 0
 				for _, r := range rs {
-					if r.Is115() && r.ShareLink != "" {
-						cand.Resources = append(cand.Resources, r)
+					if !r.Is115() {
+						continue
 					}
+					if r.ExtractionCode == "" {
+						r.ExtractionCode = r.AccessCode
+					}
+					if r.Description == "" {
+						r.Description = r.ResourceDesc
+					}
+					if r.ShareLink == "" {
+						// The website list API hides real links; exchange the
+						// access_ticket for the link (a few at a time to avoid
+						// tripping its access rate limit).
+						if r.AccessTicket == "" || resolved >= 8 {
+							continue
+						}
+						actx, acancel := context.WithTimeout(ctx, 10*time.Second)
+						link, aerr := c.Access(actx, r.ID, r.AccessTicket)
+						acancel()
+						if aerr != nil {
+							continue
+						}
+						resolved++
+						r.ShareLink = link
+					}
+					cand.Resources = append(cand.Resources, r)
 				}
 				cand.Total115 = len(cand.Resources)
 				res.Candidates = append(res.Candidates, cand)

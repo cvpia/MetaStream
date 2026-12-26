@@ -25,14 +25,18 @@ type Server struct {
 	qrMu sync.Mutex
 	qr   map[string]*pan115.QRSession
 
-	probeMu    sync.Mutex
-	probes     map[string]*probeEntry
-	downMu     sync.Mutex
-	downs      map[string]*downEntry
-	hwMu       sync.Mutex
-	isoMu      sync.Mutex
-	isos       map[string]*isoJob
-	hwRunning  bool
+	probeMu   sync.Mutex
+	probes    map[string]*probeEntry
+	probing   map[string]chan struct{}
+	downMu    sync.Mutex
+	downs     map[string]*downEntry
+	hwMu      sync.Mutex
+	isoMu     sync.Mutex
+	isos      map[string]*isoJob
+	hwRunning bool
+
+	metaMu      sync.Mutex
+	metaRunning bool
 }
 
 type probeEntry struct {
@@ -51,12 +55,13 @@ type downEntry struct {
 // New builds the server.
 func New(st *store.Store) *Server {
 	s := &Server{
-		st:     st,
-		mux:    http.NewServeMux(),
-		qr:     map[string]*pan115.QRSession{},
-		probes: map[string]*probeEntry{},
-		downs:  map[string]*downEntry{},
-		isos:   map[string]*isoJob{},
+		st:      st,
+		mux:     http.NewServeMux(),
+		qr:      map[string]*pan115.QRSession{},
+		probes:  map[string]*probeEntry{},
+		probing: map[string]chan struct{}{},
+		downs:   map[string]*downEntry{},
+		isos:    map[string]*isoJob{},
 	}
 	s.routes()
 	// Warm up hardware detection in the background.
@@ -64,12 +69,13 @@ func New(st *store.Store) *Server {
 		time.Sleep(300 * time.Millisecond)
 		s.ensureHW(false)
 	}()
+	s.loadProbeCache()
 	return s
 }
 
 // Handler returns the root handler.
 func (s *Server) Handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		defer func() {
 			if r.URL.Path != "/api/bootstrap" && !strings.HasPrefix(r.URL.Path, "/api/img") {
@@ -85,10 +91,16 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.mux.ServeHTTP(w, r)
-	})
+	}))
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	s.mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
+	s.mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	s.mux.HandleFunc("POST /api/auth/password", s.handleAuthPassword)
+
 	s.mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
 	s.mux.HandleFunc("GET /api/meta", s.handleMeta)
 	s.mux.HandleFunc("POST /api/settings/ui", s.handleSaveUI)
@@ -101,6 +113,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/hwaccel", s.handleHW)
 	s.mux.HandleFunc("POST /api/hwaccel/refresh", s.handleHWRefresh)
 
+	s.mux.HandleFunc("GET /api/115/qrcode/channels", s.handleQRChannels)
 	s.mux.HandleFunc("POST /api/115/qrcode/start", s.handleQRStart)
 	s.mux.HandleFunc("GET /api/115/qrcode/image", s.handleQRImage)
 	s.mux.HandleFunc("GET /api/115/qrcode/status", s.handleQRStatus)
@@ -118,6 +131,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/transfer", s.handleTransfer)
 
 	s.mux.HandleFunc("GET /api/library", s.handleLibrary)
+	s.mux.HandleFunc("POST /api/library/delete", s.handleLibraryDeleteBatch)
 	s.mux.HandleFunc("DELETE /api/library/{id}", s.handleLibraryDelete)
 	s.mux.HandleFunc("POST /api/library/{id}/progress", s.handleProgress)
 	s.mux.HandleFunc("POST /api/library/{id}/strm", s.handleMakeSTRM)
@@ -126,6 +140,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/play/{id}/direct", s.handlePlayDirect)
 	s.mux.HandleFunc("GET /api/play/{id}/proxy", s.handlePlayProxy)
 	s.mux.HandleFunc("GET /api/play/{id}/stream", s.handlePlayStream)
+	s.mux.HandleFunc("GET /api/play/{id}/frame", s.handlePlayFrame)
 
 	// Static SPA
 	sub, err := fs.Sub(web.Files, ".")

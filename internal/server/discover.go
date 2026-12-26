@@ -158,20 +158,20 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 type unifiedItem struct {
-	ID          int     `json:"id"`
-	Source      string  `json:"source"`
-	MediaType   string  `json:"mediaType"`
-	Title       string  `json:"title"`
-	Original    string  `json:"originalTitle,omitempty"`
-	Overview    string  `json:"overview"`
-	Poster      string  `json:"poster,omitempty"`
-	Backdrop    string  `json:"backdrop,omitempty"`
-	Date        string  `json:"date,omitempty"`
-	Year        string  `json:"year,omitempty"`
-	Vote        float64 `json:"vote"`
-	VoteCount   int     `json:"voteCount,omitempty"`
-	Episodes    string  `json:"episodes,omitempty"`
-	GenreIDs    []int   `json:"genreIds,omitempty"`
+	ID        int     `json:"id"`
+	Source    string  `json:"source"`
+	MediaType string  `json:"mediaType"`
+	Title     string  `json:"title"`
+	Original  string  `json:"originalTitle,omitempty"`
+	Overview  string  `json:"overview"`
+	Poster    string  `json:"poster,omitempty"`
+	Backdrop  string  `json:"backdrop,omitempty"`
+	Date      string  `json:"date,omitempty"`
+	Year      string  `json:"year,omitempty"`
+	Vote      float64 `json:"vote"`
+	VoteCount int     `json:"voteCount,omitempty"`
+	Episodes  string  `json:"episodes,omitempty"`
+	GenreIDs  []int   `json:"genreIds,omitempty"`
 }
 
 func (s *Server) proxyImg(u string) string {
@@ -312,7 +312,21 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		if cat == nil {
 			cat = &doubanCategories[mediaType][0]
 		}
-		p, err := douban.New().List(ctx, mediaType, cat.Tag, cat.Sort, page, 20)
+		tag, sortBy := cat.Tag, cat.Sort
+		// Douban's search_subjects only accepts a limited set of TV tags.
+		if mediaType == "tv" && (tag == "最新" || tag == "豆瓣高分") {
+			tag = "热门"
+			if cat.Key == "new" {
+				sortBy = "time"
+			} else {
+				sortBy = "rank"
+			}
+		}
+		dc := douban.New()
+		p, err := dc.List(ctx, mediaType, tag, sortBy, page, 20)
+		if err == nil && len(p.Items) == 0 && page == 1 && tag != "热门" {
+			p, err = dc.List(ctx, mediaType, "热门", sortBy, 1, 20)
+		}
 		if err != nil {
 			writeErr(w, 502, err.Error())
 			return
@@ -324,6 +338,7 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 				Poster: s.proxyImg(it.Poster), Vote: it.Vote, Episodes: it.Episodes, Overview: it.Overview, Year: it.Year,
 			})
 		}
+		s.fillMissingDoubanPosters(ctx, items)
 		writeJSON(w, 200, map[string]any{"source": "douban", "type": mediaType, "category": cat.Key, "page": p.Page, "totalPages": p.TotalPages, "total": p.Total, "items": items})
 		return
 	}
@@ -352,30 +367,103 @@ func atoiSafe(s string) int {
 	return n
 }
 
+// lookupTMDBArtwork finds a poster / promotional backdrop by title as a fallback
+// when a Douban subject has no usable cover.
+func (s *Server) lookupTMDBArtwork(ctx context.Context, title, mediaType string) (poster, backdrop string) {
+	if strings.TrimSpace(title) == "" {
+		return "", ""
+	}
+	c, err := s.tmdbClient()
+	if err != nil {
+		return "", ""
+	}
+	p, err := c.Search(ctx, mediaType, title, 1)
+	if err != nil {
+		return "", ""
+	}
+	for _, it := range p.Items {
+		if it.Poster == "" && it.Backdrop == "" {
+			continue
+		}
+		return s.proxyImg(it.Poster), s.proxyImg(it.Backdrop)
+	}
+	return "", ""
+}
+
+func (s *Server) fillDoubanDetailArtwork(ctx context.Context, out *detailResp) {
+	if out.Poster != "" && out.Backdrop != "" {
+		return
+	}
+	dc := douban.New()
+	if out.Poster == "" {
+		if matches, err := dc.Search(ctx, out.Title); err == nil {
+			for _, it := range matches {
+				if it.ID == out.ID && it.Poster != "" {
+					out.Poster = s.proxyImg(it.Poster)
+					break
+				}
+			}
+			if out.Poster == "" && len(matches) > 0 && matches[0].Poster != "" {
+				out.Poster = s.proxyImg(matches[0].Poster)
+			}
+		}
+	}
+	poster, backdrop := s.lookupTMDBArtwork(ctx, out.Title, out.MediaType)
+	if out.Poster == "" {
+		out.Poster = poster
+	}
+	if out.Backdrop == "" {
+		out.Backdrop = backdrop
+	}
+}
+
+func (s *Server) fillMissingDoubanPosters(ctx context.Context, items []unifiedItem) {
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i := range items {
+		if items[i].Poster != "" {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			poster, backdrop := s.lookupTMDBArtwork(ctx, items[idx].Title, items[idx].MediaType)
+			items[idx].Poster = poster
+			if items[idx].Backdrop == "" {
+				items[idx].Backdrop = backdrop
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
 type detailResp struct {
-	ID          string   `json:"id"`
-	Source      string   `json:"source"`
-	MediaType   string   `json:"mediaType"`
-	Title       string   `json:"title"`
-	Original    string   `json:"originalTitle,omitempty"`
-	Overview    string   `json:"overview"`
-	Poster      string   `json:"poster,omitempty"`
-	Backdrop    string   `json:"backdrop,omitempty"`
-	Date        string   `json:"date,omitempty"`
-	Year        string   `json:"year,omitempty"`
-	Vote        float64  `json:"vote"`
-	VoteCount   int      `json:"voteCount,omitempty"`
-	Tagline     string   `json:"tagline,omitempty"`
-	Runtime     int      `json:"runtime,omitempty"`
-	Status      string   `json:"status,omitempty"`
-	Genres      []string `json:"genres,omitempty"`
-	Countries   []string `json:"countries,omitempty"`
-	Directors   []string `json:"directors,omitempty"`
-	Cast        []tmdb.Cast `json:"cast,omitempty"`
-	Seasons     []tmdb.Season `json:"seasons,omitempty"`
-	Episodes    int      `json:"episodes,omitempty"`
-	IMDBID      string   `json:"imdbId,omitempty"`
-	Similar     []unifiedItem `json:"similar,omitempty"`
+	ID         string        `json:"id"`
+	Source     string        `json:"source"`
+	MediaType  string        `json:"mediaType"`
+	Title      string        `json:"title"`
+	Original   string        `json:"originalTitle,omitempty"`
+	Overview   string        `json:"overview"`
+	Poster     string        `json:"poster,omitempty"`
+	Backdrop   string        `json:"backdrop,omitempty"`
+	Date       string        `json:"date,omitempty"`
+	Year       string        `json:"year,omitempty"`
+	Vote       float64       `json:"vote"`
+	VoteCount  int           `json:"voteCount,omitempty"`
+	Popularity float64       `json:"popularity,omitempty"`
+	Tagline    string        `json:"tagline,omitempty"`
+	Runtime    int           `json:"runtime,omitempty"`
+	Status     string        `json:"status,omitempty"`
+	Genres     []string      `json:"genres,omitempty"`
+	Countries  []string      `json:"countries,omitempty"`
+	Directors  []string      `json:"directors,omitempty"`
+	Cast       []tmdb.Cast   `json:"cast,omitempty"`
+	Seasons    []tmdb.Season `json:"seasons,omitempty"`
+	Episodes   int           `json:"episodes,omitempty"`
+	IMDBID     string        `json:"imdbId,omitempty"`
+	Similar    []unifiedItem `json:"similar,omitempty"`
 }
 
 func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
@@ -405,6 +493,7 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 		out.Title = d.Title
 		out.Overview = d.Overview
 		out.Poster = s.proxyImg(d.Poster)
+		out.Backdrop = s.proxyImg(d.Backdrop)
 		out.Date = d.Date
 		out.Year = d.Year
 		out.Vote = d.Vote
@@ -417,6 +506,7 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 			out.Episodes = atoiSafe(regexp.MustCompile(`\d+`).FindString(d.Episodes))
 		}
 		out.Episodes = 0
+		s.fillDoubanDetailArtwork(ctx, &out)
 		writeJSON(w, 200, out)
 		return
 	}
@@ -439,6 +529,7 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 	out.Year = d.Year
 	out.Vote = d.Vote
 	out.VoteCount = d.VoteCount
+	out.Popularity = d.Popularity
 	out.Tagline = d.Tagline
 	out.Runtime = d.Runtime
 	out.Status = d.Status
@@ -475,8 +566,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 	var (
-		wg       sync.WaitGroup
-		tmdbRes  struct {
+		wg      sync.WaitGroup
+		tmdbRes struct {
 			Items []unifiedItem `json:"items"`
 			Total int           `json:"total,omitempty"`
 			Error string        `json:"error,omitempty"`
@@ -519,6 +610,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 				Poster: s.proxyImg(it.Poster), Year: it.Year, Overview: it.Overview, Episodes: it.Episodes,
 			})
 		}
+		s.fillMissingDoubanPosters(ctx, dbRes.Items)
 	}()
 	wg.Wait()
 	writeJSON(w, 200, map[string]any{"q": q, "tmdb": tmdbRes, "douban": dbRes})
@@ -549,6 +641,59 @@ func hostAllowed(host string, extraBases ...string) bool {
 	return false
 }
 
+var (
+	imgCacheMu sync.Mutex
+	imgCache   = map[string]struct {
+		ct   string
+		body []byte
+	}{}
+)
+
+func doubanImageCandidates(raw string) []string {
+	out := []string{}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return []string{raw}
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.Contains(host, "doubanio.com") {
+		// Prefer large Douban renditions so posters/backdrops are not blurry
+		// when used on the player background wall.
+		big := *u
+		bp := strings.Replace(u.Path, "/s_ratio_poster/", "/l_ratio_poster/", 1)
+		bp = strings.Replace(bp, "/m_ratio_poster/", "/l_ratio_poster/", 1)
+		bp = strings.Replace(bp, "/view/photo/s/public/", "/view/photo/l/public/", 1)
+		bp = strings.Replace(bp, "/view/photo/m/public/", "/view/photo/l/public/", 1)
+		if bp != u.Path {
+			big.Path = bp
+			out = append(out, big.String())
+		}
+		// Expired or hotlink-blocked signed mobile URLs can be replaced by the
+		// canonical public poster URL derived from the photo id.
+		if m := regexp.MustCompile(`/public/(p\d+)\.(?:jpg|jpeg|png|webp)`).FindStringSubmatch(u.Path); len(m) > 1 {
+			for _, h := range []string{"img3", "img9", "img2"} {
+				cand := "https://" + h + ".doubanio.com/view/photo/l_ratio_poster/public/" + m[1] + ".jpg"
+				if cand != raw {
+					out = append(out, cand)
+				}
+			}
+		}
+		// Rotate CDN shard hosts on 403/418 rate limiting.
+		if mm := regexp.MustCompile(`^img(\d)\.doubanio\.com$`).FindStringSubmatch(host); len(mm) > 1 {
+			for _, h := range []string{"img2", "img3", "img9"} {
+				if h+".doubanio.com" == host {
+					continue
+				}
+				cu := *u
+				cu.Host = h + ".doubanio.com"
+				out = append(out, cu.String())
+			}
+		}
+	}
+	out = append(out, raw)
+	return out
+}
+
 func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 	raw := r.URL.Query().Get("u")
 	if raw == "" {
@@ -565,36 +710,92 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "host not allowed", 403)
 		return
 	}
-	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	imgCacheMu.Lock()
+	cached, hit := imgCache[raw]
+	imgCacheMu.Unlock()
+	if hit {
+		w.Header().Set("Content-Type", cached.ct)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(cached.body)
+		return
+	}
+
+	var clients []*http.Client
+	var candidates []string
 	host := strings.ToLower(u.Hostname())
-	var hc *http.Client
-	if strings.Contains(host, "tmdb.org") {
-		if c, err := tmdb.New(cfg.TMDB.APIBase, cfg.TMDB.ImageBase, cfg.TMDB.APIKey, cfg.TMDB.AccessToken, cfg.TMDB.Language, cfg.TMDB.Proxy); err == nil {
-			hc = c.HTTPClient()
+	uaDesktop := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	uaMobile := "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+	if strings.Contains(host, "douban") {
+		candidates = doubanImageCandidates(raw)
+		clients = []*http.Client{{Timeout: 12 * time.Second}}
+	} else {
+		candidates = []string{u.String()}
+		if strings.Contains(host, "tmdb.org") {
+			// Prefer the configured proxy, but image CDNs are often reachable
+			// directly: when the proxy is down, fall back instead of showing
+			// blank posters everywhere.
+			if strings.TrimSpace(cfg.TMDB.Proxy) != "" {
+				if c, err := tmdb.New(cfg.TMDB.APIBase, cfg.TMDB.ImageBase, cfg.TMDB.APIKey, cfg.TMDB.AccessToken, cfg.TMDB.Language, cfg.TMDB.Proxy); err == nil {
+					pc := *c.HTTPClient()
+					pc.Timeout = 8 * time.Second
+					clients = append(clients, &pc)
+				}
+			}
+		}
+		direct := &http.Client{
+			Timeout: 15 * time.Second,
+			Transport: &http.Transport{
+				Proxy:                 nil,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: 12 * time.Second,
+			},
+		}
+		clients = append(clients, direct)
+	}
+
+	var lastStatus int
+	for _, hc := range clients {
+		for i, cand := range candidates {
+			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, cand, nil)
+			if err != nil {
+				continue
+			}
+			req.Header.Set("User-Agent", uaDesktop)
+			if strings.Contains(host, "douban") {
+				ref := "https://movie.douban.com/"
+				if i >= len(candidates)-1 || strings.Contains(cand, "-sign.doubanio.com") {
+					ref = "https://m.douban.com/"
+					req.Header.Set("User-Agent", uaMobile)
+				}
+				req.Header.Set("Referer", ref)
+			}
+			resp, err := hc.Do(req)
+			if err != nil {
+				continue
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+			resp.Body.Close()
+			lastStatus = resp.StatusCode
+			ct := resp.Header.Get("Content-Type")
+			if resp.StatusCode == 200 && readErr == nil && len(body) > 64 && strings.HasPrefix(ct, "image/") {
+				imgCacheMu.Lock()
+				if len(imgCache) > 300 {
+					imgCache = map[string]struct {
+						ct   string
+						body []byte
+					}{}
+				}
+				imgCache[raw] = struct {
+					ct   string
+					body []byte
+				}{ct: ct, body: body}
+				imgCacheMu.Unlock()
+				w.Header().Set("Content-Type", ct)
+				w.Header().Set("Cache-Control", "public, max-age=86400")
+				_, _ = w.Write(body)
+				return
+			}
 		}
 	}
-	if hc == nil {
-		hc = &http.Client{Timeout: 20 * time.Second}
-	}
-	if strings.Contains(host, "douban") {
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
-		req.Header.Set("Referer", "https://movie.douban.com/")
-	} else {
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		http.Error(w, "fetch failed", 502)
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		http.Error(w, "upstream "+strconv.Itoa(resp.StatusCode), 502)
-		return
-	}
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, 20<<20))
+	http.Error(w, "upstream "+strconv.Itoa(lastStatus), 502)
 }

@@ -103,10 +103,30 @@ func walkFind(root, name string, depth int) string {
 	return ""
 }
 
+// runBounded starts a short-lived process and gives up after timeout without
+// blocking forever on Wait (a wedged GPU driver can leave NVENC init stuck).
+func runBounded(timeout time.Duration, bin string, args ...string) bool {
+	cmd := exec.Command(bin, args...)
+	cmd.Env = CleanEnv()
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		return false
+	}
+}
+
 func runOut(timeout time.Duration, bin string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = CleanEnv()
 	b, err := cmd.CombinedOutput()
 	return string(b), err
 }
@@ -156,9 +176,8 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 
 	// functional tests
 	test := func(enc string) bool {
-		args := []string{"-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=256x144:rate=5", "-t", "0.3", "-pix_fmt", "yuv420p", "-c:v", enc, "-f", "null", "-"}
-		_, err := runOut(20*time.Second, ffmpegPath, args...)
-		return err == nil
+		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=size=256x144:rate=5", "-t", "0.3", "-pix_fmt", "yuv420p", "-c:v", enc, "-f", "null", "-"}
+		return runBounded(5*time.Second, ffmpegPath, args...)
 	}
 	type cand struct{ key, enc, hevc string }
 	cands := []cand{

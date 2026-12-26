@@ -104,7 +104,7 @@ func (c *Client) List(ctx context.Context, mediaType, tag, sort string, page, pa
 	}
 	out := &Page{Page: page, Items: make([]Item, 0, len(raw.Subjects))}
 	for _, s := range raw.Subjects {
-		it := Item{ID: s.ID, MediaType: mediaType, Title: s.Title, Poster: s.Cover, Source: "douban", Episodes: s.EpisodesInfo}
+		it := Item{ID: s.ID, MediaType: mediaType, Title: s.Title, Poster: normalizeCover(s.Cover), Source: "douban", Episodes: s.EpisodesInfo}
 		if f, err := strconv.ParseFloat(s.Rate, 64); err == nil {
 			it.Vote = f
 		}
@@ -155,7 +155,7 @@ func (c *Client) Search(ctx context.Context, q string) ([]Item, error) {
 			continue
 		}
 		out = append(out, Item{
-			ID: r.ID, MediaType: r.Type, Title: r.Title, Poster: r.Img, Year: r.Year,
+			ID: r.ID, MediaType: r.Type, Title: r.Title, Poster: normalizeCover(r.Img), Year: r.Year,
 			Source: "douban", Overview: r.Sub, Episodes: r.Episode,
 		})
 	}
@@ -173,13 +173,68 @@ func stripTags(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// doubanGenres is Douban's fixed genre vocabulary, used to separate genres
+// from countries in the unlabeled mobile meta line.
+var doubanGenres = map[string]bool{
+	"剧情": true, "喜剧": true, "动作": true, "爱情": true, "科幻": true, "动画": true,
+	"悬疑": true, "惊悚": true, "恐怖": true, "犯罪": true, "同性": true, "音乐": true,
+	"歌舞": true, "传记": true, "历史": true, "战争": true, "西部": true, "奇幻": true,
+	"冒险": true, "灾难": true, "武侠": true, "古装": true, "运动": true, "黑色电影": true,
+	"纪录片": true, "短片": true, "情色": true, "家庭": true, "儿童": true, "真人秀": true,
+	"脱口秀": true, "访谈": true,
+}
+
 // Detail is the parsed detail of a douban subject.
 type Detail struct {
 	Item
+	Backdrop  string   `json:"backdrop,omitempty"`
 	Genres    []string `json:"genres,omitempty"`
 	Countries []string `json:"countries,omitempty"`
 	Runtime   string   `json:"runtime,omitempty"`
 	Date      string   `json:"date,omitempty"`
+}
+
+var (
+	reAttrSrc     = regexp.MustCompile(`(?:data-src|src)="([^"]+)"`)
+	rePosterID    = regexp.MustCompile(`/public/(p\d+)\.(?:jpg|jpeg|png|webp)`)
+	reStillURL    = regexp.MustCompile(`https?://img\d+\.doubanio\.com/view/photo/[ls]/public/[^"'<> ]+\.(?:jpg|jpeg|png|webp)`)
+	reSignedPhoto = regexp.MustCompile(`https?://qnmob\d+-sign\.doubanio\.com/view/photo/[^"'<> ]+`)
+)
+
+// normalizeCover cleans a Douban image URL and upgrades it to a stable poster URL.
+func normalizeCover(raw string) string {
+	raw = strings.TrimSpace(html.UnescapeString(raw))
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "//") {
+		raw = "https:" + raw
+	}
+	if strings.HasPrefix(raw, "http://") {
+		raw = "https://" + strings.TrimPrefix(raw, "http://")
+	}
+	if !strings.Contains(raw, "doubanio.com") && !strings.HasPrefix(raw, "https://image.tmdb.org") {
+		return ""
+	}
+	// Signed mobile CDN URLs expire; rebuild the canonical unsigned poster URL.
+	if strings.Contains(raw, "-sign.doubanio.com") {
+		if m := rePosterID.FindStringSubmatch(raw); len(m) > 1 {
+			return "https://img3.doubanio.com/view/photo/s_ratio_poster/public/" + m[1] + ".jpg"
+		}
+	}
+	return raw
+}
+
+// canonicalPoster derives the standard portrait poster URL from any Douban photo URL.
+func canonicalPoster(raw string) string {
+	u := normalizeCover(raw)
+	if u == "" {
+		return ""
+	}
+	if m := rePosterID.FindStringSubmatch(u); len(m) > 1 {
+		return "https://img3.doubanio.com/view/photo/s_ratio_poster/public/" + m[1] + ".jpg"
+	}
+	return u
 }
 
 // Detail fetches and parses the mobile subject page.
@@ -226,36 +281,103 @@ func (c *Client) Detail(ctx context.Context, mediaType, id string) (*Detail, err
 			d.Year = ym[1]
 		}
 	}
-	// poster
-	if m := regexp.MustCompile(`class="sub-cover"[^>]*>\s*<img src="([^"]+)"`).FindStringSubmatch(s); len(m) > 1 {
-		d.Poster = m[1]
+	// poster: try the mobile cover block first, then meta tags, then any
+	// portrait poster URL embedded in the page (some subjects omit sub-cover).
+	if m := regexp.MustCompile(`(?s)class="sub-cover"[^>]*>\s*<img[^>]+(?:data-src|src)="([^"]+)"`).FindStringSubmatch(s); len(m) > 1 {
+		d.Poster = canonicalPoster(m[1])
 	}
 	if d.Poster == "" {
-		if m := regexp.MustCompile(`<meta property="og:image" content="([^"]+)"`).FindStringSubmatch(s); len(m) > 1 {
-			d.Poster = html.UnescapeString(m[1])
+		for _, pat := range []string{
+			`<meta[^>]+(?:property|name|itemprop)="(?:og:image|image|weixin:image)"[^>]+content="([^"]+)"`,
+			`<meta[^>]+content="([^"]+)"[^>]+(?:property|name|itemprop)="(?:og:image|image|weixin:image)"`,
+		} {
+			if m := regexp.MustCompile(pat).FindStringSubmatch(s); len(m) > 1 {
+				if u := canonicalPoster(m[1]); u != "" {
+					d.Poster = u
+					break
+				}
+			}
 		}
 	}
-	// meta: 地区 / 类型... / 日期上映 / 片长xx分钟
-	if m := regexp.MustCompile(`class="sub-meta">\s*([^<]+?)\s*</div>`).FindStringSubmatch(s); len(m) > 1 {
+	if d.Poster == "" {
+		for _, m := range reAttrSrc.FindAllStringSubmatch(s, -1) {
+			if strings.Contains(m[1], "/view/photo/") && (strings.Contains(m[1], "s_ratio_poster") || strings.Contains(m[1], "m_ratio_poster") || strings.Contains(m[1], "large/public")) {
+				if u := canonicalPoster(m[1]); u != "" {
+					d.Poster = u
+					break
+				}
+			}
+		}
+	}
+	if d.Poster == "" {
+		if m := rePosterID.FindStringSubmatch(s); len(m) > 1 {
+			d.Poster = "https://img3.doubanio.com/view/photo/s_ratio_poster/public/" + m[1] + ".jpg"
+		}
+	}
+	// still / promotional image from subject-pics (used as the player backdrop)
+	if pics := strings.Index(s, `class="subject-pics"`); pics >= 0 {
+		tail := s[pics:]
+		if end := strings.Index(tail, `</section>`); end > 0 {
+			tail = tail[:end]
+		}
+		for _, u := range reStillURL.FindAllString(tail, -1) {
+			if strings.Contains(u, "/view/photo/s/public/") || strings.Contains(u, "/view/photo/l/public/") {
+				d.Backdrop = normalizeCover(u)
+				break
+			}
+		}
+	}
+	// meta: 国家 / 地区 / 剧情 / 惊悚 / 2026-05-18(电影节)上映 / 片长146分钟
+	// Douban's mobile meta line is unlabeled, so classify tokens by a known
+	// genre vocabulary; everything else (non-date) is a country/region.
+	if m := regexp.MustCompile(`(?s)class="sub-meta">\s*([^<]+?)\s*</div>`).FindStringSubmatch(s); len(m) > 1 {
 		meta := html.UnescapeString(m[1])
-		parts := strings.Split(meta, "/")
-		for i, p := range parts {
+		parts := strings.Split(strings.ReplaceAll(meta, "\n", " "), "/")
+		reDateOnly := regexp.MustCompile(`^\d{4}(?:-\d{2}(?:-\d{2})?)?$`)
+		reParen := regexp.MustCompile(`[（(][^）)]*[）)]`)
+		for _, p := range parts {
 			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
 			switch {
-			case strings.HasSuffix(p, "上映"):
-				d.Date = strings.TrimSpace(strings.TrimSuffix(p, "上映"))
+			case strings.HasSuffix(p, "上映") || strings.HasSuffix(p, "首播"):
+				d.Date = strings.TrimSpace(reParen.ReplaceAllString(strings.TrimSuffix(strings.TrimSuffix(p, "上映"), "首播"), ""))
 				if ym := regexp.MustCompile(`(\d{4})`).FindStringSubmatch(d.Date); len(ym) > 1 && d.Year == "" {
 					d.Year = ym[1]
 				}
-			case strings.HasPrefix(p, "片长"):
-				d.Runtime = strings.TrimPrefix(p, "片长")
+			case strings.HasPrefix(p, "片长") || strings.HasPrefix(p, "单集片长"):
+				d.Runtime = strings.TrimPrefix(strings.TrimPrefix(p, "单集片长"), "片长")
 			case strings.HasPrefix(p, "集数"):
-				d.Episodes = strings.TrimPrefix(p, "集数")
-			case i == 0:
-				d.Countries = splitTrim(p, ",")
+				d.Episodes = strings.TrimSpace(strings.TrimPrefix(p, "集数"))
+			case reDateOnly.MatchString(p):
+				if d.Date == "" {
+					d.Date = p
+				}
+				if ym := regexp.MustCompile(`(\d{4})`).FindStringSubmatch(p); len(ym) > 1 && d.Year == "" {
+					d.Year = ym[1]
+				}
 			default:
-				if p != "" && !regexp.MustCompile(`^\d{4}`).MatchString(p) {
-					d.Genres = append(d.Genres, p)
+				tokens := strings.Fields(p)
+				if len(tokens) > 0 {
+					allGenre := true
+					for _, tk := range tokens {
+						if !doubanGenres[tk] {
+							allGenre = false
+							break
+						}
+					}
+					if allGenre {
+						d.Genres = append(d.Genres, tokens...)
+						continue
+					}
+				}
+				for _, c := range strings.FieldsFunc(p, func(r rune) bool {
+					return r == ',' || r == '，' || r == '、' || r == ' ' || r == '\u3000'
+				}) {
+					if c = strings.TrimSpace(c); c != "" {
+						d.Countries = append(d.Countries, c)
+					}
 				}
 			}
 		}

@@ -1,0 +1,548 @@
+/* ============================================================
+   MetaStream 播放内核（手机版 / TV 版共用，无构建依赖）
+   播放逻辑参考 Ghosten-Player：
+   - 直连 115 CDN（302）→ 服务器转发 → 无损转封装(remux) → 硬件转码 → 软件编码兜底
+   - HDR / 杜比视界片源强制色调映射转码为 SDR BT.709
+   - ISO 光盘镜像先缓存到服务器本地再播放
+   - 断点续播（服务端保存进度）、播完自动连播下一集
+   - 跳过片头 / 片尾（每部影片单独记忆）
+   - 倍速播放（重启 ffmpeg 流后仍保持倍速）
+   ============================================================ */
+(function () {
+  'use strict';
+
+  const QLABEL = { original: '原画', '1080': '1080P', '720': '720P', '480': '480P' };
+  const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+  const QUALITIES = ['original', '1080', '720', '480'];
+  const DEFAULTS = {
+    quality: '1080', rate: 1, autoNext: true,
+    seekStepPhone: 15, seekStepTV: 30, nextCountdown: 5,
+    volume: 1, brightness: 1,
+  };
+
+  const I = (inner, extra = '') =>
+    `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${inner}</svg>`;
+  const ICON = {
+    play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5l13 7.5-13 7.5z" fill="currentColor"/></svg>',
+    pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4.5" width="4" height="15" rx="1.2" fill="currentColor"/><rect x="14" y="4.5" width="4" height="15" rx="1.2" fill="currentColor"/></svg>',
+    replay: I('<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v5h5"/>'),
+    back: I('<path d="M19 12H5M11 18l-6-6 6-6"/>'),
+    fwd: I('<path d="M5 12h14M13 6l6 6-6 6"/>'),
+    forward: I('<path d="M4 6l7 6-7 6zM12 6l7 6-7 6z" fill="currentColor" stroke="none"/>'),
+    rewind: I('<path d="M20 6l-7 6 7 6zM12 6l-7 6 7 6z" fill="currentColor" stroke="none"/>'),
+    forward15: I('<path d="M5 12a7 7 0 1 1 2 4.9"/><path d="M5 5v4h4"/><text x="12.2" y="15.6" font-size="7.2" font-weight="800" text-anchor="middle" fill="currentColor" stroke="none" font-family="Inter,Arial,sans-serif">15</text>'),
+    rewind15: I('<path d="M19 12a7 7 0 1 0-2 4.9"/><path d="M19 5v4h-4"/><text x="11.8" y="15.6" font-size="7.2" font-weight="800" text-anchor="middle" fill="currentColor" stroke="none" font-family="Inter,Arial,sans-serif">15</text>'),
+    volume: I('<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor" stroke="none"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.6a7.6 7.6 0 0 1 0 10.8"/>'),
+    volumeMute: I('<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor" stroke="none"/><path d="M16 9.5l5 5M21 9.5l-5 5"/>'),
+    sun: I('<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.2 4.2l1.6 1.6M18.2 18.2l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.2 19.8l1.6-1.6M18.2 5.8l1.6-1.6"/>'),
+    lock: I('<rect x="4" y="10" width="16" height="10" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v2.5"/>'),
+    unlock: I('<rect x="4" y="10" width="16" height="10" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 7.5-2M12 14v2.5"/>'),
+    full: I('<path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/>'),
+    fullExit: I('<path d="M3 8h5V3M21 8h-5V3M3 16h5v5M21 16h-5v5"/>'),
+    sliders: I('<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'),
+    list: I('<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>'),
+    speed: I('<path d="M5 18a8 8 0 1 1 14 0"/><path d="M12 14l4.2-4.2"/><circle cx="12" cy="14" r="1.2" fill="currentColor" stroke="none"/>'),
+    zoom: I('<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6M11 8v6"/>'),
+    x: I('<path d="M6 6l12 12M18 6L6 18"/>'),
+    check: I('<path d="M4.5 12.5l5 5 10-11"/>'),
+    alert: I('<path d="M12 3.5l9.5 16.5h-19z"/><path d="M12 10v4.5M12 17.3v.01"/>'),
+    info: I('<circle cx="12" cy="12" r="9.5"/><path d="M12 11v5.5M12 7.5v.01"/>'),
+    skipNext: I('<path d="M5 5l9 7-9 7zM16 5v14" fill="currentColor" stroke="none"/>'),
+    skipPrev: I('<path d="M19 5l-9 7 9 7zM8 5v14" fill="currentColor" stroke="none"/>'),
+    tv: I('<rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M8 21h8M12 18v3"/>'),
+    phone: I('<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>'),
+    desktop: I('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
+    gear: I('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
+  };
+
+  function fmtTime(s) {
+    s = Math.max(0, Math.floor(Number(s) || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+    return (h ? h + ':' : '') + String(m).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
+  }
+
+  function loadPrefs(dev) {
+    try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('ms-player-' + dev) || '{}')); }
+    catch (e) { return Object.assign({}, DEFAULTS); }
+  }
+  function savePrefs(dev, p) {
+    try { localStorage.setItem('ms-player-' + dev, JSON.stringify(p)); } catch (e) {}
+  }
+  function loadSkip(id) {
+    try {
+      const o = JSON.parse(localStorage.getItem('ms-skip-' + id) || '{}');
+      return { intro: Math.max(0, Math.round(Number(o.intro) || 0)), outro: Math.max(0, Math.round(Number(o.outro) || 0)) };
+    } catch (e) { return { intro: 0, outro: 0 }; }
+  }
+  function saveSkip(id, v) {
+    try {
+      localStorage.setItem('ms-skip-' + id, JSON.stringify({ intro: Math.max(0, Math.round(Number(v.intro) || 0)), outro: Math.max(0, Math.round(Number(v.outro) || 0)) }));
+    } catch (e) {}
+  }
+
+  function apiBase() {
+    const s = window.MS && window.MS.shared;
+    if (s && s.api) return (url, opts) => s.api(url, opts);
+    // Fallback used only when device bundles run standalone.
+    return async (url, opts = {}) => {
+      const res = await fetch(url, Object.assign({ headers: { 'Content-Type': 'application/json' } }, opts, {
+        body: opts.body && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body,
+      }));
+      let data = {};
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok) throw new Error(data.error || ('请求失败 (HTTP ' + res.status + ')'));
+      return data;
+    };
+  }
+  function toastFn(msg, kind) {
+    const s = window.MS && window.MS.shared;
+    if (s && s.toast) s.toast(msg, kind || 'info');
+  }
+
+  /**
+   * 创建播放控制器。
+   * opts: { id, device:'mobile'|'tv'|'desktop', video: HTMLVideoElement, on: (event, data) => void }
+   * events: info / state / time / buffer / toast / resume / iso / rate / skipEnding / ended / fatal / pause / play / volume
+   */
+  function create(opts) {
+    const api = apiBase();
+    const video = opts.video;
+    const id = opts.id;
+    const dev = opts.device || 'desktop';
+    const emit = (name, data) => { if (opts.on) { try { opts.on(name, data); } catch (e) { console.error(e); } } };
+
+    const prefs = loadPrefs(dev);
+    const ac = new AbortController();
+    const sig = ac.signal;
+
+    let info = null;
+    let streamKind = '';      // direct | proxy | stream
+    let streamMode = '';      // remux | transcode
+    let seekBase = 0;         // -ss offset for restarted fMP4 stream
+    let pendingResume = 0;    // seek target applied when a direct stream loads
+    let totalDuration = 0;
+    let encOverride = '';     // '' | 'software'
+    let quality = QUALITIES.includes(prefs.quality) ? prefs.quality : '1080';
+    let rate = Number(prefs.rate) || 1;
+    let watchdog = null;
+    let destroyed = false;
+    let started = false;
+    let introChecked = false;
+    let outroFired = false;
+    let skip = { intro: 0, outro: 0 };
+    let isoPoll = null;
+    let infoPoll = null;
+    let tickTimer = null;
+    let lastTimeEmit = 0;
+
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const clearWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null; } };
+    const armWatchdog = (ms, fn) => { clearWatchdog(); watchdog = setTimeout(fn, ms); };
+
+    function nextEpInfo() {
+      if (!info || !info.episodes || !info.nextId) return null;
+      return info.episodes.find((x) => x.id === info.nextId) || null;
+    }
+    function displayTime() {
+      return (streamKind === 'stream' ? seekBase : 0) + (video ? (video.currentTime || 0) : 0);
+    }
+    function duration() {
+      return totalDuration || (info && Number(info.duration)) || 0;
+    }
+    function applyRate() {
+      try {
+        video.defaultPlaybackRate = rate;
+        video.playbackRate = rate;
+      } catch (e) {}
+    }
+    function saveProgress(beacon) {
+      if (!video || !info) return;
+      if (destroyed && !beacon) return;
+      const pos = Math.floor(displayTime());
+      const dur = Math.floor(totalDuration || info.duration || 0);
+      if (pos < 1 && !info.position) return;
+      const payload = JSON.stringify({ pos, duration: dur });
+      const url = '/api/library/' + encodeURIComponent(id) + '/progress';
+      if (beacon && navigator.sendBeacon) {
+        try { navigator.sendBeacon(url, new Blob([payload], { type: 'application/json' })); return; } catch (e) {}
+      }
+      fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true }).catch(() => {});
+    }
+
+    function snapshot() {
+      return {
+        id, pos: displayTime(), duration: duration(), paused: !!video.paused, ended: !!video.ended,
+        kind: streamKind, mode: streamMode, rate, quality,
+        buffered: video.buffered && video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0,
+        info,
+      };
+    }
+    function setBuffer(title, desc, blocking) {
+      emit('buffer', { show: true, title, desc, blocking: !!blocking });
+    }
+    function clearBuffer() { emit('buffer', { show: false }); }
+
+    async function load() {
+      info = await api('/api/play/' + encodeURIComponent(id) + '/info');
+      totalDuration = Number(info.duration) || 0;
+      skip = loadSkip(id);
+      emit('info', info);
+      if (info.durationPending && !info.iso) pollDuration(0);
+      return info;
+    }
+    // 远端 ffprobe 在后台跑：拿到时长与编码信息后回填进度条与策略，不阻塞起播。
+    function pollDuration(tries) {
+      if (tries > 8 || destroyed) return;
+      infoPoll = setTimeout(async () => {
+        try {
+          const j = await api('/api/play/' + encodeURIComponent(id) + '/info');
+          if (destroyed) return;
+          if (Number(j.duration) > 0) {
+            info = Object.assign({}, info, j);
+            totalDuration = Number(j.duration);
+            emit('info', info);
+            return;
+          }
+        } catch (e) {}
+        pollDuration(tries + 1);
+      }, 1300);
+    }
+
+    /* ---------- 起播策略 ---------- */
+
+    function tryDirect(at) {
+      streamKind = 'direct';
+      streamMode = '';
+      seekBase = 0;
+      pendingResume = at;
+      emit('state', { kind: 'direct', mode: '', label: '115 CDN 直连', tone: false });
+      setBuffer('正在连接 115 直链…', '浏览器原生优先，不支持时自动降级', true);
+      armWatchdog(9000, () => onVideoError('timeout'));
+      video.src = info.directUrl + '?k=' + Date.now();
+      video.load();
+      applyRate();
+      video.play().catch(() => {});
+    }
+
+    function tryProxy(at) {
+      streamKind = 'proxy';
+      streamMode = '';
+      seekBase = 0;
+      pendingResume = at;
+      emit('state', { kind: 'proxy', mode: '', label: '服务器转发', tone: false });
+      setBuffer('正在切换服务器转发…', '不转码，仅转发原始数据', true);
+      armWatchdog(10000, () => onVideoError('timeout'));
+      video.src = info.proxyUrl + '?k=' + Date.now();
+      video.load();
+      applyRate();
+      video.play().catch(() => {});
+    }
+
+    function startStreamWithMode(mode, startAt) {
+      const at = Math.max(0, Math.floor(startAt || 0));
+      clearWatchdog();
+      streamMode = mode;
+      streamKind = 'stream';
+      seekBase = at;
+      pendingResume = 0;
+      const tone = !!info.toneMap;
+      const encName = encOverride === 'software' ? 'x264 软件编码' : (info.encoderLabel || info.encoder);
+      const isRemux = mode === 'remux';
+      const label = isRemux ? (tone ? ((info.hdr || 'HDR') + ' 原画直通') : '无损转封装')
+        : (tone ? ((info.hdr || 'HDR') + ' 色调映射') : (encOverride === 'software' ? '软件转码兜底' : '硬件转码兜底'));
+      emit('state', { kind: 'stream', mode, label, tone });
+      const title = ((isRemux ? (tone ? '原画直通 · 无损转封装…' : '正在无损转封装…') : (tone ? 'HDR 色调映射处理中…' : '转码兜底起播中…')) + (at ? ' · ' + fmtTime(at) : ''));
+      const desc = isRemux ? (tone ? '仅换封装不重新编码，秒开可拖进度' : '仅转换封装格式，秒开无损')
+        : (tone ? ('将 ' + (info.hdr || 'HDR') + ' 转换为标准 BT.709 SDR 色彩') : ('由 ' + encName + ' 加速'));
+      setBuffer(title, desc, true);
+      const qs = new URLSearchParams({ t: String(at), q: quality, mode });
+      if (encOverride) qs.set('enc', encOverride);
+      video.src = info.streamUrl + '?' + qs.toString() + '&k=' + Date.now();
+      video.load();
+      applyRate();
+      video.play().catch(() => {});
+    }
+
+    function startPlayback(startAt) {
+      const at = Math.max(0, Math.floor(startAt || 0));
+      if (!info) return;
+      started = true;
+      introChecked = false;
+      outroFired = false;
+      // 原画直通优先：能直连就直连（浏览器的 HTTP Range 原生拖进度），不能直连就
+      // 无损转封装；浏览器确实解不了原画时才回退到 GPU 色调映射转码。
+      if (!info.iso && !encOverride && (info.mode === 'direct' || !info.mode)) { tryDirect(at); return; }
+      startStreamWithMode(info.mode === 'direct' || !info.mode ? 'remux' : info.mode, at);
+    }
+
+    function onVideoError(reason) {
+      clearWatchdog();
+      if (!video || !info || destroyed) return;
+      const code = video.error ? video.error.code : 0;
+      const fallbackAt = Math.max(0, Math.floor(
+        streamKind === 'direct' ? (pendingResume || video.currentTime || seekBase) : (streamKind === 'proxy' ? (pendingResume || seekBase) : seekBase)
+      ));
+      if (info.toneMap && streamKind === 'stream') {
+        if (streamMode !== 'transcode') {
+          toastFn('浏览器无法解码原画，自动切换 GPU 色调映射转码', 'info');
+          startStreamWithMode('transcode', seekBase);
+          return;
+        }
+        if (!encOverride && info.encoder !== 'software') {
+          toastFn('HDR 色调映射硬件编码不可用，切换软件编码重试', 'info');
+          encOverride = 'software';
+          startStreamWithMode('transcode', seekBase);
+          return;
+        }
+      }
+      if (streamKind === 'direct') {
+        if (reason !== 'timeout' && code === 2) {
+          toastFn('直链访问受限，切换为服务器转发', 'info');
+          tryProxy(fallbackAt);
+          return;
+        }
+        toastFn('浏览器无法原生播放该格式，自动切换无损转封装 / 转码', 'info');
+        startStreamWithMode('remux', fallbackAt);
+        return;
+      }
+      if (streamKind === 'proxy') {
+        toastFn('服务器转发仍不可用，切换为无损转封装', 'info');
+        startStreamWithMode('remux', fallbackAt);
+        return;
+      }
+      if (streamKind === 'stream' && streamMode === 'remux') {
+        toastFn('浏览器仍不支持该编码，自动启用转码兜底', 'info');
+        startStreamWithMode('transcode', seekBase);
+        return;
+      }
+      if (streamKind === 'stream' && streamMode === 'transcode' && !encOverride && info.encoder !== 'software') {
+        toastFn('硬件转码不可用，切换软件编码重试', 'info');
+        encOverride = 'software';
+        startStreamWithMode('transcode', seekBase);
+        return;
+      }
+      const msg = encOverride === 'software'
+        ? '转码失败：请确认 ffmpeg 已安装并支持 libx264，或查看服务端日志。'
+        : '播放失败：可能是硬件编码器不可用、115 直链过期或 ffmpeg 未安装。';
+      clearBuffer();
+      emit('fatal', { message: msg, fileName: info.fileName, at: fallbackAt });
+    }
+
+    /* ---------- 播放控制 ---------- */
+
+    function seekTo(sec) {
+      if (!video || !info || destroyed) return;
+      const target = clamp(Number(sec) || 0, 0, duration() || Number.MAX_SAFE_INTEGER);
+      emit('seeking', { target });
+      if (streamKind === 'direct' || streamKind === 'proxy') {
+        try {
+          video.currentTime = target;
+          video.play().catch(() => {});
+          return;
+        } catch (e) {}
+      }
+      if (!video.src) { startPlayback(target); return; }
+      if (Math.abs(target - displayTime()) < 2) {
+        video.play().catch(() => {});
+        return;
+      }
+      setBuffer('正在定位到 ' + fmtTime(target), streamMode === 'remux' ? '从该时间点无损转封装并起播…' : '从该时间点重新定位片源并起播…', true);
+      startStreamWithMode(streamMode || 'remux', target);
+    }
+    function seekBy(delta) {
+      seekTo(displayTime() + (Number(delta) || 0));
+    }
+    function toggle() {
+      if (!video) return;
+      if (!video.src || (video.error && !info)) { startPlayback(Math.floor(displayTime())); return; }
+      if (video.ended) { seekTo(0); return; }
+      if (video.paused) video.play().catch(() => {}); else video.pause();
+    }
+    function play() { if (video) video.play().catch(() => {}); }
+    function pause() { if (video) video.pause(); }
+
+    function retry(software) {
+      if (!info) return;
+      encOverride = software ? 'software' : '';
+      const at = Math.max(0, Math.floor(displayTime()));
+      if (software) startStreamWithMode('transcode', at);
+      else startPlayback(at);
+    }
+
+    function setRate(r, ephemeral) {
+      rate = clamp(Number(r) || 1, 0.25, 4);
+      if (!ephemeral) { prefs.rate = rate; savePrefs(dev, prefs); }
+      applyRate();
+      emit('rate', rate);
+    }
+    function setQuality(q) {
+      if (!QUALITIES.includes(q) || q === quality) return;
+      quality = q;
+      prefs.quality = q;
+      savePrefs(dev, prefs);
+      const at = Math.max(0, Math.floor(displayTime()));
+      toastFn('画质已切换为 ' + QLABEL[q] + '，从 ' + fmtTime(at) + ' 继续', 'info');
+      if (started) {
+        introChecked = true;
+        startPlayback(at);
+      }
+    }
+    function setPref(key, val) {
+      prefs[key] = val;
+      savePrefs(dev, prefs);
+      if (key === 'rate') setRate(val);
+      if (key === 'quality') setQuality(val);
+      if (key === 'volume' && video) { try { video.volume = clamp(Number(val), 0, 1); } catch (e) {} }
+    }
+    function getSkip() { return { intro: skip.intro, outro: skip.outro }; }
+    function setSkip(patch) {
+      skip = Object.assign({}, skip, patch || {});
+      skip.intro = Math.max(0, Math.round(Number(skip.intro) || 0));
+      skip.outro = Math.max(0, Math.round(Number(skip.outro) || 0));
+      saveSkip(id, skip);
+      introChecked = false;
+      outroFired = false;
+      emit('skip', skip);
+    }
+
+    /* ---------- 事件绑定 ---------- */
+
+    video.addEventListener('loadedmetadata', () => {
+      applyRate();
+      if ((streamKind === 'direct' || streamKind === 'proxy') && pendingResume > 0) {
+        try { video.currentTime = pendingResume; } catch (e) {}
+        pendingResume = 0;
+      }
+    }, { signal: sig });
+    video.addEventListener('loadeddata', () => { clearWatchdog(); clearBuffer(); emit('time', snapshot()); }, { signal: sig });
+    video.addEventListener('canplay', () => { clearWatchdog(); clearBuffer(); emit('time', snapshot()); }, { signal: sig });
+    video.addEventListener('playing', () => {
+      clearWatchdog(); clearBuffer(); applyRate();
+      if (!started) started = true;
+      emit('play', snapshot());
+    }, { signal: sig });
+    video.addEventListener('play', () => { emit('play', snapshot()); }, { signal: sig });
+    video.addEventListener('pause', () => { saveProgress(false); emit('pause', snapshot()); }, { signal: sig });
+    video.addEventListener('timeupdate', () => {
+      const now = Date.now();
+      if (now - lastTimeEmit > 180) { lastTimeEmit = now; emit('time', snapshot()); }
+    }, { signal: sig });
+    video.addEventListener('waiting', () => {
+      if (video.paused || video.readyState >= 3) return;
+      const tone = !!(info && info.toneMap), hdr = (info && info.hdr) || 'HDR';
+      const desc = streamKind === 'direct' ? (tone ? ('正在从 115 CDN 缓冲 ' + hdr + ' 原画数据…') : '正在从 115 CDN 缓冲数据…')
+        : streamKind === 'proxy' ? '服务器正在转发 115 数据流…'
+        : streamMode === 'remux' ? (tone ? ('正在无损转封装 ' + hdr + ' 原画并传输…') : '正在无损转封装并传输…')
+        : tone ? ('正在将 ' + hdr + ' 色调映射为 SDR BT.709 并传输…')
+        : '服务器正在转换并传输数据流（转码兜底）…';
+      setBuffer('缓冲中…', desc, false);
+    }, { signal: sig });
+    video.addEventListener('error', () => onVideoError(), { signal: sig });
+    video.addEventListener('volumechange', () => {
+      emit('volume', { volume: video.volume, muted: video.muted });
+    }, { signal: sig });
+    video.addEventListener('ended', () => {
+      if (destroyed) return;
+      saveProgress(false);
+      const next = nextEpInfo();
+      if (next && prefs.autoNext) { emit('ended', { next, auto: true }); return; }
+      emit('ended', {});
+    }, { signal: sig });
+
+    // 页面隐藏 / 关闭时用 sendBeacon 保存进度
+    const onHide = () => saveProgress(true);
+    window.addEventListener('pagehide', onHide, { signal: sig });
+    window.addEventListener('beforeunload', onHide, { signal: sig });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveProgress(true); }, { signal: sig });
+
+    /* ---------- 定时检查：进度上报、跳过片头片尾 ---------- */
+
+    function tick() {
+      if (destroyed || !video) return;
+      emit('time', snapshot());
+      const dur = duration();
+      if (!started || dur <= 0 || video.ended) return;
+      const pos = displayTime();
+      if (!introChecked && pos > 0.8) {
+        introChecked = true;
+        if (skip.intro > 0 && pos < skip.intro - 0.8) {
+          toastFn('已跳过片头至 ' + fmtTime(skip.intro), 'info');
+          seekTo(skip.intro);
+          return;
+        }
+      }
+      if (skip.outro > 0 && !outroFired && pos >= dur - skip.outro) {
+        outroFired = true;
+        const next = nextEpInfo();
+        emit('skipEnding', { at: pos, next: next || null });
+        if (next && prefs.autoNext) {
+          try { video.pause(); } catch (e) {}
+          emit('ended', { next, auto: true, bySkip: true });
+        } else if (streamKind === 'direct' || streamKind === 'proxy') {
+          try { video.currentTime = Math.max(0, dur - 0.4); } catch (e) {}
+        }
+      }
+    }
+
+    function startISOFlow() {
+      const st0 = info.isoState || {};
+      emit('iso', st0);
+      fetch(info.streamUrl + '?t=0', { signal: sig }).catch(() => {});
+      let busy = false;
+      isoPoll = setInterval(async () => {
+        if (destroyed || busy) return;
+        busy = true;
+        try {
+          const j = await api('/api/play/' + encodeURIComponent(id) + '/info');
+          if (destroyed) return;
+          if (j.isoState) emit('iso', j.isoState);
+          if (j.isoState && j.isoState.cached) {
+            clearInterval(isoPoll); isoPoll = null;
+            info = j;
+            totalDuration = Number(j.duration) || totalDuration;
+            emit('info', j);
+            startPlayback(0);
+          }
+        } catch (e) {} finally { busy = false; }
+      }, 1300);
+    }
+
+    function begin() {
+      if (!info) return;
+      if (info.iso && info.isoState && !info.isoState.cached) { startISOFlow(); return; }
+      let start = 0;
+      const dur = duration();
+      if (info.position > 20 && (!dur || info.position < dur - 30)) start = info.position;
+      if (start > 0) emit('resume', start);
+      startPlayback(start);
+    }
+
+    function destroy() {
+      if (destroyed) return;
+      saveProgress(true);
+      destroyed = true;
+      clearWatchdog();
+      if (isoPoll) { clearInterval(isoPoll); isoPoll = null; }
+      if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; }
+      if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+      ac.abort();
+      try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) {}
+    }
+
+    tickTimer = setInterval(tick, 500);
+
+    return {
+      id, video, device: dev,
+      load, begin, startPlayback, seekTo, seekBy, toggle, play, pause, retry,
+      setRate, setQuality, setPref, getPrefs: () => prefs, getSkip, setSkip,
+      saveProgress, tick, destroy,
+      getInfo: () => info,
+      getState: snapshot,
+    };
+  }
+
+  window.MSPlayer = {
+    create, loadPrefs, savePrefs, loadSkip, saveSkip, fmtTime,
+    ICON, QLABEL, RATES, QUALITIES, DEFAULTS,
+  };
+})();

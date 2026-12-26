@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,12 +37,12 @@ type isoJob struct {
 }
 
 type isoState struct {
-	Cached     bool   `json:"cached"`
-	Downloading bool  `json:"downloading"`
-	Downloaded int64  `json:"downloaded"`
-	Total      int64  `json:"total"`
-	Error      string `json:"error,omitempty"`
-	Path       string `json:"-"`
+	Cached      bool   `json:"cached"`
+	Downloading bool   `json:"downloading"`
+	Downloaded  int64  `json:"downloaded"`
+	Total       int64  `json:"total"`
+	Error       string `json:"error,omitempty"`
+	Path        string `json:"-"`
 }
 
 func (s *Server) findItem(id string) (*store.LibItem, store.Config) {
@@ -81,19 +82,55 @@ func (s *Server) downURL(ctx context.Context, cfg store.Config, item *store.LibI
 	return info.URL, nil
 }
 
+// cachedProbe returns a completed probe without touching the network.
+func (s *Server) cachedProbe(item *store.LibItem) *probeEntry {
+	if item == nil {
+		return nil
+	}
+	s.probeMu.Lock()
+	e := s.probes[item.ID]
+	s.probeMu.Unlock()
+	if e != nil && e.itemKey == item.PickCode && e.probe != nil && time.Since(e.at) < 2*time.Hour {
+		return e
+	}
+	return nil
+}
+
+// probeEntry probes a file once per item, deduplicating concurrent callers.
 func (s *Server) probeEntry(ctx context.Context, cfg store.Config, item *store.LibItem, force bool) *probeEntry {
+	key := item.ID
+	if !force {
+		if e := s.cachedProbe(item); e != nil {
+			return e
+		}
+		s.probeMu.Lock()
+		wait := s.probing[key]
+		if wait == nil {
+			wait = make(chan struct{})
+			s.probing[key] = wait
+		} else {
+			s.probeMu.Unlock()
+			select {
+			case <-wait:
+			case <-ctx.Done():
+			}
+			if e := s.cachedProbe(item); e != nil {
+				return e
+			}
+			return &probeEntry{at: time.Now(), itemKey: item.PickCode, mode: media.ModeTranscode, reason: "媒体探测超时，将尝试转码"}
+		}
+		s.probeMu.Unlock()
+		defer func() {
+			s.probeMu.Lock()
+			delete(s.probing, key)
+			close(wait)
+			s.probeMu.Unlock()
+		}()
+	}
+
 	ffprobe := strings.TrimSpace(cfg.Play.FFprobe)
 	if ffprobe == "" {
 		_, ffprobe = media.FindFFmpeg(cfg.Play.FFmpeg, cfg.Play.FFprobe)
-	}
-	key := item.ID
-	if !force {
-		s.probeMu.Lock()
-		e := s.probes[key]
-		s.probeMu.Unlock()
-		if e != nil && e.itemKey == item.PickCode && time.Since(e.at) < 2*time.Hour {
-			return e
-		}
 	}
 	entry := &probeEntry{at: time.Now(), itemKey: item.PickCode}
 	if media.IsISO(item.FileName) {
@@ -103,7 +140,7 @@ func (s *Server) probeEntry(ctx context.Context, cfg store.Config, item *store.L
 			entry.reason = "ISO 光盘镜像：需先缓存到本地，再由 ffmpeg 读取并硬件转码"
 			return entry
 		}
-		p, err := media.ProbeURL(ctx, ffprobe, job.Path, "", 30*time.Second)
+		p, err := media.ProbeURL(ctx, ffprobe, job.Path, "", 20*time.Second)
 		if err != nil {
 			entry.mode = media.ModeTranscode
 			entry.reason = "ISO 镜像探测失败，将尝试直接硬件转码：" + err.Error()
@@ -111,9 +148,7 @@ func (s *Server) probeEntry(ctx context.Context, cfg store.Config, item *store.L
 		}
 		entry.probe = p
 		entry.mode, entry.reason = media.ModeTranscode, "ISO 光盘镜像：已缓存到本地，由 ffmpeg 读取并硬件转码"
-		s.probeMu.Lock()
-		s.probes[key] = entry
-		s.probeMu.Unlock()
+		s.storeProbe(key, entry)
 		return entry
 	}
 	if strings.TrimSpace(cfg.Pan115.Cookie) == "" {
@@ -125,20 +160,116 @@ func (s *Server) probeEntry(ctx context.Context, cfg store.Config, item *store.L
 	if err != nil {
 		entry.mode = media.ModeTranscode
 		entry.reason = "获取 115 下载地址失败：" + err.Error()
+		log.Printf("probe %s: downURL failed: %v", item.ID, err)
 		return entry
 	}
-	p, err := media.ProbeURL(ctx, ffprobe, url, playUA, 25*time.Second)
+	p, err := media.ProbeURL(ctx, ffprobe, url, playUA, 20*time.Second)
 	if err != nil {
 		entry.mode = media.ModeTranscode
 		entry.reason = "媒体探测失败，将直接硬件转码：" + err.Error()
+		log.Printf("probe %s (%s) failed in %s: %v", item.ID, item.FileName, ffprobe, err)
 	} else {
+		log.Printf("probe %s ok: dur=%.1f %s/%s", item.ID, p.Duration, p.Format, p.Video.CodecName)
 		entry.probe = p
 		entry.mode, entry.reason = media.DecideMode(p, item.FileName)
+		s.storeProbe(key, entry)
+	}
+	return entry
+}
+
+// startBackgroundProbe probes a file asynchronously (deduplicated) so the
+// cached duration and codec info become available without blocking playback.
+func (s *Server) startBackgroundProbe(item *store.LibItem, cfg store.Config) {
+	if item == nil || item.PickCode == "" || media.IsISO(item.FileName) || strings.TrimSpace(cfg.Pan115.Cookie) == "" {
+		return
+	}
+	if s.cachedProbe(item) != nil {
+		return
 	}
 	s.probeMu.Lock()
-	s.probes[key] = entry
+	_, busy := s.probing[item.ID]
 	s.probeMu.Unlock()
-	return entry
+	if busy {
+		return
+	}
+	go func(it store.LibItem, c store.Config) {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		// Backfill missing poster / promotional backdrop for older library items
+		// so the player always has artwork for its ambient background.
+		if it.Poster == "" || it.Backdrop == "" {
+			ac, acancel := context.WithTimeout(context.Background(), 10*time.Second)
+			poster, backdrop := s.lookupTMDBArtwork(ac, it.Title, it.MediaType)
+			acancel()
+			if poster != "" || backdrop != "" {
+				_ = s.st.UpdateItem(it.ID, func(dst *store.LibItem) {
+					if dst.Poster == "" && poster != "" {
+						dst.Poster = poster
+					}
+					if dst.Backdrop == "" && backdrop != "" {
+						dst.Backdrop = backdrop
+					}
+				})
+			}
+		}
+		_ = s.probeEntry(ctx, c, &it, false)
+	}(*item, cfg)
+}
+
+type seriesEpisode struct {
+	ID       string  `json:"id"`
+	Season   int     `json:"season"`
+	Episode  int     `json:"episode"`
+	FileName string  `json:"fileName"`
+	Title    string  `json:"title"`
+	Size     int64   `json:"size"`
+	Duration float64 `json:"duration,omitempty"`
+	PlayPos  float64 `json:"playPos,omitempty"`
+	Label    string  `json:"label"`
+}
+
+// seriesFor groups library episodes of the same TV show and returns prev/next.
+func (s *Server) seriesFor(item *store.LibItem) (episodes []seriesEpisode, prevID, nextID string, index int) {
+	index = -1
+	if item == nil || item.MediaType != "tv" {
+		return nil, "", "", -1
+	}
+	snap := s.st.Snapshot()
+	for _, it := range snap.Library {
+		if it.MediaType == "tv" && it.Title == item.Title {
+			ep := seriesEpisode{
+				ID: it.ID, Season: it.Season, Episode: it.Episode,
+				FileName: it.FileName, Title: it.Title, Size: it.Size,
+				Duration: it.Duration, PlayPos: it.PlayPos,
+				Label: fmt.Sprintf("S%02dE%02d", it.Season, it.Episode),
+			}
+			episodes = append(episodes, ep)
+		}
+	}
+	sort.Slice(episodes, func(i, j int) bool {
+		if episodes[i].Season != episodes[j].Season {
+			return episodes[i].Season < episodes[j].Season
+		}
+		if episodes[i].Episode != episodes[j].Episode {
+			return episodes[i].Episode < episodes[j].Episode
+		}
+		return episodes[i].FileName < episodes[j].FileName
+	})
+	for i, ep := range episodes {
+		if ep.ID == item.ID {
+			index = i
+			break
+		}
+	}
+	if index >= 0 {
+		if index > 0 {
+			prevID = episodes[index-1].ID
+		}
+		if index+1 < len(episodes) {
+			nextID = episodes[index+1].ID
+		}
+	}
+	return episodes, prevID, nextID, index
 }
 
 func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
@@ -148,26 +279,78 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "影视库中不存在该文件")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 34*time.Second)
-	defer cancel()
-	entry := s.probeEntry(ctx, cfg, item, false)
 	enc := media.ResolveEncoder(cfg.Play.HWCache, cfg.Play.Encoder)
 	iso := media.IsISO(item.FileName)
 	resp := map[string]any{
 		"id": id, "title": item.Title, "fileName": item.FileName, "mediaType": item.MediaType,
 		"season": item.Season, "episode": item.Episode, "size": item.Size,
-		"mode": entry.mode, "reason": entry.reason,
-		"encoder": enc, "encoderLabel": media.EncoderLabel(enc), "quality": cfg.Play.Quality,
-		"iso": iso, "probe": entry.probe, "duration": 0.0, "position": item.PlayPos,
+		"poster": s.proxyImg(item.Poster), "backdrop": s.proxyImg(item.Backdrop),
+		"mode": media.ModeDirect, "reason": "优先尝试浏览器原生直连播放（302 跳转 115 CDN）；不支持时自动降级",
+		"fallbackMode": media.ModeRemux,
+		"encoder":      enc, "encoderLabel": media.EncoderLabel(enc), "quality": cfg.Play.Quality,
+		"iso": iso, "duration": item.Duration, "position": item.PlayPos,
 		"directUrl": "/api/play/" + id + "/direct", "streamUrl": "/api/play/" + id + "/stream",
 		"proxyUrl": "/api/play/" + id + "/proxy", "strm": item.STRMPath,
 	}
-	if entry.probe != nil {
-		resp["duration"] = entry.probe.Duration
+	if eps, prevID, nextID, idx := s.seriesFor(item); len(eps) > 0 {
+		resp["episodes"] = eps
+		resp["prevId"] = prevID
+		resp["nextId"] = nextID
+		resp["episodeIndex"] = idx
+		resp["episodeCount"] = len(eps)
 	}
 	if iso {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		entry := s.probeEntry(ctx, cfg, item, false)
+		cancel()
+		resp["mode"] = media.ModeTranscode
+		resp["reason"] = entry.reason
+		resp["fallbackMode"] = media.ModeTranscode
+		if entry.probe != nil {
+			resp["probe"] = entry.probe
+		}
 		st := s.isoState(item, cfg)
 		resp["isoState"] = st
+	} else {
+		// 原画直通优先（参考飞牛影视）：能直连就直连，不能直连就无损转封装，
+		// 不重新编码；前端播放失败时才自动回退到 GPU 色调映射转码。
+		// 只用已缓存的探测结果，不在请求路径里等远端 ffprobe；没有探测过
+		// 的文件放到后台探测，拿到时长后前端会回查更新进度条。
+		e := s.cachedProbe(item)
+		if e != nil && e.probe != nil {
+			mode, reason := media.DecideMode(e.probe, item.FileName)
+			resp["mode"] = mode
+			resp["reason"] = reason
+			if mode == media.ModeDirect {
+				resp["fallbackMode"] = media.ModeRemux
+			} else {
+				resp["fallbackMode"] = media.ModeTranscode
+			}
+			if hdr := media.HDRDescription(e.probe); hdr != "" {
+				resp["hdr"] = hdr
+				resp["toneMap"] = true // 仅用于界面提示；浏览器播不了原画时才真正转码
+			}
+			resp["probe"] = e.probe
+			if e.probe.Duration > 0 {
+				resp["duration"] = e.probe.Duration
+			}
+			if item.Duration <= 0 && e.probe.Duration > 0 {
+				item.Duration = e.probe.Duration
+				_ = s.st.UpdateItem(item.ID, func(dst *store.LibItem) { dst.Duration = e.probe.Duration })
+			}
+		} else if strings.TrimSpace(cfg.Pan115.Cookie) != "" {
+			resp["durationPending"] = true
+			// 还没探测过：mp4/mov 先试浏览器直连，其他容器（mkv/ts/avi…）
+			// 浏览器基本播不了，直接走无损转封装，省掉一次失败重试。
+			switch media.ContainerExt(item.FileName) {
+			case "mp4", "m4v", "mov":
+			default:
+				resp["mode"] = media.ModeRemux
+				resp["reason"] = "无损转封装起播（不重新编码）；浏览器若无法解码将自动切换 GPU 色调映射转码"
+				resp["fallbackMode"] = media.ModeTranscode
+			}
+		}
+		s.startBackgroundProbe(item, cfg)
 	}
 	writeJSON(w, 200, resp)
 }
@@ -416,16 +599,34 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 	}
 	iso := media.IsISO(item.FileName)
 
-	// Probe (best effort, short timeout so playback starts quickly).
-	probeCtx, pcancel := context.WithTimeout(r.Context(), 15*time.Second)
-	entry := s.probeEntry(probeCtx, cfg, item, false)
-	pcancel()
-	mode := entry.mode
-	if v := q.Get("mode"); v == media.ModeRemux || v == media.ModeTranscode {
-		mode = v
+	// Use cached probe info only: a remote ffprobe can add many seconds before
+	// ffmpeg starts, and the browser fallback already handles incompatible codecs.
+	entry := s.cachedProbe(item)
+	var probe *media.ProbeInfo
+	if entry != nil {
+		probe = entry.probe
 	}
-	if mode == media.ModeDirect {
+	mode := q.Get("mode")
+	if mode == "" {
+		if entry != nil {
+			mode, _ = media.DecideMode(probe, item.FileName)
+			if mode == media.ModeDirect {
+				mode = media.ModeRemux
+			}
+		} else {
+			mode = media.ModeRemux
+		}
+	}
+	if mode == media.ModeDirect || (mode != media.ModeRemux && mode != media.ModeTranscode) {
 		mode = media.ModeRemux
+	}
+	if iso {
+		mode = media.ModeTranscode // disc images need full decode
+	}
+
+	enc := media.ResolveEncoder(cfg.Play.HWCache, cfg.Play.Encoder)
+	if v := q.Get("enc"); v == "auto" || v == "nvenc" || v == "qsv" || v == "amf" || v == "videotoolbox" || v == "software" {
+		enc = media.ResolveEncoder(cfg.Play.HWCache, v)
 	}
 
 	var input string
@@ -456,25 +657,48 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 		input = u
 	}
 
-	enc := media.ResolveEncoder(cfg.Play.HWCache, cfg.Play.Encoder)
-	if v := q.Get("enc"); v == "auto" || v == "nvenc" || v == "qsv" || v == "amf" || v == "videotoolbox" || v == "software" {
-		enc = media.ResolveEncoder(cfg.Play.HWCache, v)
+	aidx, _ := strconv.Atoi(q.Get("aidx"))
+	if aidx < 0 {
+		aidx = 0
+	}
+	if probe != nil && len(probe.Audios) > 0 && aidx >= len(probe.Audios) {
+		aidx = 0
 	}
 	base := media.StreamOptions{
 		Mode: mode, Input: input, Start: start, Remote: !iso, UserAgent: playUA,
-		Probe: entry.probe, Encoder: enc, Quality: quality, ISO: iso, HwDecode: true,
+		Probe: probe, Encoder: enc, Quality: quality, ISO: iso, HwDecode: true,
+		AudioIndex: aidx,
 	}
 	attempts := []media.StreamOptions{}
-	if mode == media.ModeTranscode {
+	if mode == media.ModeRemux {
+		// Remux is lossless and starts almost instantly; if ffmpeg cannot copy
+		// the streams, fall back to transcoding within the same request.
 		attempts = append(attempts, base)
+		tr := base
+		tr.Mode = media.ModeTranscode
+		attempts = append(attempts, tr)
 		if enc != "software" {
-			sw := base
+			sw := tr
 			sw.Encoder = "software"
 			sw.HwDecode = false
 			attempts = append(attempts, sw)
 		}
 	} else {
 		attempts = append(attempts, base)
+		if probe != nil && media.NeedsToneMap(probe) {
+			// Legacy CPU zscale+tonemap chain in case this ffmpeg build has no
+			// libplacebo/Vulkan support (slower, but better than failing).
+			legacy := base
+			legacy.ToneMapEngine = "zscale"
+			legacy.HwDecode = false
+			attempts = append(attempts, legacy)
+		}
+		if enc != "software" {
+			sw := base
+			sw.Encoder = "software"
+			sw.HwDecode = false
+			attempts = append(attempts, sw)
+		}
 	}
 	if iso {
 		// dvdvideo demuxer and libbluray give better results for disc images.
@@ -495,6 +719,15 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 			extra = append(extra, brsw)
 		}
 		attempts = append(attempts, extra...)
+	}
+
+	// If the tone-mapping filter chain is unavailable in this ffmpeg build,
+	// still deliver playback via lossless remux rather than failing outright.
+	if mode == media.ModeTranscode && probe != nil && media.NeedsToneMap(probe) {
+		last := base
+		last.Mode = media.ModeRemux
+		last.ToneMapEngine = ""
+		attempts = append(attempts, last)
 	}
 
 	var lastErr error
@@ -541,6 +774,7 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 // attempt can still fall back to another encoder.
 func runFFmpegAttempt(ctx context.Context, w http.ResponseWriter, ffmpeg string, args []string) (int64, error) {
 	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	cmd.Env = media.CleanEnv("VK_LOADER_LAYERS_DISABLE=~all~")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, err

@@ -10,33 +10,56 @@ import (
 	"time"
 )
 
+// flexInt accepts both JSON numbers and numeric strings: newer ffprobe
+// versions emit bits_per_raw_sample / bits_per_sample as strings.
+type flexInt int
+
+func (f *flexInt) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(strings.TrimSpace(string(b)), "\"")
+	if s == "" || s == "null" || s == "N/A" {
+		*f = 0
+		return nil
+	}
+	if v, err := strconv.ParseFloat(s, 64); err == nil {
+		*f = flexInt(v)
+	}
+	return nil
+}
+
 // StreamInfo describes one audio/video/subtitle stream.
 type StreamInfo struct {
-	Index         int     `json:"index"`
-	CodecType     string  `json:"codecType"`
-	CodecName     string  `json:"codecName"`
-	Profile       string  `json:"profile,omitempty"`
-	Width         int     `json:"width,omitempty"`
-	Height        int     `json:"height,omitempty"`
-	PixFmt        string  `json:"pixFmt,omitempty"`
-	BitDepth      int     `json:"bitDepth,omitempty"`
-	FPS           float64 `json:"fps,omitempty"`
-	Channels      int     `json:"channels,omitempty"`
-	ChannelLayout string  `json:"channelLayout,omitempty"`
-	Language      string  `json:"language,omitempty"`
-	Title         string  `json:"title,omitempty"`
+	Index          int     `json:"index"`
+	CodecType      string  `json:"codecType"`
+	CodecName      string  `json:"codecName"`
+	Profile        string  `json:"profile,omitempty"`
+	Width          int     `json:"width,omitempty"`
+	Height         int     `json:"height,omitempty"`
+	PixFmt         string  `json:"pixFmt,omitempty"`
+	BitDepth       int     `json:"bitDepth,omitempty"`
+	FPS            float64 `json:"fps,omitempty"`
+	Channels       int     `json:"channels,omitempty"`
+	ChannelLayout  string  `json:"channelLayout,omitempty"`
+	Language       string  `json:"language,omitempty"`
+	Title          string  `json:"title,omitempty"`
+	ColorPrimaries string  `json:"colorPrimaries,omitempty"`
+	ColorTransfer  string  `json:"colorTransfer,omitempty"`
+	ColorSpace     string  `json:"colorSpace,omitempty"`
+	ColorRange     string  `json:"colorRange,omitempty"`
+	HDRType        string  `json:"hdrType,omitempty"`
+	DVProfile      int     `json:"dvProfile,omitempty"`
+	DVBlCompatID   int     `json:"dvBlCompatId,omitempty"`
 }
 
 // ProbeInfo is the ffprobe result.
 type ProbeInfo struct {
-	Duration  float64      `json:"duration"`
-	Format    string       `json:"format"`
-	FormatLong string      `json:"formatLong,omitempty"`
-	Size      int64        `json:"size"`
-	BitRate   int64        `json:"bitRate"`
-	Video     *StreamInfo  `json:"video,omitempty"`
-	Audios    []StreamInfo `json:"audios,omitempty"`
-	Subtitles []StreamInfo `json:"subtitles,omitempty"`
+	Duration   float64      `json:"duration"`
+	Format     string       `json:"format"`
+	FormatLong string       `json:"formatLong,omitempty"`
+	Size       int64        `json:"size"`
+	BitRate    int64        `json:"bitRate"`
+	Video      *StreamInfo  `json:"video,omitempty"`
+	Audios     []StreamInfo `json:"audios,omitempty"`
+	Subtitles  []StreamInfo `json:"subtitles,omitempty"`
 }
 
 // Play modes.
@@ -60,8 +83,9 @@ func ProbeURL(ctx context.Context, ffprobe, input, userAgent string, timeout tim
 	if userAgent != "" && (strings.HasPrefix(input, "http://") || strings.HasPrefix(input, "https://")) {
 		args = append(args, "-user_agent", userAgent)
 	}
-	args = append(args, "-analyzeduration", "12M", "-probesize", "12M", input)
+	args = append(args, "-analyzeduration", "5M", "-probesize", "6M", input)
 	cmd := exec.CommandContext(cctx, ffprobe, args...)
+	cmd.Env = CleanEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
@@ -81,23 +105,32 @@ func ProbeURL(ctx context.Context, ffprobe, input, userAgent string, timeout tim
 			BitRate    string `json:"bit_rate"`
 		} `json:"format"`
 		Streams []struct {
-			Index         int    `json:"index"`
-			CodecType     string `json:"codec_type"`
-			CodecName     string `json:"codec_name"`
-			Profile       string `json:"profile"`
-			Width         int    `json:"width"`
-			Height        int    `json:"height"`
-			PixFmt        string `json:"pix_fmt"`
-			BitsPerRaw    int    `json:"bits_per_raw_sample"`
-			BitsPerSample int    `json:"bits_per_sample"`
-			AvgFrameRate  string `json:"avg_frame_rate"`
-			Channels      int    `json:"channels"`
-			ChannelLayout string `json:"channel_layout"`
+			Index         int     `json:"index"`
+			CodecType     string  `json:"codec_type"`
+			CodecName     string  `json:"codec_name"`
+			Profile       string  `json:"profile"`
+			Width         int     `json:"width"`
+			Height        int     `json:"height"`
+			PixFmt        string  `json:"pix_fmt"`
+			BitsPerRaw    flexInt `json:"bits_per_raw_sample"`
+			BitsPerSample flexInt `json:"bits_per_sample"`
+			AvgFrameRate  string  `json:"avg_frame_rate"`
+			Channels      int     `json:"channels"`
+			ChannelLayout string  `json:"channel_layout"`
 			Tags          struct {
 				Language string `json:"language"`
 				Title    string `json:"title"`
 			} `json:"tags"`
-			Duration string `json:"duration"`
+			Duration       string `json:"duration"`
+			ColorPrimaries string `json:"color_primaries"`
+			ColorTransfer  string `json:"color_transfer"`
+			ColorSpace     string `json:"color_space"`
+			ColorRange     string `json:"color_range"`
+			SideDataList   []struct {
+				SideDataType string `json:"side_data_type"`
+				DVProfile    int    `json:"dv_profile"`
+				DVBlCompatID int    `json:"dv_bl_signal_compatibility_id"`
+			} `json:"side_data_list"`
 		} `json:"streams"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
@@ -117,11 +150,26 @@ func ProbeURL(ctx context.Context, ffprobe, input, userAgent string, timeout tim
 			Index: s.Index, CodecType: s.CodecType, CodecName: s.CodecName, Profile: s.Profile,
 			Width: s.Width, Height: s.Height, PixFmt: s.PixFmt, Channels: s.Channels,
 			ChannelLayout: s.ChannelLayout, Language: s.Tags.Language, Title: s.Tags.Title,
+			ColorPrimaries: s.ColorPrimaries, ColorTransfer: s.ColorTransfer,
+			ColorSpace: s.ColorSpace, ColorRange: s.ColorRange,
+		}
+		for _, sd := range s.SideDataList {
+			t := strings.ToLower(sd.SideDataType)
+			switch {
+			case strings.Contains(t, "dovi") || strings.Contains(t, "dolby vision"):
+				si.HDRType = "Dolby Vision"
+				si.DVProfile = sd.DVProfile
+				si.DVBlCompatID = sd.DVBlCompatID
+			case strings.Contains(t, "hdr10+") && si.HDRType == "":
+				si.HDRType = "HDR10+"
+			case strings.Contains(t, "hdr") && si.HDRType == "":
+				si.HDRType = "HDR"
+			}
 		}
 		if s.BitsPerRaw != 0 {
-			si.BitDepth = s.BitsPerRaw
+			si.BitDepth = int(s.BitsPerRaw)
 		} else if s.BitsPerSample != 0 {
-			si.BitDepth = s.BitsPerSample
+			si.BitDepth = int(s.BitsPerSample)
 		}
 		if f := parseFPS(s.AvgFrameRate); f > 0 {
 			si.FPS = f
@@ -201,7 +249,7 @@ func IsVideoFile(name string) bool {
 func videoDirectCompatible(codec, container string) bool {
 	codec = strings.ToLower(codec)
 	switch codec {
-	case "h264":
+	case "h264", "hevc":
 		switch container {
 		case "mp4", "m4v", "mov":
 			return true
@@ -220,6 +268,120 @@ func audioDirectCompatible(codec string) bool {
 	return false
 }
 
+// HDRDescription reports the detected HDR / wide-gamut format, or "" for SDR.
+func HDRDescription(p *ProbeInfo) string {
+	if p == nil || p.Video == nil {
+		return ""
+	}
+	v := p.Video
+	tr := strings.ToLower(v.ColorTransfer)
+	pr := strings.ToLower(v.ColorPrimaries)
+	sp := strings.ToLower(v.ColorSpace)
+	prof := strings.ToLower(v.Profile)
+	if v.HDRType != "" {
+		if v.HDRType == "Dolby Vision" && v.DVProfile > 0 {
+			return fmt.Sprintf("Dolby Vision Profile %d", v.DVProfile)
+		}
+		return v.HDRType
+	}
+	if strings.Contains(prof, "dolby vision") || strings.Contains(prof, "dovi") {
+		return "Dolby Vision"
+	}
+	switch {
+	case strings.Contains(tr, "smpte2084"):
+		return "HDR10 (PQ)"
+	case strings.Contains(tr, "arib-std-b67"):
+		return "HLG"
+	case strings.Contains(pr, "bt2020") || strings.Contains(pr, "smpte2020") || strings.Contains(sp, "bt2020"):
+		return "BT.2020 广色域"
+	}
+	return ""
+}
+
+// NeedsToneMap reports whether the file has HDR / Dolby Vision / BT.2020 color
+// metadata that browsers do not tone-map correctly (washed out / green / purple).
+func NeedsToneMap(p *ProbeInfo) bool {
+	return HDRDescription(p) != ""
+}
+
+// ToneMapFilter converts HDR10 / HLG / Dolby Vision / BT.2020 to SDR BT.709
+// using zscale + tonemap (Hable) so browsers display consistent colors.
+func ToneMapFilter(p *ProbeInfo) string {
+	if p == nil || p.Video == nil {
+		return ""
+	}
+	tr := strings.ToLower(p.Video.ColorTransfer)
+	pr := strings.ToLower(p.Video.ColorPrimaries)
+	sp := strings.ToLower(p.Video.ColorSpace)
+	if strings.Contains(tr, "arib-std-b67") {
+		return "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc," +
+			"zscale=t=linear:npl=1000,format=gbrpf32le,zscale=p=bt709," +
+			"tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+	}
+	if pr == "" || pr == "unknown" {
+		pr = "bt2020"
+	}
+	if sp == "" || sp == "unknown" {
+		sp = "bt2020nc"
+	}
+	if tr == "" || tr == "unknown" {
+		tr = "smpte2084"
+	}
+	return "setparams=color_primaries=" + pr + ":color_trc=" + tr + ":colorspace=" + sp + "," +
+		"zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709," +
+		"tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+}
+
+// ToneMapOutputSize picks the tone-mapped output dimensions. GPU tone mapping
+// of 4K HDR is far slower than real time on consumer cards, so the output is
+// capped at 1080p (or the user-selected smaller quality) regardless of source.
+func ToneMapOutputSize(p *ProbeInfo, quality string) (w, h int) {
+	if p == nil || p.Video == nil || p.Video.Width <= 0 || p.Video.Height <= 0 {
+		return 0, 0
+	}
+	sw, sh := p.Video.Width, p.Video.Height
+	capH := 1080
+	switch quality {
+	case "720":
+		capH = 720
+	case "480":
+		capH = 480
+	}
+	if sh > capH {
+		h = capH
+		w = int(float64(sw)*float64(capH)/float64(sh) + 0.5)
+	} else {
+		w, h = sw, sh
+	}
+	w &^= 1
+	h &^= 1
+	if w < 2 {
+		w = 2
+	}
+	if h < 2 {
+		h = 2
+	}
+	return w, h
+}
+
+// LibplaceboToneMapFilter builds a GPU (Vulkan) tone-mapping filter chain.
+// Unlike zscale+tonemap it understands Dolby Vision metadata (including
+// Profile 5 whose base layer is ICtCp / IPT and has no HDR10 fallback), so it
+// fixes both the green/purple colour cast and the CPU-bound stutter.
+// capFPS drops high-frame-rate sources to 30fps before filtering so the GPU
+// can keep up with 4K 60fps HDR/DV material in real time.
+func LibplaceboToneMapFilter(p *ProbeInfo, quality string, capFPS bool) string {
+	w, h := ToneMapOutputSize(p, quality)
+	parts := make([]string, 0, 2)
+	if capFPS {
+		parts = append(parts, "fps=30")
+	}
+	parts = append(parts, fmt.Sprintf(
+		"libplacebo=w=%d:h=%d:apply_dolbyvision=true:tonemapping=bt.2390:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p",
+		w, h))
+	return strings.Join(parts, ",")
+}
+
 // DecideMode picks the most efficient playback strategy for a probed file.
 func DecideMode(p *ProbeInfo, fileName string) (mode string, reason string) {
 	if p == nil || p.Video == nil {
@@ -234,8 +396,29 @@ func DecideMode(p *ProbeInfo, fileName string) (mode string, reason string) {
 	if len(p.Audios) > 0 {
 		acodec = strings.ToLower(p.Audios[0].CodecName)
 	}
+	// 原画直通优先：不重新编码。HDR/DV 也原样输出（保留 HDR/DV 元数据），
+	// 由浏览器/系统自带的硬件解码负责显示；只有浏览器确实播放失败时，
+	// 前端才回退到 GPU（libplacebo）色调映射转码。
+	hdr := HDRDescription(p)
 	if videoDirectCompatible(vcodec, ext) && (acodec == "" || audioDirectCompatible(acodec)) {
+		if hdr != "" {
+			return ModeDirect, hdr + " 原画直通：直接 302 跳转 115 直链，由浏览器硬件解码"
+		}
 		return ModeDirect, "浏览器原生支持，直接 302 跳转播放"
+	}
+	if vcodec == "h264" || vcodec == "hevc" {
+		audioNote := ""
+		if acodec != "" && acodec != "aac" {
+			audioNote = "，音频转 AAC"
+		}
+		label := "H.264"
+		if vcodec == "hevc" {
+			label = "H.265"
+		}
+		if hdr != "" {
+			return ModeRemux, hdr + " 原画直通：仅无损转封装为 fMP4" + audioNote + "，不重新编码、秒开可拖进度；浏览器若无法解码将自动切换 GPU 色调映射转码"
+		}
+		return ModeRemux, "视频 " + label + "：无损转封装为 fMP4" + audioNote + "，不重新编码"
 	}
 	if vcodec == "h264" {
 		if acodec == "" || acodec == "aac" {
@@ -250,6 +433,19 @@ func DecideMode(p *ProbeInfo, fileName string) (mode string, reason string) {
 }
 
 // AudioCanCopy reports whether the first audio stream can be stream-copied in remux mode.
-func AudioCanCopy(p *ProbeInfo) bool {
-	return p != nil && (len(p.Audios) == 0 || strings.ToLower(p.Audios[0].CodecName) == "aac")
+func AudioCanCopy(p *ProbeInfo) bool { return AudioCanCopyAt(p, 0) }
+
+// AudioCanCopyAt reports whether the selected audio stream can be copied into fMP4.
+func AudioCanCopyAt(p *ProbeInfo, idx int) bool {
+	if p == nil || len(p.Audios) == 0 {
+		return true
+	}
+	if idx < 0 || idx >= len(p.Audios) {
+		idx = 0
+	}
+	switch strings.ToLower(p.Audios[idx].CodecName) {
+	case "aac", "mp3":
+		return true
+	}
+	return false
 }

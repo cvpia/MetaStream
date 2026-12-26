@@ -11,6 +11,28 @@ go build -o meta.exe .
 
 打开 http://127.0.0.1:8080 ，首页即发现页（`#/discover`）。
 
+### 手机版 / TV 版
+
+- 手机版：`http://<host>:8080/m`（`#/m`，全屏手势播放 `#/m/play/:id`）
+- TV 版：`http://<host>:8080/tv`（`#/tv`，遥控器播放 `#/tv/play/:id`）
+- 未带路径直接访问根地址时按 UA 自动识别：Android TV / Google TV / SMART-TV / Tizen / Web0S / AFT 等 → TV 版；Mobi / Android / iPhone 等 → 手机版；其余为桌面版。桌面版顶栏也提供「手机版 / TV 版」入口。
+
+**手机版播放器手势**（参考 Ghosten-Player 手机端）
+- 单击显隐控件（5 秒无操作自动隐藏）、双击左/右 1/3 快退/快进 15 秒、双击中间暂停/播放
+- 横向拖动进度预览松手跳转；左半屏纵向拖动调亮度、右半屏调音量
+- 长按 3.0x 倍速松手恢复；双指捏合 1–3x 缩放画面；锁屏键防误触
+- 底部面板：倍速（0.5–3x）、画质、跳过片头/片尾（±5s 或设为当前位置/剩余）、自动连播、恢复缩放、选集
+- 支持屏幕常亮（Wake Lock）、后台自动保存播放进度
+
+**TV 版播放器遥控键**（参考 Ghosten-Player TV 端）
+- 方向键移动焦点 / 选集与设置面板内选择；OK 确认；返回键收起面板或退出；菜单键打开设置
+- OSD 进度条：← → 暂停并步进定位（步长 10/15/30/60/90 秒可选），OK 确认跳转并播放；↓ 从操作栏回到进度条
+- 操作栏：上一集 / 播放暂停 / 下一集 / 选集 / 倍速 / 画质 / 设置 / 退出
+- 媒体键：播放暂停、快进、快退、上一集、下一集；片尾自动连播带 5 秒倒计时覆盖层
+- 设置抽屉：倍速、画质、跳过片头、跳过片尾、自动连播、快进步长；选集抽屉显示集数并高亮当前集
+
+手机版与 TV 版共用 `web/player-core.js` 播放内核（直连 → 代理 → remux → 硬编转码 → 软件编码兜底，HDR/杜比视界色调映射，ISO 缓存流程、断点续播、进度保存），设备偏好分别保存在 `localStorage` 的 `ms-player-mobile` / `ms-player-tv`，跳过片头片尾按影片保存在 `ms-skip-<id>`。
+
 ### 首次配置（系统设置 → 共 5 个标签页）
 
 | 页面 | 说明 |
@@ -43,7 +65,7 @@ internal/tmdb           TMDB 客户端（支持专属 HTTP 代理）
 internal/douban         豆瓣搜索 / 发现 / 移动页详情解析
 internal/media          ffmpeg 探测、硬件加速识别、编码参数构建、probe、ISO 判断
 internal/server         HTTP 路由、设置、发现、资源转存、播放/转码/ISO 缓存
-web/                    内嵌前端（index.html / style.css / app.js，原生 JS SPA）
+web/                    内嵌前端（index.html / style.css / app.js，原生 JS SPA；player-core.js 共用播放内核、mobile.js 手机版、tv.js TV 版、device.css 设备版样式）
 ```
 
 ## 依赖

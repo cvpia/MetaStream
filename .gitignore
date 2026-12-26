@@ -6,3 +6,7 @@
 # runtime data (config, strm, cache, iso, logs)
 /data/
 *.log
+
+# temp scratch
+/.tmp_*
+/tmp_url/

@@ -2,6 +2,7 @@ package media
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"meta/internal/store"
@@ -62,17 +63,22 @@ func ResolveEncoder(hw *store.HWCache, pref string) string {
 
 // StreamOptions describes one ffmpeg streaming job.
 type StreamOptions struct {
-	Mode      string // remux | transcode
-	Input     string
-	Start     float64
-	Remote    bool
-	UserAgent string
-	Probe     *ProbeInfo
-	Encoder   string // resolved key
-	Quality   string // original | 1080 | 720 | 480
-	ISO       bool
-	HwDecode  bool
-	PreInput  []string // extra input options placed right before -i (e.g. -f dvdvideo)
+	Mode       string // remux | transcode
+	Input      string
+	Start      float64
+	Remote     bool
+	UserAgent  string
+	Probe      *ProbeInfo
+	Encoder    string // resolved key
+	Quality    string // original | 1080 | 720 | 480
+	ISO        bool
+	HwDecode   bool
+	AudioIndex int      // selected audio stream index (0-based)
+	PreInput   []string // extra input options placed right before -i (e.g. -f dvdvideo)
+	// ToneMapEngine selects the HDR→SDR filter chain: "" / "libplacebo" uses
+	// GPU Vulkan tone mapping (handles Dolby Vision incl. Profile 5, fast),
+	// "zscale" keeps the legacy CPU zscale+tonemap chain as a fallback.
+	ToneMapEngine string
 }
 
 func hwDecodeName(encoder string) string {
@@ -109,37 +115,91 @@ func videoEncodeArgs(encoder string) []string {
 // BuildStreamArgs builds ffmpeg arguments that output fragmented MP4 to stdout.
 func BuildStreamArgs(o StreamOptions) []string {
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
-	// When seeking into a remote stream (-ss > 0), hardware decode often fails
-	// on mid-GOP parameter sets ("PPS id out of range" / 10-bit HEVC), so use
-	// software decode + hardware encode for seeked playback.
-	if o.Mode == ModeTranscode && o.HwDecode && !o.ISO && o.Start <= 0.05 {
-		if dec := hwDecodeName(o.Encoder); dec != "" && o.Encoder != "software" {
-			args = append(args, "-hwaccel", dec)
+	toneMap := o.Mode == ModeTranscode && o.Probe != nil && NeedsToneMap(o.Probe)
+	usePlacebo := toneMap && o.ToneMapEngine != "zscale"
+	// When seeking into a remote stream (-ss > 0) or using the CPU zscale
+	// tone-map chain, hardware decode often fails on mid-GOP parameter sets,
+	// so use software decode there. GPU tone mapping (libplacebo) decodes
+	// frames on the GPU and downloads them, which is fast and safe for seeks.
+	if o.Mode == ModeTranscode && o.HwDecode && !o.ISO && o.Encoder != "software" {
+		if usePlacebo || (!toneMap && o.Start <= 0.05) {
+			if dec := hwDecodeName(o.Encoder); dec != "" {
+				args = append(args, "-hwaccel", dec)
+			}
 		}
 	}
 	if o.Start > 0.05 {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", o.Start))
 	}
 	if o.Remote || o.ISO {
-		args = append(args, "-probesize", "32M", "-analyzeduration", "32M")
+		probesize, analyzeduration := "8M", "6M"
+		if o.Mode == ModeRemux && o.Remote {
+			// Remux copies streams and already has cached probe info (or only
+			// needs the container headers), so a big analysis buffer just adds
+			// CDN round-trips before the first fragment is emitted.
+			probesize, analyzeduration = "512K", "512K"
+			if o.Start > 0.05 {
+				args = append(args, "-noaccurate_seek")
+			}
+		} else if o.Start > 0.05 && o.Remote {
+			// Fast keyframe seek on remote 115 CDN instead of scanning 32MB.
+			// Hardware decoders choke on mid-GOP starts ("PPS id out of range"),
+			// so keep accurate keyframe seeking for the GPU tone-map path.
+			probesize, analyzeduration = "4M", "4M"
+			if !usePlacebo {
+				args = append(args, "-noaccurate_seek")
+			}
+		}
+		args = append(args, "-probesize", probesize, "-analyzeduration", analyzeduration)
 	}
 	if o.Remote && o.UserAgent != "" {
 		args = append(args, "-user_agent", o.UserAgent)
 	}
 	args = append(args, o.PreInput...)
 	args = append(args, "-i", o.Input)
-	args = append(args, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn")
+	audioMap := "0:a:0?"
+	if o.AudioIndex > 0 {
+		audioMap = fmt.Sprintf("0:a:%d?", o.AudioIndex)
+	}
+	args = append(args, "-map", "0:v:0", "-map", audioMap, "-sn", "-dn")
 
 	if o.Mode == ModeRemux {
 		args = append(args, "-c:v", "copy")
-		if AudioCanCopy(o.Probe) {
+		// Without probe info the audio codec is unknown; transcode audio to AAC
+		// so the browser can always decode it (video is still a lossless copy).
+		if o.Probe != nil && AudioCanCopyAt(o.Probe, o.AudioIndex) {
 			args = append(args, "-c:a", "copy")
 		} else {
 			args = append(args, "-c:a", "aac", "-b:a", "192k", "-ac", "2")
 		}
 	} else {
 		args = append(args, videoEncodeArgs(o.Encoder)...)
-		if o.Probe != nil && o.Probe.Video != nil {
+		// Short GOP so the fragmented MP4 muxer flushes the first fragment
+		// within ~1s of content (24-30 frames) instead of waiting for NVENC's
+		// default ~250-frame GOP: the browser can only start playing once the
+		// first moof+mdat fragment is complete.
+		gop := 30
+		if o.Probe != nil && o.Probe.Video != nil && o.Probe.Video.FPS >= 20 {
+			g := int(o.Probe.Video.FPS + 0.5)
+			if g < 24 {
+				g = 24
+			}
+			if g > 30 {
+				g = 30
+			}
+			gop = g
+		}
+		args = append(args, "-g", strconv.Itoa(gop))
+		var vf []string
+		if toneMap {
+			if usePlacebo {
+				capFPS := o.Probe.Video != nil && o.Probe.Video.FPS > 30.5
+				vf = append(vf, LibplaceboToneMapFilter(o.Probe, o.Quality, capFPS))
+			} else {
+				vf = append(vf, ToneMapFilter(o.Probe))
+			}
+		}
+		if o.Probe != nil && o.Probe.Video != nil && !usePlacebo {
 			capHeight := 0
 			switch o.Quality {
 			case "1080":
@@ -150,10 +210,16 @@ func BuildStreamArgs(o StreamOptions) []string {
 				capHeight = 480
 			}
 			if capHeight > 0 && o.Probe.Video.Height > capHeight {
-				args = append(args, "-vf", fmt.Sprintf("scale=-2:%d", capHeight))
+				vf = append(vf, fmt.Sprintf("scale=-2:%d", capHeight))
 			} else if o.Probe.Video.Width > 3840 || o.Probe.Video.Height > 2160 {
-				args = append(args, "-vf", "scale=-2:2160")
+				vf = append(vf, "scale=-2:2160")
 			}
+		}
+		if len(vf) > 0 {
+			args = append(args, "-vf", strings.Join(vf, ","))
+		}
+		if toneMap {
+			args = append(args, "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv")
 		}
 		args = append(args, "-c:a", "aac", "-b:a", "192k", "-ac", "2")
 	}

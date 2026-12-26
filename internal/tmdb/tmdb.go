@@ -156,6 +156,7 @@ type Item struct {
 	Year        string  `json:"year,omitempty"`
 	Vote        float64 `json:"vote"`
 	VoteCount   int     `json:"voteCount,omitempty"`
+	Popularity  float64 `json:"popularity,omitempty"`
 	GenreIDs    []int   `json:"genreIds,omitempty"`
 	Source      string  `json:"source"`
 	OriginalLan string  `json:"originalLanguage,omitempty"`
@@ -183,6 +184,7 @@ type rawItem struct {
 	FirstAirDate string  `json:"first_air_date"`
 	VoteAverage  float64 `json:"vote_average"`
 	VoteCount    int     `json:"vote_count"`
+	Popularity   float64 `json:"popularity"`
 	GenreIDs     []int   `json:"genre_ids"`
 	OriginalLang string  `json:"original_language"`
 }
@@ -221,6 +223,7 @@ func (c *Client) toItem(r rawItem, fallbackType string) Item {
 		Year:        year,
 		Vote:        r.VoteAverage,
 		VoteCount:   r.VoteCount,
+		Popularity:  r.Popularity,
 		GenreIDs:    r.GenreIDs,
 		Source:      "tmdb",
 		OriginalLan: r.OriginalLang,
@@ -324,12 +327,12 @@ type Cast struct {
 
 // Season describes a TV season.
 type Season struct {
-	Number    int    `json:"number"`
-	Name      string `json:"name"`
-	Episodes  int    `json:"episodes"`
-	AirDate   string `json:"airDate,omitempty"`
-	Poster    string `json:"poster,omitempty"`
-	Overview  string `json:"overview,omitempty"`
+	Number   int    `json:"number"`
+	Name     string `json:"name"`
+	Episodes int    `json:"episodes"`
+	AirDate  string `json:"airDate,omitempty"`
+	Poster   string `json:"poster,omitempty"`
+	Overview string `json:"overview,omitempty"`
 }
 
 // Detail is the full detail payload.
@@ -357,17 +360,17 @@ func (c *Client) Detail(ctx context.Context, mediaType string, id int) (*Detail,
 	q := url.Values{"append_to_response": {"credits,external_ids,similar"}}
 	var raw struct {
 		rawItem
-		Tagline          string `json:"tagline"`
-		Runtime          int    `json:"runtime"`
-		EpisodeRunTime   []int  `json:"episode_run_time"`
-		NumberOfEpisodes int    `json:"number_of_episodes"`
-		Status           string `json:"status"`
-		Genres           []Name `json:"genres"`
+		Tagline             string `json:"tagline"`
+		Runtime             int    `json:"runtime"`
+		EpisodeRunTime      []int  `json:"episode_run_time"`
+		NumberOfEpisodes    int    `json:"number_of_episodes"`
+		Status              string `json:"status"`
+		Genres              []Name `json:"genres"`
 		ProductionCountries []struct {
 			Name string `json:"name"`
 		} `json:"production_countries"`
 		OriginCountry []string `json:"origin_country"`
-		Credits struct {
+		Credits       struct {
 			Cast []struct {
 				ID          int    `json:"id"`
 				Name        string `json:"name"`

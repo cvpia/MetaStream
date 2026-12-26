@@ -217,19 +217,52 @@ func (c *Client) call(ctx context.Context, method, rawurl string, query, form ur
 
 // ---------- QR login ----------
 
+// QRChannels lists supported 115 login channels (device bindings).
+var QRChannels = []struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+}{
+	{"wechatmini", "微信小程序"},
+	{"alipaymini", "支付宝小程序"},
+	{"web", "网页版"},
+	{"android", "安卓 App"},
+	{"qandroid", "安卓极速版"},
+	{"ios", "iPhone App"},
+	{"mac", "macOS 客户端"},
+	{"linux", "Linux 客户端"},
+	{"windows", "Windows 客户端"},
+	{"tv", "电视端"},
+}
+
+func validQRApp(app string) bool {
+	for _, c := range QRChannels {
+		if c.Key == app {
+			return true
+		}
+	}
+	return false
+}
+
 // QRSession is a pending QR login session.
 type QRSession struct {
 	UID     string `json:"uid"`
 	Time    int64  `json:"time"`
 	Sign    string `json:"sign"`
 	QRCode  string `json:"qrcode"`
+	App     string `json:"app"`
 	ImageID string `json:"imageId"`
 }
 
-// QRStart begins a QR login session.
-func QRStart(ctx context.Context) (*QRSession, error) {
+// QRStart begins a QR login session for the chosen channel.
+func QRStart(ctx context.Context, app string) (*QRSession, error) {
+	if app == "" {
+		app = "wechatmini"
+	}
+	if !validQRApp(app) {
+		return nil, fmt.Errorf("不支持的登录渠道: %s", app)
+	}
 	hc := &http.Client{Timeout: 20 * time.Second}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://qrcodeapi.115.com/api/1.0/web/1.0/token/", nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://qrcodeapi.115.com/api/1.0/"+app+"/1.0/token/", nil)
 	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("Accept", "application/json")
 	resp, err := hc.Do(req)
@@ -256,23 +289,22 @@ func QRStart(ctx context.Context) (*QRSession, error) {
 	if r.Data.UID == "" {
 		return nil, errors.New("二维码接口未返回 uid")
 	}
-	s := &QRSession{
+	return &QRSession{
 		UID:    string(r.Data.UID),
 		Time:   int64(r.Data.Time),
 		Sign:   r.Data.Sign,
 		QRCode: r.Data.QRCode,
-	}
-	// The qrcode field is the content URL; 115 also renders it as an image by uid.
-	if strings.HasPrefix(s.QRCode, "http") {
-		s.ImageID = strings.Split(s.UID, "_")[0]
-	}
-	return s, nil
+		App:    app,
+	}, nil
 }
 
-// QRImage fetches the QR image (PNG) rendered by 115 for the given uid.
-func QRImage(ctx context.Context, uid string) ([]byte, error) {
+// QRImage fetches the QR image (PNG) rendered by 115 for the given uid and channel.
+func QRImage(ctx context.Context, uid, app string) ([]byte, error) {
+	if app == "" {
+		app = "wechatmini"
+	}
 	hc := &http.Client{Timeout: 20 * time.Second}
-	u := "https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid=" + url.QueryEscape(strings.Split(uid, "_")[0])
+	u := "https://qrcodeapi.115.com/api/1.0/" + app + "/1.0/qrcode?uid=" + url.QueryEscape(uid)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	req.Header.Set("User-Agent", UserAgent)
 	resp, err := hc.Do(req)
@@ -289,7 +321,8 @@ type QRStatusResult struct {
 	Msg    string `json:"msg"`
 }
 
-// QRStatus polls the session status.
+// QRStatus polls the session status. 115 returns the status either at the
+// top level or inside data; when still waiting it returns {"state":1,"data":{}}.
 func QRStatus(ctx context.Context, s *QRSession) (*QRStatusResult, error) {
 	q := url.Values{}
 	q.Set("uid", s.UID)
@@ -299,7 +332,7 @@ func QRStatus(ctx context.Context, s *QRSession) (*QRStatusResult, error) {
 	rawurl := "https://qrcodeapi.115.com/get/status/?" + q.Encode()
 	// This endpoint is a long poll: it may hold the connection for ~30s until
 	// the QR state changes, so use a generous timeout.
-	hc := &http.Client{Timeout: 45 * time.Second}
+	hc := &http.Client{Timeout: 42 * time.Second}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
 	req.Header.Set("User-Agent", UserAgent)
 	resp, err := hc.Do(req)
@@ -307,10 +340,15 @@ func QRStatus(ctx context.Context, s *QRSession) (*QRStatusResult, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if json.Valid(b) == false {
+		return nil, fmt.Errorf("115 状态接口返回异常内容")
+	}
 	var r struct {
 		basicResp
-		Data QRStatusResult `json:"data"`
+		Status *flexInt       `json:"status"`
+		Msg    string         `json:"msg"`
+		Data   QRStatusResult `json:"data"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, err
@@ -318,55 +356,120 @@ func QRStatus(ctx context.Context, s *QRSession) (*QRStatusResult, error) {
 	if err := r.err(); err != nil {
 		return nil, err
 	}
-	return &r.Data, nil
+	out := r.Data
+	if r.Status != nil {
+		out.Status = int(*r.Status)
+	}
+	if out.Msg == "" {
+		out.Msg = r.Msg
+	}
+	return &out, nil
 }
 
-// QRLogin exchanges a confirmed QR session for a cookie.
+// QRLogin exchanges a confirmed QR session for a usable web cookie.
 func QRLogin(ctx context.Context, s *QRSession) (string, error) {
-	form := url.Values{"account": {s.UID}, "app": {"web"}}
-	body, err := (&Client{hc: &http.Client{Timeout: 20 * time.Second}}).do(ctx, http.MethodPost,
-		"https://passportapi.115.com/app/1.0/web/1.0/login/qrcode", nil, form, nil, false)
-	if err != nil {
-		return "", err
+	app := s.App
+	if app == "" {
+		app = "wechatmini"
 	}
-	var r struct {
-		basicResp
-		Data struct {
-			Cookie map[string]any `json:"cookie"`
-			UserID any            `json:"user_id"`
-		} `json:"data"`
+	apps := []string{app}
+	if app != "web" {
+		apps = append(apps, "web")
 	}
-	if err := json.Unmarshal(body, &r); err != nil {
-		return "", err
-	}
-	if err := r.err(); err != nil {
-		return "", err
-	}
-	get := func(k string) string {
-		if v, ok := r.Data.Cookie[k]; ok {
-			switch t := v.(type) {
-			case string:
-				return t
-			case float64:
-				return strconv.FormatInt(int64(t), 10)
-			}
+	var lastErr error
+	for _, a := range apps {
+		cookie, err := qrLoginApp(ctx, s.UID, a)
+		if err == nil && cookie != "" {
+			return cookie, nil
 		}
-		return ""
+		lastErr = err
 	}
-	cred := map[string]string{
-		"UID":  get("UID"),
-		"CID":  get("CID"),
-		"SEID": get("SEID"),
-		"KID":  get("KID"),
+	if lastErr == nil {
+		lastErr = errors.New("登录成功但未返回完整凭证")
 	}
-	if cred["UID"] == "" || cred["CID"] == "" || cred["SEID"] == "" {
-		return "", errors.New("登录成功但未返回完整凭证")
+	return "", lastErr
+}
+
+func qrLoginApp(ctx context.Context, uid, app string) (string, error) {
+	hc := &http.Client{Timeout: 20 * time.Second}
+	endpoints := []string{
+		"https://qrcodeapi.115.com/app/1.0/" + app + "/1.0/login/qrcode/",
+		"https://passportapi.115.com/app/1.0/" + app + "/1.0/login/qrcode/",
 	}
-	parts := []string{"UID=" + cred["UID"], "CID=" + cred["CID"], "SEID=" + cred["SEID"]}
-	if cred["KID"] != "" {
-		parts = append(parts, "KID="+cred["KID"])
+	var lastErr error
+	for i, endpoint := range endpoints {
+		form := url.Values{"account": {uid}}
+		if i == 1 {
+			form.Set("app", app)
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+		req.Header.Set("User-Agent", UserAgent)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json, text/plain, */*")
+		req.Header.Set("Origin", "https://115.com")
+		req.Header.Set("Referer", "https://115.com/")
+		resp, err := hc.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		setCookies := resp.Header.Values("Set-Cookie")
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			lastErr = fmt.Errorf("115 http %d", resp.StatusCode)
+			continue
+		}
+		if !json.Valid(body) {
+			lastErr = errors.New("换票接口返回非 JSON（可能触发风控）")
+			continue
+		}
+		var r struct {
+			basicResp
+			Data struct {
+				Cookie map[string]any `json:"cookie"`
+				UserID any            `json:"user_id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &r); err != nil {
+			lastErr = err
+			continue
+		}
+		if err := r.err(); err != nil {
+			lastErr = err
+			continue
+		}
+		get := func(k string) string {
+			for key, v := range r.Data.Cookie {
+				if strings.EqualFold(key, k) {
+					switch t := v.(type) {
+					case string:
+						return t
+					case float64:
+						return strconv.FormatInt(int64(t), 10)
+					}
+				}
+			}
+			return ""
+		}
+		cred := map[string]string{
+			"UID":  get("UID"),
+			"CID":  get("CID"),
+			"SEID": get("SEID"),
+			"KID":  get("KID"),
+		}
+		if cred["UID"] == "" || cred["CID"] == "" || cred["SEID"] == "" {
+			lastErr = errors.New("登录成功但未返回完整凭证")
+			continue
+		}
+		parts := []string{"UID=" + cred["UID"], "CID=" + cred["CID"], "SEID=" + cred["SEID"]}
+		if cred["KID"] != "" {
+			parts = append(parts, "KID="+cred["KID"])
+		}
+		_ = setCookies
+		return strings.Join(parts, "; "), nil
 	}
-	return strings.Join(parts, "; "), nil
+	return "", lastErr
 }
 
 // ---------- Account ----------
@@ -817,6 +920,40 @@ func (c *Client) ShareReceive(ctx context.Context, shareCode, receiveCode string
 		var r basicResp
 		if err := json.Unmarshal(body, &r); err != nil {
 			return fmt.Errorf("转存响应解析失败: %w", err)
+		}
+		if err := r.err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteFiles moves the given file IDs to 115's recycle bin.
+func (c *Client) DeleteFiles(ctx context.Context, parentCID string, fileIDs []string) error {
+	if len(fileIDs) == 0 {
+		return nil
+	}
+	for start := 0; start < len(fileIDs); start += 50 {
+		end := start + 50
+		if end > len(fileIDs) {
+			end = len(fileIDs)
+		}
+		form := url.Values{}
+		form.Set("pid", parentCID)
+		for _, fid := range fileIDs[start:end] {
+			form.Add("fid", fid)
+		}
+		body, err := c.do(ctx, http.MethodPost, "https://webapi.115.com/rb/delete", nil, form, map[string]string{
+			"Referer":          "https://115.com/",
+			"Origin":           "https://115.com",
+			"X-Requested-With": "XMLHttpRequest",
+		}, true)
+		if err != nil {
+			return err
+		}
+		var r basicResp
+		if err := json.Unmarshal(body, &r); err != nil {
+			return fmt.Errorf("删除响应解析失败: %w", err)
 		}
 		if err := r.err(); err != nil {
 			return err

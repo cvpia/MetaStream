@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +22,13 @@ import (
 
 func (s *Server) jy() *jying.Client {
 	cfg := s.cfg().JYing
-	return jying.New(cfg.BaseURL, cfg.APIKey)
+	return jying.New(cfg.BaseURL, cfg.Username, cfg.Password, cfg.Token, cfg.CSRF, func(token, csrf string) {
+		_ = s.st.Update(func(d *store.Data) {
+			d.Config.JYing.Token = token
+			d.Config.JYing.CSRF = csrf
+			d.Config.JYing.LoginAt = time.Now()
+		})
+	})
 }
 
 func (s *Server) handleJYingMovies(w http.ResponseWriter, r *http.Request) {
@@ -90,17 +97,27 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 // ---------- Transfer ----------
 
 type transferReq struct {
-	ShareLink    string `json:"shareLink"`
-	ReceiveCode  string `json:"receiveCode"`
-	Title        string `json:"title"`
-	Poster       string `json:"poster"`
-	Backdrop     string `json:"backdrop"`
-	MediaType    string `json:"mediaType"`
-	TMDBID       int    `json:"tmdbId"`
-	Season       int    `json:"season"`
-	Episode      int    `json:"episode"`
-	ResourceID   int    `json:"resourceId"`
-	ResourceDesc string `json:"resourceDesc"`
+	ShareLink    string   `json:"shareLink"`
+	ReceiveCode  string   `json:"receiveCode"`
+	Title        string   `json:"title"`
+	Poster       string   `json:"poster"`
+	Backdrop     string   `json:"backdrop"`
+	MediaType    string   `json:"mediaType"`
+	TMDBID       int      `json:"tmdbId"`
+	Season       int      `json:"season"`
+	Episode      int      `json:"episode"`
+	ResourceID   int      `json:"resourceId"`
+	ResourceDesc string   `json:"resourceDesc"`
+	Original     string   `json:"originalTitle"`
+	Overview     string   `json:"overview"`
+	Year         int      `json:"year"`
+	ReleaseDate  string   `json:"releaseDate"`
+	Runtime      int      `json:"runtime"`
+	Genres       []string `json:"genres"`
+	Countries    []string `json:"countries"`
+	Vote         float64  `json:"vote"`
+	VoteCount    int      `json:"voteCount"`
+	Popularity   float64  `json:"popularity"`
 }
 
 var (
@@ -190,7 +207,11 @@ func (s *Server) writeSTRM(r *http.Request, cfg store.Config, it *store.LibItem)
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return ""
 	}
-	content := strings.TrimRight(baseURL(r, cfg), "/") + "/api/play/" + it.ID + "/direct\n"
+	content := strings.TrimRight(baseURL(r, cfg), "/") + "/api/play/" + it.ID + "/direct"
+	if cfg.Auth.Secret != "" {
+		content += "?key=" + cfg.Auth.Secret
+	}
+	content += "\n"
 	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
 		return ""
 	}
@@ -236,6 +257,15 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 	if shareCode == "" {
 		writeErr(w, 400, "无法识别 115 分享链接")
 		return
+	}
+	if in.Poster == "" || in.Backdrop == "" {
+		poster, backdrop := s.lookupTMDBArtwork(r.Context(), in.Title, in.MediaType)
+		if in.Poster == "" {
+			in.Poster = poster
+		}
+		if in.Backdrop == "" {
+			in.Backdrop = backdrop
+		}
 	}
 	client := pan115.New(cfg.Pan115.Cookie)
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
@@ -335,6 +365,10 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 			Season: in.Season, Episode: in.Episode, Poster: in.Poster, Backdrop: in.Backdrop,
 			ShareLink: in.ShareLink, ResourceID: in.ResourceID, SourceName: in.ResourceDesc,
 			CID: targetCID, AddedAt: now,
+			OriginalTitle: in.Original, Overview: in.Overview, ReleaseDate: in.ReleaseDate,
+			Year: in.Year, Runtime: in.Runtime, Genres: uniqueStrings(in.Genres),
+			Countries: uniqueStrings(in.Countries), Vote: in.Vote, VoteCount: in.VoteCount,
+			Popularity: in.Popularity, MetaAt: now,
 		}
 		// force poster to the stable proxied form
 		if strings.HasPrefix(it.Poster, "http") {
@@ -367,13 +401,310 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 
 // ---------- Library ----------
 
+// libCard is one card in the library UI: a movie file, or a whole TV show
+// with all of its episodes folded into a single entry.
+type libCard struct {
+	store.LibItem
+	EpisodeCount int      `json:"episodeCount,omitempty"`
+	EpisodeIDs   []string `json:"episodeIds,omitempty"`
+	WatchedCount int      `json:"watchedCount,omitempty"`
+	SeriesPct    int      `json:"seriesPct,omitempty"`
+	fileNames    []string
+}
+
+func itemPct(it store.LibItem) float64 {
+	if it.Duration > 0 && it.PlayPos > 0 {
+		p := it.PlayPos / it.Duration
+		if p > 1 {
+			p = 1
+		}
+		return p
+	}
+	return 0
+}
+
+// buildLibraryCards folds episodes of the same TV show into one card. The
+// representative episode (card.ID) is the one playback should resume from:
+// the last watched unfinished episode, otherwise the next unwatched one,
+// otherwise the first episode when the whole show has been watched.
+func buildLibraryCards(lib []store.LibItem) []libCard {
+	groups := map[string][]store.LibItem{}
+	order := make([]string, 0, len(lib))
+	for _, it := range lib {
+		key := "file:" + it.ID
+		if it.MediaType == "tv" && strings.TrimSpace(it.Title) != "" {
+			key = "tv:" + strings.TrimSpace(it.Title)
+		}
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], it)
+	}
+	cards := make([]libCard, 0, len(order))
+	for _, key := range order {
+		eps := groups[key]
+		if len(eps) == 1 {
+			c := libCard{LibItem: eps[0]}
+			c.fileNames = []string{eps[0].FileName}
+			cards = append(cards, c)
+			continue
+		}
+		sort.SliceStable(eps, func(i, j int) bool {
+			if eps[i].Season != eps[j].Season {
+				return eps[i].Season < eps[j].Season
+			}
+			if eps[i].Episode != eps[j].Episode {
+				return eps[i].Episode < eps[j].Episode
+			}
+			return eps[i].FileName < eps[j].FileName
+		})
+		card := libCard{EpisodeCount: len(eps)}
+		card.EpisodeIDs = make([]string, 0, len(eps))
+		card.fileNames = make([]string, 0, len(eps))
+		var totalSize int64
+		var maxAdded, maxPlayed time.Time
+		lastPlayedIdx := -1
+		pctSum := 0.0
+		watched := 0
+		allStrm := true
+		strmPath := ""
+		poster, backdrop := "", ""
+		for i, it := range eps {
+			card.EpisodeIDs = append(card.EpisodeIDs, it.ID)
+			card.fileNames = append(card.fileNames, it.FileName)
+			totalSize += it.Size
+			if it.AddedAt.After(maxAdded) {
+				maxAdded = it.AddedAt
+			}
+			if !it.LastPlayed.IsZero() && it.LastPlayed.After(maxPlayed) {
+				maxPlayed = it.LastPlayed
+				lastPlayedIdx = i
+			}
+			p := itemPct(it)
+			pctSum += p
+			if p >= 0.95 {
+				watched++
+			}
+			if it.STRMPath == "" {
+				allStrm = false
+			} else if strmPath == "" {
+				strmPath = it.STRMPath
+			}
+			if poster == "" && it.Poster != "" {
+				poster = it.Poster
+			}
+			if backdrop == "" && it.Backdrop != "" {
+				backdrop = it.Backdrop
+			}
+		}
+		repIdx := 0
+		if lastPlayedIdx >= 0 {
+			if itemPct(eps[lastPlayedIdx]) < 0.95 {
+				repIdx = lastPlayedIdx
+			} else {
+				repIdx = -1
+				for i := lastPlayedIdx + 1; i < len(eps); i++ {
+					if itemPct(eps[i]) < 0.95 {
+						repIdx = i
+						break
+					}
+				}
+				if repIdx < 0 {
+					for i := 0; i < len(eps); i++ {
+						if itemPct(eps[i]) < 0.95 {
+							repIdx = i
+							break
+						}
+					}
+				}
+				if repIdx < 0 {
+					repIdx = 0 // whole show finished: replay from episode 1
+				}
+			}
+		}
+		card.LibItem = eps[repIdx]
+		card.Size = totalSize
+		card.AddedAt = maxAdded
+		card.LastPlayed = maxPlayed
+		if poster != "" {
+			card.Poster = poster
+		}
+		if backdrop != "" {
+			card.Backdrop = backdrop
+		}
+		card.STRMPath = ""
+		if allStrm {
+			card.STRMPath = strmPath
+		}
+		card.WatchedCount = watched
+		card.SeriesPct = int(pctSum/float64(len(eps))*100 + 0.5)
+		cards = append(cards, card)
+	}
+	return cards
+}
+
 func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 	snap := s.st.Snapshot()
-	writeJSON(w, 200, map[string]any{"items": snap.Library, "strmDir": snap.Config.Play.STRMDir})
+	q := r.URL.Query()
+	typ := q.Get("type")
+	search := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	pageSize, _ := strconv.Atoi(q.Get("pageSize"))
+	if pageSize < 1 || pageSize > 200 {
+		pageSize = 24
+	}
+	cards := buildLibraryCards(snap.Library)
+	counts := map[string]int{"all": len(cards), "movie": 0, "tv": 0}
+	typed := make([]libCard, 0, len(cards))
+	metaPending := false
+	for _, it := range cards {
+		if it.MediaType == "tv" {
+			counts["tv"]++
+		} else {
+			counts["movie"]++
+		}
+		if metaNeeded(it.LibItem) {
+			metaPending = true
+		}
+		if typ == "movie" && it.MediaType == "tv" {
+			continue
+		}
+		if typ == "tv" && it.MediaType != "tv" {
+			continue
+		}
+		if search != "" {
+			hit := strings.Contains(strings.ToLower(it.Title), search) || strings.Contains(strings.ToLower(it.FileName), search) ||
+				strings.Contains(strings.ToLower(it.OriginalTitle), search)
+			for _, fn := range it.fileNames {
+				if hit {
+					break
+				}
+				hit = strings.Contains(strings.ToLower(fn), search)
+			}
+			if !hit {
+				continue
+			}
+		}
+		typed = append(typed, it)
+	}
+	filtered := filterLibraryCards(typed, q)
+	total := len(filtered)
+	totalPages := (total + pageSize - 1) / pageSize
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	if page > totalPages {
+		page = totalPages
+	}
+	start := (page - 1) * pageSize
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	items := filtered[start:end]
+	if items == nil {
+		items = []libCard{}
+	}
+	if metaPending {
+		s.ensureLibraryMeta()
+	}
+	writeJSON(w, 200, map[string]any{
+		"items": items, "total": total, "page": page, "pageSize": pageSize,
+		"totalPages": totalPages, "counts": counts, "strmDir": snap.Config.Play.STRMDir,
+		"metaPending": metaPending,
+	})
+}
+
+func (s *Server) purgeItemCaches(id string) {
+	s.probeMu.Lock()
+	delete(s.probes, id)
+	s.probeMu.Unlock()
+	s.downMu.Lock()
+	delete(s.downs, id)
+	s.downMu.Unlock()
+}
+
+// handleLibraryDeleteBatch deletes selected items from the local library, their
+// .strm files, and optionally the actual files in the user's 115 drive.
+func (s *Server) handleLibraryDeleteBatch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		IDs       []string `json:"ids"`
+		DeletePan bool     `json:"deletePan"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	ids := map[string]bool{}
+	for _, id := range in.IDs {
+		if id != "" {
+			ids[id] = true
+		}
+	}
+	if len(ids) == 0 {
+		writeErr(w, 400, "未选择要删除的文件")
+		return
+	}
+	snap := s.st.Snapshot()
+	var targets []store.LibItem
+	var fileIDs []string
+	for _, it := range snap.Library {
+		if !ids[it.ID] {
+			continue
+		}
+		targets = append(targets, it)
+		if it.ID != "" && it.ID != "0" {
+			fileIDs = append(fileIDs, it.ID)
+		}
+	}
+	if len(targets) == 0 {
+		writeErr(w, 404, "未找到对应的影视库条目")
+		return
+	}
+	if in.DeletePan {
+		if strings.TrimSpace(snap.Config.Pan115.Cookie) == "" {
+			writeErr(w, 400, "尚未登录 115 网盘，无法同步删除网盘文件（可关闭联动删除仅移除本地记录）")
+			return
+		}
+		// Group by parent CID so 115 rb/delete receives the correct pid.
+		byCID := map[string][]string{}
+		for _, it := range targets {
+			cid := it.CID
+			if cid == "" {
+				cid = "0"
+			}
+			byCID[cid] = append(byCID[cid], it.ID)
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+		defer cancel()
+		client := pan115.New(snap.Config.Pan115.Cookie)
+		for cid, fids := range byCID {
+			if err := client.DeleteFiles(ctx, cid, fids); err != nil {
+				writeErr(w, 502, "删除 115 网盘文件失败："+err.Error()+"（本地记录未删除，可重试或仅移除本地）")
+				return
+			}
+		}
+	}
+	for _, it := range targets {
+		if it.STRMPath != "" {
+			_ = os.Remove(it.STRMPath)
+		}
+		_ = s.st.RemoveItem(it.ID)
+		s.purgeItemCaches(it.ID)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": len(targets), "panDeleted": in.DeletePan, "fileIds": fileIDs})
 }
 
 func (s *Server) handleLibraryDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	deletePan := r.URL.Query().Get("pan") == "1" || r.URL.Query().Get("deletePan") == "true"
+	if deletePan {
+		s.handleLibraryDeleteBatch(w, r)
+		return
+	}
 	snap := s.st.Snapshot()
 	for _, it := range snap.Library {
 		if it.ID == id && it.STRMPath != "" {
@@ -384,12 +715,7 @@ func (s *Server) handleLibraryDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.probeMu.Lock()
-	delete(s.probes, id)
-	s.probeMu.Unlock()
-	s.downMu.Lock()
-	delete(s.downs, id)
-	s.downMu.Unlock()
+	s.purgeItemCaches(id)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -434,14 +760,43 @@ func (s *Server) handleMakeSTRM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "影视库中不存在该条目")
 		return
 	}
-	p := s.writeSTRM(r, snap.Config, item)
-	if p == "" {
+	// A TV card stands for the whole show: generate STRM for every episode.
+	targets := []store.LibItem{*item}
+	if item.MediaType == "tv" && strings.TrimSpace(item.Title) != "" {
+		targets = targets[:0]
+		for _, it := range snap.Library {
+			if it.MediaType == "tv" && strings.TrimSpace(it.Title) == strings.TrimSpace(item.Title) {
+				targets = append(targets, it)
+			}
+		}
+	}
+	repPath := ""
+	p := ""
+	written := 0
+	for i := range targets {
+		it := &targets[i]
+		path := s.writeSTRM(r, snap.Config, it)
+		if path == "" {
+			continue
+		}
+		written++
+		_ = s.st.UpdateItem(it.ID, func(dst *store.LibItem) { dst.STRMPath = path })
+		if it.ID == id {
+			repPath = path
+		}
+		if p == "" {
+			p = path
+		}
+	}
+	if written == 0 {
 		writeErr(w, 500, "写入 STRM 失败，请检查 STRM 目录配置")
 		return
 	}
-	_ = s.st.UpdateItem(id, func(it *store.LibItem) { it.STRMPath = p })
+	if repPath != "" {
+		p = repPath
+	}
 	content, _ := os.ReadFile(p)
-	writeJSON(w, 200, map[string]any{"ok": true, "path": p, "content": strings.TrimSpace(string(content))})
+	writeJSON(w, 200, map[string]any{"ok": true, "path": p, "content": strings.TrimSpace(string(content)), "count": written})
 }
 
 // unused imports guard

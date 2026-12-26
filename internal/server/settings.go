@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
-	"meta/internal/jying"
 	"meta/internal/media"
 	"meta/internal/pan115"
 	"meta/internal/store"
@@ -18,27 +18,38 @@ import (
 var accentRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 
 type bootstrapResp struct {
-	Version  string      `json:"version"`
-	UI       store.UI    `json:"ui"`
-	TMDB     store.TMDB  `json:"tmdb"`
-	JYing    store.JYing `json:"jying"`
-	Pan115   struct {
-		HasCookie bool               `json:"hasCookie"`
-		Account   *store.Account115  `json:"account"`
-		Cookie    string             `json:"cookie"`
+	Version string     `json:"version"`
+	UI      store.UI   `json:"ui"`
+	TMDB    store.TMDB `json:"tmdb"`
+	JYing   struct {
+		BaseURL     string    `json:"baseUrl"`
+		Username    string    `json:"username"`
+		HasPassword bool      `json:"hasPassword"`
+		LoggedIn    bool      `json:"loggedIn"`
+		LoginAt     time.Time `json:"loginAt,omitempty"`
+	} `json:"jying"`
+	Pan115 struct {
+		HasCookie bool              `json:"hasCookie"`
+		Account   *store.Account115 `json:"account"`
+		Cookie    string            `json:"cookie"`
 	} `json:"pan115"`
-	Play         store.Play `json:"play"`
+	Play         store.Play     `json:"play"`
 	HW           *store.HWCache `json:"hw"`
-	LibraryCount int        `json:"libraryCount"`
+	LibraryCount int            `json:"libraryCount"`
 }
 
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	snap := s.st.Snapshot()
 	cfg := snap.Config
 	resp := bootstrapResp{
-		Version: Version, UI: cfg.UI, TMDB: cfg.TMDB, JYing: cfg.JYing, Play: cfg.Play, HW: cfg.Play.HWCache,
+		Version: Version, UI: cfg.UI, TMDB: cfg.TMDB, Play: cfg.Play, HW: cfg.Play.HWCache,
 		LibraryCount: len(snap.Library),
 	}
+	resp.JYing.BaseURL = cfg.JYing.BaseURL
+	resp.JYing.Username = cfg.JYing.Username
+	resp.JYing.HasPassword = cfg.JYing.Password != ""
+	resp.JYing.LoggedIn = cfg.JYing.Token != ""
+	resp.JYing.LoginAt = cfg.JYing.LoginAt
 	resp.Pan115.HasCookie = strings.TrimSpace(cfg.Pan115.Cookie) != ""
 	resp.Pan115.Account = cfg.Pan115.Account
 	resp.Pan115.Cookie = cfg.Pan115.Cookie
@@ -120,22 +131,42 @@ func (s *Server) handleSaveTMDB(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveJYing(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		BaseURL string `json:"baseUrl"`
-		APIKey  string `json:"apiKey"`
+		BaseURL  string `json:"baseUrl"`
+		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
 	_ = s.st.Update(func(d *store.Data) {
-		d.Config.JYing.APIKey = strings.TrimSpace(in.APIKey)
-		if v := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"); v != "" {
-			d.Config.JYing.BaseURL = v
-		} else {
-			d.Config.JYing.BaseURL = "https://www.jying.top"
+		base := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+		if base == "" {
+			base = "https://www.jying.top"
+		}
+		user := strings.TrimSpace(in.Username)
+		changed := d.Config.JYing.Username != user || d.Config.JYing.BaseURL != base || (in.Password != "" && d.Config.JYing.Password != in.Password)
+		d.Config.JYing.BaseURL = base
+		d.Config.JYing.Username = user
+		if in.Password != "" {
+			d.Config.JYing.Password = in.Password
+		}
+		if changed {
+			// credentials changed: drop cached session and log in again below
+			d.Config.JYing.Token = ""
+			d.Config.JYing.CSRF = ""
 		}
 	})
-	writeJSON(w, 200, map[string]any{"ok": true, "jying": s.cfg().JYing})
+	// Try to log in immediately so the user gets feedback and the session
+	// token/csrf cookie is persisted right away.
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	loginErr := s.jy().Login(ctx)
+	if loginErr != nil {
+		writeJSON(w, 200, map[string]any{"ok": true, "loggedIn": false, "error": loginErr.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "loggedIn": true, "message": "聚影账号登录成功，登录状态已保存"})
 }
 
 func (s *Server) handleSavePlay(w http.ResponseWriter, r *http.Request) {
@@ -255,8 +286,7 @@ func (s *Server) handleTMDBPing(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleJYingPing(w http.ResponseWriter, r *http.Request) {
-	cfg := s.cfg().JYing
-	client := jying.New(cfg.BaseURL, cfg.APIKey)
+	client := s.jy()
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	d, err := client.Ping(ctx)
@@ -264,7 +294,7 @@ func (s *Server) handleJYingPing(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": false, "latencyMs": d.Milliseconds(), "error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "latencyMs": d.Milliseconds(), "message": "聚影 API 认证成功"})
+	writeJSON(w, 200, map[string]any{"ok": true, "latencyMs": d.Milliseconds(), "message": "聚影账号登录成功"})
 }
 
 func (s *Server) clearProbeCache() {
@@ -319,10 +349,22 @@ func (s *Server) client115() *pan115.Client {
 	return pan115.New(s.cfg().Pan115.Cookie)
 }
 
+func (s *Server) handleQRChannels(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"channels": pan115.QRChannels})
+}
+
 func (s *Server) handleQRStart(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		App string `json:"app"`
+	}
+	_ = decodeBody(r, &in)
+	app := strings.TrimSpace(in.App)
+	if app == "" {
+		app = r.URL.Query().Get("app")
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	sess, err := pan115.QRStart(ctx)
+	sess, err := pan115.QRStart(ctx, app)
 	if err != nil {
 		writeErr(w, 502, "获取 115 登录二维码失败："+err.Error())
 		return
@@ -337,9 +379,11 @@ func (s *Server) handleQRStart(w http.ResponseWriter, r *http.Request) {
 	}
 	s.qrMu.Unlock()
 	writeJSON(w, 200, map[string]any{
-		"uid":    sess.UID,
-		"image":  "/api/115/qrcode/image?uid=" + sess.UID,
-		"qrcode": sess.QRCode,
+		"uid":      sess.UID,
+		"app":      sess.App,
+		"image":    "/api/115/qrcode/image?uid=" + url.QueryEscape(sess.UID) + "&app=" + url.QueryEscape(sess.App),
+		"qrcode":   sess.QRCode,
+		"channels": pan115.QRChannels,
 	})
 }
 
@@ -349,9 +393,17 @@ func (s *Server) handleQRImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing uid", 400)
 		return
 	}
+	app := r.URL.Query().Get("app")
+	if app == "" {
+		s.qrMu.Lock()
+		if sess := s.qr[uid]; sess != nil {
+			app = sess.App
+		}
+		s.qrMu.Unlock()
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	img, err := pan115.QRImage(ctx, uid)
+	img, err := pan115.QRImage(ctx, uid, app)
 	if err != nil || len(img) == 0 {
 		http.Error(w, "fetch qrcode failed", 502)
 		return
@@ -404,7 +456,7 @@ func (s *Server) handleQRStatus(w http.ResponseWriter, r *http.Request) {
 	s.qrMu.Lock()
 	delete(s.qr, uid)
 	s.qrMu.Unlock()
-	writeJSON(w, 200, map[string]any{"status": 2, "done": true, "account": acc})
+	writeJSON(w, 200, map[string]any{"status": 2, "done": true, "cookieSaved": strings.TrimSpace(cookie) != "", "account": acc})
 }
 
 func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {

@@ -1,6 +1,8 @@
 package store
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -8,6 +10,22 @@ import (
 	"sync"
 	"time"
 )
+
+// RandomHex returns n random bytes encoded as hex.
+func RandomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return hex.EncodeToString([]byte(time.Now().Format("20060102150405.000000000")))
+	}
+	return hex.EncodeToString(b)
+}
+
+// Auth holds the local access password and session signing secret.
+type Auth struct {
+	PasswordHash string `json:"passwordHash,omitempty"`
+	Salt         string `json:"salt,omitempty"`
+	Secret       string `json:"secret,omitempty"`
+}
 
 // UI holds appearance preferences.
 type UI struct {
@@ -25,10 +43,16 @@ type TMDB struct {
 	Language    string `json:"language"`
 }
 
-// JYing holds jying.top personal API configuration.
+// JYing holds the jying.top account login used to access the website's own
+// API. Token/CSRF are cached after login; Username/Password allow automatic
+// re-login when the session expires.
 type JYing struct {
-	BaseURL string `json:"baseUrl"`
-	APIKey  string `json:"apiKey"`
+	BaseURL  string    `json:"baseUrl"`
+	Username string    `json:"username,omitempty"`
+	Password string    `json:"password,omitempty"`
+	Token    string    `json:"token,omitempty"`
+	CSRF     string    `json:"csrf,omitempty"`
+	LoginAt  time.Time `json:"loginAt,omitempty"`
 }
 
 // Account115 is the 115 account snapshot shown in settings. Phone numbers are
@@ -89,13 +113,14 @@ type Play struct {
 
 // Config is the persisted application configuration.
 type Config struct {
-	Listen string  `json:"listen"`
-	UI     UI      `json:"ui"`
-	TMDB   TMDB    `json:"tmdb"`
-	JYing  JYing   `json:"jying"`
-	Pan115 Pan115  `json:"pan115"`
-	Play   Play    `json:"play"`
-	Mount  string  `json:"mount"`          // folder created in the user's 115 root
+	Listen   string `json:"listen"`
+	Auth     Auth   `json:"auth"`
+	UI       UI     `json:"ui"`
+	TMDB     TMDB   `json:"tmdb"`
+	JYing    JYing  `json:"jying"`
+	Pan115   Pan115 `json:"pan115"`
+	Play     Play   `json:"play"`
+	Mount    string `json:"mount"` // folder created in the user's 115 root
 	MountCID string `json:"mountCid,omitempty"`
 }
 
@@ -121,6 +146,19 @@ type LibItem struct {
 	LastPlayed time.Time `json:"lastPlayed,omitempty"`
 	PlayPos    float64   `json:"playPos,omitempty"`
 	Duration   float64   `json:"duration,omitempty"`
+
+	// Enriched TMDB metadata used by library classification/filtering.
+	OriginalTitle string    `json:"originalTitle,omitempty"`
+	Overview      string    `json:"overview,omitempty"`
+	ReleaseDate   string    `json:"releaseDate,omitempty"`
+	Year          int       `json:"year,omitempty"`
+	Runtime       int       `json:"runtime,omitempty"`
+	Genres        []string  `json:"genres,omitempty"`
+	Countries     []string  `json:"countries,omitempty"`
+	Vote          float64   `json:"vote,omitempty"`
+	VoteCount     int       `json:"voteCount,omitempty"`
+	Popularity    float64   `json:"popularity,omitempty"`
+	MetaAt        time.Time `json:"metaAt,omitempty"`
 }
 
 // Data is everything persisted to disk.
@@ -183,6 +221,12 @@ func (s *Store) fillDefaults() {
 	c := &s.data.Config
 	if c.Listen == "" {
 		c.Listen = d.Listen
+	}
+	if c.Auth.Secret == "" {
+		c.Auth.Secret = RandomHex(32)
+	}
+	if c.Auth.Salt == "" {
+		c.Auth.Salt = RandomHex(16)
 	}
 	if c.UI.Theme == "" {
 		c.UI.Theme = d.UI.Theme
