@@ -750,11 +750,13 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 		b := base
 		b.AudioIndex = ai
 		hasToneMap := probe != nil && media.NeedsToneMap(probe)
-		// dedupe identical configs while preserving order
+		// Dedupe by the actual ffmpeg command line (not struct fields) while
+		// preserving order: e.g. QSV disables hw decode under tone mapping, so
+		// HwDecode=true/false can produce the exact same ffmpeg invocation.
 		var out []media.StreamOptions
 		seen := map[string]bool{}
 		add := func(s media.StreamOptions) {
-			k := fmt.Sprintf("%s|%s|%s|%t|%d|%s", s.Mode, s.Encoder, s.ToneMapEngine, s.HwDecode, s.AudioIndex, s.QSVDevice)
+			k := strings.Join(media.BuildStreamArgs(s), "\x00")
 			if !seen[k] {
 				seen[k] = true
 				out = append(out, s)
@@ -769,6 +771,13 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 				plain := tr
 				plain.QSVDevice = ""
 				add(plain)
+			}
+			if enc != "software" {
+				// Keep hardware encoding (h264_qsv etc.) with CPU decode before
+				// dropping all the way to libx264 software encoding.
+				cpuDec := tr
+				cpuDec.HwDecode = false
+				add(cpuDec)
 			}
 			if hasToneMap {
 				zt := tr
@@ -792,6 +801,13 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 				plain := b
 				plain.QSVDevice = ""
 				add(plain)
+			}
+			if enc != "software" {
+				// Fallback tier between pure-GPU QSV (scale_qsv) and libx264:
+				// software decode + software scale + h264_qsv hardware encode.
+				cpuDec := b
+				cpuDec.HwDecode = false
+				add(cpuDec)
 			}
 			if hasToneMap {
 				legacy := b

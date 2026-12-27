@@ -116,11 +116,98 @@ func TestBuildStreamArgs_QSVUploadPipeline(t *testing.T) {
 		t.Fatalf("libplacebo path should not bind qsv filter device: %s", sp)
 	}
 
-	// Without QSVDevice, QSV args stay untouched
+	// Without QSVDevice, plain QSV with scale uses GPU scale_qsv (no software scale)
 	ou := o
 	ou.QSVDevice = ""
 	su := strings.Join(BuildStreamArgs(ou), " ")
 	if strings.Contains(su, "init_hw_device") || !strings.Contains(su, "-hwaccel qsv") {
-		t.Fatalf("plain QSV path changed unexpectedly: %s", su)
+		t.Fatalf("plain QSV path missing qsv hwaccel: %s", su)
+	}
+	if !strings.Contains(su, "-vf scale_qsv=w=1280:h=720") || strings.Contains(su, "scale=-2:") {
+		t.Fatalf("plain QSV scaled path should use GPU scale_qsv only: %s", su)
+	}
+}
+
+func TestBuildStreamArgs_QSVEncoderAndPipelines(t *testing.T) {
+	sdr4K := &ProbeInfo{Video: &StreamInfo{CodecName: "hevc", Width: 3840, Height: 2160, FPS: 24}}
+	sdr1080 := &ProbeInfo{Video: &StreamInfo{CodecName: "h264", Width: 1920, Height: 1080, FPS: 24}}
+	hdr4K := &ProbeInfo{Video: &StreamInfo{CodecName: "hevc", Width: 3840, Height: 2160, FPS: 24, ColorTransfer: "smpte2084"}}
+
+	// 1. Encoder flags must use -q:v 23 and never -global_quality (-15 on oneVPL N6005)
+	enc := strings.Join(videoEncodeArgs("qsv"), " ")
+	if !strings.Contains(enc, "-q:v 23") || strings.Contains(enc, "-global_quality") {
+		t.Fatalf("qsv encode args wrong: %s", enc)
+	}
+
+	vfOf := func(args []string) string {
+		for i, a := range args {
+			if a == "-vf" && i+1 < len(args) {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+
+	// 2. Pure GPU decode+encode without filters: -hwaccel qsv, no -vf, h264_qsv -q:v 23
+	o := StreamOptions{Mode: ModeTranscode, Input: "/tmp/a.mp4", Encoder: "qsv", Quality: "original", Probe: sdr1080, HwDecode: true}
+	a := BuildStreamArgs(o)
+	s := strings.Join(a, " ")
+	if !strings.Contains(s, "-hwaccel qsv") || strings.Index(s, "-hwaccel qsv") > strings.Index(s, " -i ") {
+		t.Fatalf("expected -hwaccel qsv before -i: %s", s)
+	}
+	if vfOf(a) != "" || !strings.Contains(s, "-c:v h264_qsv -preset medium -q:v 23 -profile:v high") {
+		t.Fatalf("unexpected no-filter QSV args: %s", s)
+	}
+
+	// 3. Pure GPU scale_qsv for 4K->1080p (no software scale filter mixed in)
+	o2 := o
+	o2.Probe, o2.Quality = sdr4K, "1080"
+	a2 := BuildStreamArgs(o2)
+	s2 := strings.Join(a2, " ")
+	if !strings.Contains(s2, "-hwaccel qsv") || vfOf(a2) != "scale_qsv=w=1920:h=1080" {
+		t.Fatalf("expected GPU scale_qsv pipeline: %s", s2)
+	}
+
+	// 4. Seeking (-ss > 0) and HwDecode=false use CPU decode + software scale + h264_qsv
+	for _, mod := range []func(*StreamOptions){
+		func(x *StreamOptions) { x.Start = 60 },
+		func(x *StreamOptions) { x.HwDecode = false },
+	} {
+		os := o2
+		mod(&os)
+		as := BuildStreamArgs(os)
+		ss := strings.Join(as, " ")
+		if strings.Contains(ss, "-hwaccel") || vfOf(as) != "scale=-2:1080" || !strings.Contains(ss, "-c:v h264_qsv") {
+			t.Fatalf("expected CPU decode + sw scale + QSV encode: %s", ss)
+		}
+	}
+
+	// 5. Tone mapping (both libplacebo and zscale) must never pass -hwaccel qsv
+	for _, engine := range []string{"", "zscale"} {
+		ot := o2
+		ot.Probe, ot.ToneMapEngine = hdr4K, engine
+		at := BuildStreamArgs(ot)
+		st := strings.Join(at, " ")
+		if strings.Contains(st, "-hwaccel") {
+			t.Fatalf("QSV tone-map (engine=%q) must decode on CPU: %s", engine, st)
+		}
+		if !strings.Contains(st, "-c:v h264_qsv") || !strings.Contains(st, "-q:v 23") {
+			t.Fatalf("QSV tone-map should still hardware-encode: %s", st)
+		}
+		if engine == "" && !strings.Contains(st, "libplacebo") {
+			t.Fatalf("default tone-map should use libplacebo: %s", st)
+		}
+	}
+
+	// 6. Non-QSV encoders keep existing hwaccel behavior (e.g. NVENC + libplacebo)
+	on := o2
+	on.Encoder, on.Probe = "nvenc", hdr4K
+	if sn := strings.Join(BuildStreamArgs(on), " "); !strings.Contains(sn, "-hwaccel cuda") {
+		t.Fatalf("NVENC libplacebo path should keep -hwaccel cuda: %s", sn)
+	}
+
+	// 7. Odd aspect ratio scaling produces even target dimensions
+	if w, h := qsvScaledSize(&StreamInfo{Width: 1921, Height: 1080}, 720); w%2 != 0 || h != 720 || w < 1278 {
+		t.Fatalf("qsvScaledSize odd input = %dx%d", w, h)
 	}
 }

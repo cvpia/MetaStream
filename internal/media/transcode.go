@@ -106,7 +106,11 @@ func videoEncodeArgs(encoder string) []string {
 		return []string{"-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "23",
 			"-b:v", "0", "-maxrate", "12M", "-bufsize", "24M", "-profile:v", "high", "-pix_fmt", "yuv420p"}
 	case "qsv":
-		return []string{"-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "23", "-profile:v", "high"}
+		// -q:v (qscale/CQP) instead of -global_quality (ICQ): on Intel oneVPL /
+		// Jasper Lake (N6005) + ffmpeg 6.1 libvpl builds, -global_quality 23 fails
+		// MFXVideoENCODE_Init with MFX_ERR_INVALID_VIDEO_PARAM (-15), while -q:v 23
+		// with -preset medium -profile:v high is verified to initialize cleanly.
+		return []string{"-c:v", "h264_qsv", "-preset", "medium", "-q:v", "23", "-profile:v", "high"}
 	case "amf":
 		return []string{"-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "22", "-qp_p", "24",
 			"-profile:v", "high", "-pix_fmt", "yuv420p"}
@@ -136,12 +140,19 @@ func BuildStreamArgs(o StreamOptions) []string {
 			"-filter_hw_device", "qsvs",
 		)
 	}
-	// When seeking into a remote stream (-ss > 0) or using the CPU zscale
-	// tone-map chain, hardware decode often fails on mid-GOP parameter sets,
-	// so use software decode there. GPU tone mapping (libplacebo) decodes
-	// frames on the GPU and downloads them, which is fast and safe for seeks.
+	// qsvGPU is the pure-GPU QSV pipeline: QSV hwaccel decode feeds QSV filters
+	// (scale_qsv) and/or h264_qsv directly as qsv hardware surfaces. It is only
+	// used when no software filter is in the chain: on ffmpeg 6.1 + oneVPL,
+	// -hwaccel qsv emits qsv surfaces which software scale/zscale cannot read
+	// ("Function not implemented") and libplacebo cannot ingest directly.
+	qsvGPU := o.Mode == ModeTranscode && o.Encoder == "qsv" && o.HwDecode && !o.ISO &&
+		!linuxQSVUpload && !toneMap && o.Start <= 0.05
+	// When seeking into a remote stream (-ss > 0) or tone mapping on QSV,
+	// decode on CPU so software filters (scale / libplacebo / zscale) get
+	// software frames, then upload/encode via h264_qsv. Other hardware
+	// encoders keep the legacy hwaccel rules (incl. libplacebo on NVENC).
 	if o.Mode == ModeTranscode && o.HwDecode && !o.ISO && o.Encoder != "software" && !linuxQSVUpload {
-		if usePlacebo || (!toneMap && o.Start <= 0.05) {
+		if qsvGPU || (o.Encoder != "qsv" && (usePlacebo || (!toneMap && o.Start <= 0.05))) {
 			if dec := hwDecodeName(o.Encoder); dec != "" {
 				args = append(args, "-hwaccel", dec)
 			}
@@ -225,6 +236,7 @@ func BuildStreamArgs(o StreamOptions) []string {
 				vf = append(vf, ToneMapFilter(o.Probe))
 			}
 		}
+		scaleH := 0
 		if o.Probe != nil && o.Probe.Video != nil && !usePlacebo {
 			capHeight := 0
 			switch o.Quality {
@@ -236,9 +248,19 @@ func BuildStreamArgs(o StreamOptions) []string {
 				capHeight = 480
 			}
 			if capHeight > 0 && o.Probe.Video.Height > capHeight {
-				vf = append(vf, fmt.Sprintf("scale=-2:%d", capHeight))
+				scaleH = capHeight
 			} else if o.Probe.Video.Width > 3840 || o.Probe.Video.Height > 2160 {
-				vf = append(vf, "scale=-2:2160")
+				scaleH = 2160
+			}
+		}
+		if scaleH > 0 {
+			if qsvGPU {
+				// GPU-side scaling keeps qsv surfaces on the GPU (verified on
+				// N6005: 4K->1080p scale_qsv + h264_qsv ~112fps at ~0.5 CPU cores).
+				w, h := qsvScaledSize(o.Probe.Video, scaleH)
+				vf = append(vf, fmt.Sprintf("scale_qsv=w=%d:h=%d", w, h))
+			} else {
+				vf = append(vf, fmt.Sprintf("scale=-2:%d", scaleH))
 			}
 		}
 		if linuxQSVUpload {
@@ -254,4 +276,23 @@ func BuildStreamArgs(o StreamOptions) []string {
 	}
 	args = append(args, "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1")
 	return args
+}
+
+// qsvScaledSize computes an explicit even target resolution for scale_qsv at
+// capHeight preserving source aspect ratio (avoids scale_qsv -2 rounding quirks
+// and odd H.264 macroblock widths).
+func qsvScaledSize(v *StreamInfo, capH int) (int, int) {
+	w, h := 2, capH
+	if v != nil && v.Width > 0 && v.Height > 0 {
+		w = int(float64(v.Width)*float64(capH)/float64(v.Height) + 0.5)
+	}
+	w &^= 1
+	h &^= 1
+	if w < 2 {
+		w = 2
+	}
+	if h < 2 {
+		h = 2
+	}
+	return w, h
 }

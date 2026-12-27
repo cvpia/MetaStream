@@ -194,15 +194,19 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 	// GPUs
 	hw.GPUs = detectGPUs()
 
-	// functional tests
-	test := func(enc string) bool {
+	// functional tests run the exact encoder flags used by BuildStreamArgs
+	// (videoEncodeArgs): a bare encoder test without -q:v / -preset / -profile
+	// can pass while real transcode sessions fail encoder init (MFX -15).
+	test := func(key string) bool {
 		pixFmt := "yuv420p"
-		if strings.HasSuffix(enc, "_qsv") {
-			// h264_qsv / hevc_qsv native software formats are nv12 (and qsv hw
+		if key == "qsv" {
+			// h264_qsv native software pixel format is nv12 (and qsv hw
 			// surfaces), never yuv420p — forcing yuv420p breaks the probe.
 			pixFmt = "nv12"
 		}
-		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=size=256x144:rate=5", "-t", "0.3", "-pix_fmt", pixFmt, "-c:v", enc, "-f", "null", "-"}
+		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=size=256x144:rate=5", "-t", "0.3"}
+		args = append(args, videoEncodeArgs(key)...)
+		args = append(args, "-pix_fmt", pixFmt, "-f", "null", "-")
 		return runBounded(5*time.Second, ffmpegPath, args...)
 	}
 	// testQSVUpload verifies explicit VAAPI -> QSV device init with software
@@ -216,8 +220,9 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 			"-filter_hw_device", "qsvs",
 			"-f", "lavfi", "-i", "testsrc=size=256x144:rate=5",
 			"-t", "0.3", "-vf", "format=nv12,hwupload",
-			"-c:v", "h264_qsv", "-f", "null", "-",
 		}
+		args = append(args, videoEncodeArgs("qsv")...)
+		args = append(args, "-f", "null", "-")
 		return runBounded(6*time.Second, ffmpegPath, args...)
 	}
 	type cand struct{ key, enc, hevc string }
@@ -231,7 +236,7 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 		if !hasEnc(c.enc) {
 			continue
 		}
-		if test(c.enc) {
+		if test(c.key) {
 			hw.Encoders[c.key] = true
 			hw.EncodersHEVC[c.key] = hasEnc(c.hevc)
 			continue
