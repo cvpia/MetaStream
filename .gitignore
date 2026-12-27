@@ -20,3 +20,5 @@
 # embedded ffmpeg/ffprobe binaries (large; fetch with scripts/fetch-ffmpeg.sh)
 /internal/media/bundled/*
 !/internal/media/bundled/README.md
+
+/dist/

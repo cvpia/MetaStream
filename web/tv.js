@@ -427,7 +427,7 @@
     document.documentElement.classList.add('in-tvplayer');
     view.innerHTML = `<div class="tvp" id="tvp">
       <div class="tvp-art" id="tvpArt"></div>
-      <video id="tvpVideo" playsinline webkit-playsinline preload="metadata"></video>
+      <video id="tvpVideo" playsinline webkit-playsinline preload="metadata" referrerpolicy="no-referrer"></video>
       <div class="tvp-buffer" id="tvpBuffer" hidden><span class="spinner"></span><span id="tvpBufTxt">缓冲中…</span></div>
       <div class="tvp-pill" id="tvpPill" hidden></div>
       <div class="tvp-flash" id="tvpFlash"></div>
@@ -524,17 +524,33 @@
       tvp.classList.add('has-overlay');
       overlayEl.innerHTML = `<div class="tvp-box"><div class="spinner"></div><div class="po-title">${esc(title)}</div>${desc ? `<div class="po-desc">${esc(desc)}</div>` : ''}</div>`;
     }
-    function showFatal(message, fileName, at) {
+    let fatalAt = 0;
+    function runFatalAct(act, at) {
+      if (act === 'external') { if (core) core.openExternalPlayer(); return; }
+      if (act === 'retry') { clearOverlay(); if (core) core.retry(false); return; }
+      if (act === 'remux') { clearOverlay(); if (core) core.startServerFallback(at, false); return; }
+      if (act === 'soft') { clearOverlay(); if (core) core.startServerFallback(at, true); return; }
+    }
+    function showFatal(message, fileName, at, directFailed) {
       overlayKind = 'fatal';
+      fatalAt = Number(at) || 0;
       overlayEl.hidden = false;
       tvp.classList.add('has-overlay');
-      overlayRetry = () => { if (core) core.retry(false); };
+      const acts = directFailed
+        ? [['retry', '重试 302 直连'], ['external', '外部播放器 302 原画'], ['remux', '服务器转封装（耗上行）']]
+        : [['retry', '重试直连'], ['soft', '服务器转码兜底']];
       overlayEl.innerHTML = `<div class="tvp-box">
         <div class="tvp-fatal-ico">${ICON.alert}</div>
-        <div class="po-title">无法播放</div>
+        <div class="po-title">${directFailed ? '302 直连未建立' : '无法播放'}</div>
         <div class="po-desc">${esc(message)}${fileName ? '<br><span class="tvp-file">' + esc(fileName) + '</span>' : ''}</div>
-        <div class="tvp-box-keys"><kbd>OK</kbd> 重试直连 <kbd>菜单键</kbd> 用软件编码重试 <kbd>返回</kbd> 退出</div>
+        <div style="display:flex;gap:0.6em;justify-content:center;flex-wrap:wrap;margin-top:0.9em">${acts.map(([a, label], i) => `<button class="tvp-btn ${i === 0 ? 'tv-focused' : ''}" data-fatal-act="${a}" data-tv-focus>${label}</button>`).join('')}</div>
+        <div class="tvp-box-keys"><kbd>方向键</kbd> 选择 <kbd>OK</kbd> 确认 <kbd>返回</kbd> 退出</div>
       </div>`;
+      if (nav) {
+        const first = overlayEl.querySelector('[data-fatal-act]');
+        if (first) nav.focus(first, { scroll: false });
+      }
+      overlayRetry = () => runFatalAct('retry', fatalAt);
     }
     function showIso(st) {
       if (drawer) return;
@@ -1040,9 +1056,17 @@
       }
       if (overlayKind === 'fatal') {
         e.preventDefault();
-        if (k === 'ok' || k === 'playpause') { const fn = overlayRetry; clearOverlay(); if (fn) fn(); }
-        else if (k === 'menu') { clearOverlay(); if (core) core.retry(true); }
-        else if (k === 'back') go('tv');
+        if (k === 'left' || k === 'right' || k === 'up' || k === 'down') {
+          if (nav) nav.move(k);
+        } else if (k === 'ok' || k === 'playpause') {
+          const cur = nav && nav.current;
+          const btn = (cur && cur.dataset && cur.dataset.fatalAct) ? cur : overlayEl.querySelector('[data-fatal-act]');
+          if (btn) runFatalAct(btn.dataset.fatalAct, fatalAt);
+          else if (overlayRetry) overlayRetry();
+        } else if (k === 'menu') {
+          const ext = overlayEl.querySelector('[data-fatal-act="external"]');
+          runFatalAct(ext ? 'external' : 'soft', fatalAt);
+        } else if (k === 'back') go('tv');
         return;
       }
       if (overlayKind === 'ended') {
@@ -1225,7 +1249,7 @@
             break;
           case 'fatal':
             bufferEl.hidden = true;
-            showFatal(data.message, data.fileName, data.at);
+            showFatal(data.message, data.fileName, data.at, data.directFailed);
             break;
           case 'play':
             state = Object.assign({}, state, data);

@@ -1,8 +1,9 @@
 /* ============================================================
    MetaStream 播放内核（手机版 / TV 版共用，无构建依赖）
-   播放逻辑参考 Ghosten-Player：
-   - 直连 115 CDN（302）→ 服务器转发 → 无损转封装(remux) → 硬件转码 → 软件编码兜底
-   - HDR / 杜比视界片源强制色调映射转码为 SDR BT.709
+   播放逻辑：
+   - 非 ISO 一律优先 115 CDN 302 直连（按播放器自身 UA 取链，视频流不经过服务器）
+   - 302 失败不自动切服务器转发/转码（避免偷跑 NAS 上传带宽），除非用户在设置中开启自动回退
+   - 外部播放器 / 手动服务器转封装与转码兜底、ISO 本地缓存后转码
    - ISO 光盘镜像先缓存到服务器本地再播放
    - 断点续播（服务端保存进度）、播完自动连播下一集
    - 跳过片头 / 片尾（每部影片单独记忆）
@@ -123,6 +124,8 @@
     let info = null;
     let streamKind = '';      // direct | proxy | stream
     let streamMode = '';      // remux | transcode
+    let directRetried = false; // 302 失败后是否已用全新签名重试过一次
+    let manualServer = false; // 用户已明确选择服务器转封装/转码兜底
     let seekBase = 0;         // -ss offset for restarted fMP4 stream
     let pendingResume = 0;    // seek target applied when a direct stream loads
     let totalDuration = 0;
@@ -263,16 +266,18 @@
 
     /* ---------- 起播策略 ---------- */
 
-    function tryDirect(at) {
+    function tryDirect(at, fresh) {
+      manualServer = false;
       streamKind = 'direct';
       streamMode = '';
       seekBase = 0;
       if (subCtl) subCtl.syncBase();
       pendingResume = at;
-      emit('state', { kind: 'direct', mode: '', label: '115 CDN 直连', tone: false });
-      setBuffer('正在连接 115 直链…', '浏览器原生优先，不支持时自动降级', true);
-      armWatchdog(9000, () => onVideoError('timeout'));
-      video.src = info.directUrl + '?k=' + Date.now();
+      emit('state', { kind: 'direct', mode: '', label: '115 CDN 302 直连', tone: false });
+      setBuffer('正在 302 跳转 115 直链…', '视频流由 115 CDN 直发本设备，不经过服务器中转', true);
+      armWatchdog(15000, () => onVideoError('timeout'));
+      try { video.referrerPolicy = 'no-referrer'; } catch (e) {}
+      video.src = info.directUrl + '?k=' + Date.now() + (fresh ? '&fresh=1' : '');
       video.load();
       applyRate();
       video.play().catch(() => {});
@@ -294,6 +299,7 @@
     }
 
     function startStreamWithMode(mode, startAt) {
+      manualServer = true;
       const at = Math.max(0, Math.floor(startAt || 0));
       clearWatchdog();
       streamMode = mode;
@@ -330,13 +336,14 @@
       const at = Math.max(0, Math.floor(startAt || 0));
       if (!info) return;
       started = true;
+      manualServer = false;
+      directRetried = false;
       introChecked = false;
       outroFired = false;
-      // 原画直通优先：能直连就直连（浏览器的 HTTP Range 原生拖进度），不能直连就
-      // 无损转封装；浏览器确实解不了原画时才回退到 GPU 色调映射转码。
-      // 用户开启「转码正色」时跳过直通，直接做 HDR→SDR 色调映射转码。
+      // 非 ISO 一律先走 302 原画直连（不限容器/编码）；只有用户主动开启「转码正色」
+      // 或主动选择软件转码时才跳过 302。失败后的去向由 onVideoError 决定。
       if (colorFix && info.toneMap) { startStreamWithMode('transcode', at); return; }
-      if (!info.iso && !encOverride && (info.mode === 'direct' || !info.mode)) { tryDirect(at); return; }
+      if (!info.iso && !encOverride) { tryDirect(at, false); return; }
       startStreamWithMode(info.mode === 'direct' || !info.mode ? 'remux' : info.mode, at);
     }
 
@@ -361,13 +368,27 @@
         }
       }
       if (streamKind === 'direct') {
-        if (reason !== 'timeout' && code === 2) {
-          toastFn('直链访问受限，切换为服务器转发', 'info');
-          tryProxy(fallbackAt);
+        // 首次 302 失败（Chromium 对 403 有时报 code 4 而非 code 2）先用全新签名重试一次，
+        // 绝不直接甩给 /proxy 或 remux 偷跑 NAS 上传。
+        if (!directRetried) {
+          directRetried = true;
+          toastFn('302 直链首次连接未成功，正在刷新签名重试（不经服务器中转）', 'info');
+          tryDirect(fallbackAt, true);
           return;
         }
-        toastFn('浏览器无法原生播放该格式，自动切换无损转封装 / 转码', 'info');
-        startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', fallbackAt);
+        if (info.autoFallback) {
+          toastFn('302 直连失败，按设置回退到服务器转封装 / 转码（将占用 NAS 上传带宽）', 'info');
+          startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', fallbackAt);
+          return;
+        }
+        clearBuffer();
+        const why = code === 4
+          ? '115 302 直链已返回，但当前浏览器原生不支持该封装/编码（例如 MKV 容器或特殊音轨）。'
+          : (reason === 'timeout' ? '连接 115 直链超时。' : '115 302 直链请求失败或被 CDN 拒绝。');
+        emit('fatal', {
+          message: why + ' 已停止自动服务器中转/转码，NAS 不会因此产生上行视频流量。可改用外部播放器 302 原画播放，或手动开启服务器转封装。',
+          fileName: info.fileName, at: fallbackAt, directFailed: true,
+        });
         return;
       }
       if (streamKind === 'proxy') {
@@ -455,7 +476,9 @@
       emit('time', snapshot());
       if (started) {
         introChecked = true;
-        startPlayback(at);
+        // 仅在已处于服务器转码模式时按新上限重启转码；302 直连本身就是原画。
+        if (manualServer && streamKind === 'stream') startStreamWithMode(streamMode || 'remux', at);
+        else startPlayback(at);
       }
     }
     function setPref(key, val) {
@@ -523,10 +546,36 @@
     }
 
     // 当前可复制的播放地址（供「复制播放地址 / 投屏」使用）。
+    // 外部播放器 / 投屏使用的 302 地址：服务端按请求方 UA 现签 115 直链再 302 跳转，
+    // 带 key 参数时无需浏览器登录 Cookie。
+    function directExternalURL(fresh) {
+      if (!info) return '';
+      try {
+        const u = new URL(info.externalDirectUrl || info.directUrl, location.origin);
+        if (fresh) u.searchParams.set('fresh', '1');
+        return u.href;
+      } catch (e) { return (info.externalDirectUrl || info.directUrl || ''); }
+    }
+    function openExternalPlayer() {
+      const u = directExternalURL(false);
+      if (!u) return;
+      if (/Android/i.test(navigator.userAgent) || window.MSApp) {
+        const scheme = u.indexOf('https:') === 0 ? 'https' : 'http';
+        const rest = u.replace(/^[a-z]+:\/\//i, '');
+        try { window.location.href = 'intent://' + rest + '#Intent;scheme=' + scheme + ';type=video/*;end'; return; } catch (e) {}
+      }
+      try { window.open(u, '_blank', 'noopener'); } catch (e) { window.location.href = u; }
+    }
+    function startServerFallback(at, transcode) {
+      if (!info) return;
+      manualServer = true;
+      const pos = Math.max(0, Math.floor(at == null ? displayTime() : at));
+      startStreamWithMode(transcode || (colorFix && info.toneMap) ? 'transcode' : 'remux', pos);
+    }
     function playUrl() {
       if (!info) return '';
       const origin = location.origin;
-      if (streamKind === 'direct') return origin + info.directUrl;
+      if (streamKind === 'direct') return directExternalURL(false);
       if (streamKind === 'proxy' && info.proxyUrl) return origin + info.proxyUrl;
       const qs = new URLSearchParams({ t: String(Math.floor(seekBase)), q: quality, mode: streamMode || 'remux' });
       if (audioIndex > 0) qs.set('aidx', String(audioIndex));
@@ -678,6 +727,7 @@
     return {
       id, video, device: dev,
       load, begin, startPlayback, seekTo, seekBy, toggle, play, pause, retry, restart,
+      startServerFallback, openExternalPlayer, directExternalURL,
       setRate, setQuality, setPref, setAudio, getAudio, playUrl, setColorFix, getColorFix,
       getPrefs: () => prefs, getSkip, setSkip,
       saveProgress, tick, destroy,

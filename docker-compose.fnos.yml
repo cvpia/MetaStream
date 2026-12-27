@@ -1,6 +1,7 @@
 services:
   metastream:
     image: xxoo520zls/metastream:latest
+    pull_policy: always
     container_name: metastream
     restart: unless-stopped
     ports:

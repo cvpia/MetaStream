@@ -2,11 +2,9 @@ package store
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"os"
-	"path/filepath"
 	"sync"
 	"time"
 )
@@ -97,19 +95,26 @@ type HWCache struct {
 	HWAccels      []string        `json:"hwaccels"`
 	Recommended   string          `json:"recommended"`
 	Message       string          `json:"message,omitempty"`
+	Platform      string          `json:"platform,omitempty"`
+	DRINodes      []string        `json:"driNodes,omitempty"`  // Linux /dev/dri/renderD* render nodes visible to the process
+	QSVDevice     string          `json:"qsvDevice,omitempty"` // render node when QSV requires explicit VAAPI->QSV upload pipeline
 }
 
 // Play holds playback / transcoding configuration.
 type Play struct {
-	FFmpeg    string   `json:"ffmpeg"`
-	FFprobe   string   `json:"ffprobe"`
-	Encoder   string   `json:"encoder"` // auto|nvenc|qsv|amf|videotoolbox|software
-	Quality   string   `json:"quality"` // original|1080|720|480
-	STRMDir   string   `json:"strmDir"`
-	CacheDir  string   `json:"cacheDir"`
-	PublicURL string   `json:"publicUrl"`
-	SubKey    string   `json:"subKey,omitempty"` // OpenSubtitles API key for online subtitle search
-	HWCache   *HWCache `json:"hwCache,omitempty"`
+	FFmpeg    string `json:"ffmpeg"`
+	FFprobe   string `json:"ffprobe"`
+	Encoder   string `json:"encoder"` // auto|nvenc|qsv|amf|videotoolbox|software
+	Quality   string `json:"quality"` // original|1080|720|480
+	STRMDir   string `json:"strmDir"`
+	CacheDir  string `json:"cacheDir"`
+	PublicURL string `json:"publicUrl"`
+	// DirectFallback controls whether a failed 302 direct playback may
+	// automatically fall back to server remux/transcode. Default false so a
+	// 302 failure never silently turns the NAS into a high-upload relay.
+	DirectFallback bool     `json:"directFallback"`
+	SubKey         string   `json:"subKey,omitempty"` // OpenSubtitles API key for online subtitle search
+	HWCache        *HWCache `json:"hwCache,omitempty"`
 }
 
 // Config is the persisted application configuration.
@@ -121,32 +126,40 @@ type Config struct {
 	JYing    JYing  `json:"jying"`
 	Pan115   Pan115 `json:"pan115"`
 	Play     Play   `json:"play"`
-	Mount    string `json:"mount"` // folder created in the user's 115 root
+	Mount    string `json:"mount"` // root folder created in the user's 115 pan
 	MountCID string `json:"mountCid,omitempty"`
+	// CategoryMode: "moviepilot" (default, <Mount>/<一级>/<二级>/<片名>) or "flat".
+	CategoryMode string `json:"categoryMode,omitempty"`
 }
 
 // LibItem is a transferred video file available for playback.
 type LibItem struct {
-	ID         string    `json:"id"` // 115 fid
-	PickCode   string    `json:"pickCode"`
-	FileName   string    `json:"fileName"`
-	Size       int64     `json:"size"`
-	Title      string    `json:"title"`
-	MediaType  string    `json:"mediaType"`
-	TMDBID     int       `json:"tmdbId,omitempty"`
-	Season     int       `json:"season,omitempty"`
-	Episode    int       `json:"episode,omitempty"`
-	Poster     string    `json:"poster,omitempty"`
-	Backdrop   string    `json:"backdrop,omitempty"`
-	ShareLink  string    `json:"shareLink,omitempty"`
-	ResourceID int       `json:"resourceId,omitempty"`
-	SourceName string    `json:"sourceName,omitempty"`
-	CID        string    `json:"cid,omitempty"`
-	STRMPath   string    `json:"strmPath,omitempty"`
-	AddedAt    time.Time `json:"addedAt"`
-	LastPlayed time.Time `json:"lastPlayed,omitempty"`
-	PlayPos    float64   `json:"playPos,omitempty"`
-	Duration   float64   `json:"duration,omitempty"`
+	ID         string `json:"id"` // 115 fid
+	PickCode   string `json:"pickCode"`
+	FileName   string `json:"fileName"`
+	Size       int64  `json:"size"`
+	Title      string `json:"title"`
+	MediaType  string `json:"mediaType"`
+	TMDBID     int    `json:"tmdbId,omitempty"`
+	Season     int    `json:"season,omitempty"`
+	Episode    int    `json:"episode,omitempty"`
+	Poster     string `json:"poster,omitempty"`
+	Backdrop   string `json:"backdrop,omitempty"`
+	ShareLink  string `json:"shareLink,omitempty"`
+	ResourceID int    `json:"resourceId,omitempty"`
+	SourceName string `json:"sourceName,omitempty"`
+	CID        string `json:"cid,omitempty"`
+	STRMPath   string `json:"strmPath,omitempty"`
+	// MoviePilot-style classification fields (TMDB numeric IDs / ISO codes).
+	GenreIDs         []int     `json:"genreIds,omitempty"`
+	OriginCountry    []string  `json:"originCountry,omitempty"`
+	OriginalLanguage string    `json:"originalLanguage,omitempty"`
+	Category         string    `json:"category,omitempty"` // 二级分类名，如 华语电影 / 国产剧
+	PanDir           string    `json:"panDir,omitempty"`   // 网盘目录，如 /MetaStream/电影/华语电影/xx
+	AddedAt          time.Time `json:"addedAt"`
+	LastPlayed       time.Time `json:"lastPlayed,omitempty"`
+	PlayPos          float64   `json:"playPos,omitempty"`
+	Duration         float64   `json:"duration,omitempty"`
 
 	// Enriched TMDB metadata used by library classification/filtering.
 	OriginalTitle string    `json:"originalTitle,omitempty"`
@@ -184,37 +197,20 @@ func defaultConfig() Config {
 			STRMDir:  "./data/strm",
 			CacheDir: "./data/cache",
 		},
-		Mount: "MetaStream",
+		Mount:        "MetaStream",
+		CategoryMode: "moviepilot",
 	}
 }
 
-// Store is a JSON-file backed store safe for concurrent use.
+// Store is a SQLite-backed store safe for concurrent use. In-memory Data is
+// kept as the read snapshot and flushed transactionally on each Update.
 type Store struct {
-	mu   sync.RWMutex
-	path string
-	data Data
-}
-
-// Open loads the store from path, creating it with defaults when missing.
-func Open(path string) (*Store, error) {
-	s := &Store{path: path, data: Data{Config: defaultConfig()}}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return s, s.saveLocked()
-		}
-		return nil, err
-	}
-	if len(b) > 0 {
-		if err := json.Unmarshal(b, &s.data); err != nil {
-			return nil, err
-		}
-	}
-	s.fillDefaults()
-	return s, nil
+	mu      sync.RWMutex
+	path    string // legacy config.json path (used for one-time migration)
+	dbPath  string
+	db      *sql.DB
+	data    Data
+	rowHash map[string]string
 }
 
 func (s *Store) fillDefaults() {
@@ -262,21 +258,12 @@ func (s *Store) fillDefaults() {
 	if c.Mount == "" {
 		c.Mount = d.Mount
 	}
+	if c.CategoryMode == "" {
+		c.CategoryMode = d.CategoryMode
+	}
 	if s.data.Library == nil {
 		s.data.Library = []LibItem{}
 	}
-}
-
-func (s *Store) saveLocked() error {
-	b, err := json.MarshalIndent(s.data, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
 }
 
 // Snapshot returns a deep copy of the current data.
@@ -363,3 +350,19 @@ func (s *Store) Save() error {
 	defer s.mu.Unlock()
 	return s.saveLocked()
 }
+
+// Close closes the underlying SQLite database.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil {
+		return s.db.Close()
+	}
+	return nil
+}
+
+// DBPath returns the SQLite database file path.
+func (s *Store) DBPath() string { return s.dbPath }

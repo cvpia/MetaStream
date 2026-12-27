@@ -440,30 +440,33 @@ func (s *Server) fillMissingDoubanPosters(ctx context.Context, items []unifiedIt
 }
 
 type detailResp struct {
-	ID         string        `json:"id"`
-	Source     string        `json:"source"`
-	MediaType  string        `json:"mediaType"`
-	Title      string        `json:"title"`
-	Original   string        `json:"originalTitle,omitempty"`
-	Overview   string        `json:"overview"`
-	Poster     string        `json:"poster,omitempty"`
-	Backdrop   string        `json:"backdrop,omitempty"`
-	Date       string        `json:"date,omitempty"`
-	Year       string        `json:"year,omitempty"`
-	Vote       float64       `json:"vote"`
-	VoteCount  int           `json:"voteCount,omitempty"`
-	Popularity float64       `json:"popularity,omitempty"`
-	Tagline    string        `json:"tagline,omitempty"`
-	Runtime    int           `json:"runtime,omitempty"`
-	Status     string        `json:"status,omitempty"`
-	Genres     []string      `json:"genres,omitempty"`
-	Countries  []string      `json:"countries,omitempty"`
-	Directors  []string      `json:"directors,omitempty"`
-	Cast       []tmdb.Cast   `json:"cast,omitempty"`
-	Seasons    []tmdb.Season `json:"seasons,omitempty"`
-	Episodes   int           `json:"episodes,omitempty"`
-	IMDBID     string        `json:"imdbId,omitempty"`
-	Similar    []unifiedItem `json:"similar,omitempty"`
+	ID               string        `json:"id"`
+	Source           string        `json:"source"`
+	MediaType        string        `json:"mediaType"`
+	Title            string        `json:"title"`
+	Original         string        `json:"originalTitle,omitempty"`
+	Overview         string        `json:"overview"`
+	Poster           string        `json:"poster,omitempty"`
+	Backdrop         string        `json:"backdrop,omitempty"`
+	Date             string        `json:"date,omitempty"`
+	Year             string        `json:"year,omitempty"`
+	Vote             float64       `json:"vote"`
+	VoteCount        int           `json:"voteCount,omitempty"`
+	Popularity       float64       `json:"popularity,omitempty"`
+	Tagline          string        `json:"tagline,omitempty"`
+	Runtime          int           `json:"runtime,omitempty"`
+	Status           string        `json:"status,omitempty"`
+	Genres           []string      `json:"genres,omitempty"`
+	Countries        []string      `json:"countries,omitempty"`
+	GenreIDs         []int         `json:"genreIds,omitempty"`
+	OriginalLanguage string        `json:"originalLanguage,omitempty"`
+	OriginCountry    []string      `json:"originCountry,omitempty"`
+	Directors        []string      `json:"directors,omitempty"`
+	Cast             []tmdb.Cast   `json:"cast,omitempty"`
+	Seasons          []tmdb.Season `json:"seasons,omitempty"`
+	Episodes         int           `json:"episodes,omitempty"`
+	IMDBID           string        `json:"imdbId,omitempty"`
+	Similar          []unifiedItem `json:"similar,omitempty"`
 }
 
 func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
@@ -523,6 +526,12 @@ func (s *Server) handleDetail(w http.ResponseWriter, r *http.Request) {
 	out.Title = d.Title
 	out.Original = d.Original
 	out.Overview = d.Overview
+	out.GenreIDs = d.GenreIDs
+	out.OriginalLanguage = d.OriginalLan
+	out.OriginCountry = append([]string{}, d.OriginCodes...)
+	if len(out.OriginCountry) == 0 {
+		out.OriginCountry = append([]string{}, d.CountryCodes...)
+	}
 	out.Poster = s.proxyImg(d.Poster)
 	out.Backdrop = s.proxyImg(d.Backdrop)
 	out.Date = d.Date

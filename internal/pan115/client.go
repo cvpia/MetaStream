@@ -972,17 +972,29 @@ type DownloadInfo struct {
 }
 
 // DownURL resolves the CDN download URL of a file by pickcode using the
-// encrypted app API.
+// encrypted app API and the default API User-Agent (server-side ffmpeg/probe).
 func (c *Client) DownURL(ctx context.Context, pickCode string) (*DownloadInfo, error) {
+	return c.DownURLWithUA(ctx, pickCode, "")
+}
+
+// DownURLWithUA resolves the CDN URL signed for the given User-Agent. 115 CDN
+// validates that media requests carry the exact same User-Agent that obtained
+// the URL (mismatch returns 403), so 302 clients must pass their own UA.
+func (c *Client) DownURLWithUA(ctx context.Context, pickCode, userAgent string) (*DownloadInfo, error) {
 	if pickCode == "" {
 		return nil, errors.New("pickcode 为空")
+	}
+	userAgent = strings.TrimSpace(userAgent)
+	if userAgent == "" {
+		userAgent = UserAgent
 	}
 	key := GenerateKey()
 	params, _ := json.Marshal(map[string]string{"pickcode": pickCode})
 	form := url.Values{"data": {M115Encode(params, key)}}
 	q := url.Values{"t": {strconv.FormatInt(time.Now().UnixMilli(), 10)}}
 	body, err := c.do(ctx, http.MethodPost, "https://proapi.115.com/app/chrome/downurl", q, form, map[string]string{
-		"Referer": "https://115.com/",
+		"User-Agent": userAgent,
+		"Referer":    "https://115.com/",
 	}, true)
 	if err != nil {
 		return nil, err

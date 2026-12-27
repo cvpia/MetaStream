@@ -59,7 +59,7 @@
     view.innerHTML = `<div class="mp" id="mp">
       <div class="mp-stage" id="mpStage">
         <div class="mp-art" id="mpArt"></div>
-        <video id="mpVideo" playsinline webkit-playsinline preload="metadata" poster=""></video>
+        <video id="mpVideo" playsinline webkit-playsinline preload="metadata" referrerpolicy="no-referrer" poster=""></video>
         <div class="mp-touch" id="mpTouch" aria-hidden="true"></div>
         <div class="mp-buffer" id="mpBuffer" hidden><span class="spinner"></span><span id="mpBufTxt">缓冲中…</span></div>
         <div class="mp-boost" id="mpBoost" hidden>${ICON.speed}<b>3.0x</b><span>倍速播放中</span></div>
@@ -202,18 +202,27 @@
       overlay.hidden = false;
       overlay.innerHTML = `<div class="mp-box"><div class="spinner"></div><div class="po-title">${esc(title)}</div>${desc ? `<div class="po-desc">${esc(desc)}</div>` : ''}</div>`;
     }
-    function showFatal(message, fileName) {
+    let fatalAt = 0;
+    function showFatal(message, fileName, directFailed, at) {
       overlayKind = 'fatal';
+      fatalAt = Number(at) || 0;
       clearInterval(nextTimer); nextTimer = null;
       overlay.hidden = false;
       overlay.innerHTML = `<div class="mp-box">
         <div class="mp-fatal-ico">${ICON.alert}</div>
-        <div class="po-title">无法播放</div>
+        <div class="po-title">${directFailed ? '302 直连未建立' : '无法播放'}</div>
         <div class="po-desc">${esc(message)}${fileName ? '<br><span class="mp-file">' + esc(fileName) + '</span>' : ''}</div>
-        <div class="mp-next-btns">
+        ${directFailed ? `<div class="mp-next-btns" style="flex-wrap:wrap">
+          <button class="mp-btn primary" data-ext>${ICON.play || ''} 外部播放器 302 原画</button>
+          <button class="mp-btn" data-retry>重试 302 直连</button>
+        </div>
+        <div class="mp-next-btns" style="flex-wrap:wrap;margin-top:8px">
+          <button class="mp-btn" data-copy>复制 302 地址</button>
+          <button class="mp-btn" data-remux>服务器转封装（耗 NAS 上行）</button>
+        </div>` : `<div class="mp-next-btns">
           <button class="mp-btn primary" data-retry>${ICON.replay} 重试直连</button>
           <button class="mp-btn" data-soft>用软件编码重试</button>
-        </div>
+        </div>`}
       </div>`;
     }
     function showIso(st) {
@@ -269,6 +278,12 @@
         showChrome(false);
         return;
       }
+      if (e.target.closest('[data-ext]')) { if (core) core.openExternalPlayer(); return; }
+      if (e.target.closest('[data-copy]')) {
+        if (core) copyText(core.directExternalURL(false), '已复制 302 播放地址（带访问密钥）');
+        return;
+      }
+      if (e.target.closest('[data-remux]')) { clearOverlay(); if (core) core.startServerFallback(fatalAt, false); return; }
       if (e.target.closest('[data-retry]')) { clearOverlay(); if (core) core.retry(false); return; }
       if (e.target.closest('[data-soft]')) { clearOverlay(); if (core) core.retry(true); return; }
       if (e.target.closest('[data-back-list]')) { go('m'); }
@@ -788,7 +803,7 @@
             break;
           case 'fatal':
             bufferEl.hidden = true;
-            showFatal(data.message, data.fileName);
+            showFatal(data.message, data.fileName, data.directFailed, data.at);
             break;
           case 'play':
             state = Object.assign({}, state, data);

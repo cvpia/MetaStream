@@ -770,6 +770,9 @@
       runtime: d.runtime || 0,
       genres: d.genres || [],
       countries: d.countries || [],
+      genreIds: d.genreIds || [],
+      originCountry: d.originCountry || [],
+      originalLanguage: d.originalLanguage || '',
       vote: Number(d.vote) || 0,
       voteCount: Number(d.voteCount) || 0,
       popularity: Number(d.popularity) || 0,
@@ -780,7 +783,7 @@
     const items = res.items || [];
     const mount = (sh().boot && sh().boot.mount) || 'MetaStream';
     const tf = dev.tf || '';
-    const html = `<div class="ds-sheet-head"><div class="ds-okico">${ic('check')}</div><div class="ds-sheet-title"><b>转存成功 · 已生成 STRM</b><span>115 目录 <code>/${esc(mount)}/${esc(res.folder)}</code> · ${items.length} 个视频文件</span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>
+    const html = `<div class="ds-sheet-head"><div class="ds-okico">${ic('check')}</div><div class="ds-sheet-title"><b>转存成功 · 已生成 STRM</b><span>115 目录 <code>${esc(res.panPath || ('/' + mount + '/' + res.folder))}</code> · ${items.length} 个视频文件</span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>
       <div class="ds-tbody">
         ${items.length ? items.map((it) => `<div class="ds-file">
           <div class="ds-file-ico">${ic('play')}</div>
@@ -841,7 +844,7 @@
       const mount = (sh().boot && sh().boot.mount) || 'MetaStream';
       const ml = openLayer(dev, {
         variant: 'modal',
-        html: `<div class="ds-sheet-head"><div class="ds-okico">${ic('cloud')}</div><div class="ds-sheet-title"><b>已推送到 115 云下载</b><span>目标目录 <code>/${esc(mount)}/${esc(res.folder || '')}</code></span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>
+        html: `<div class="ds-sheet-head"><div class="ds-okico">${ic('cloud')}</div><div class="ds-sheet-title"><b>已推送到 115 云下载</b><span>目标目录 <code>${esc(res.panPath || ('/' + mount + '/' + (res.folder || '')))}</code></span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>
           <div class="ds-tbody"><p style="line-height:1.7;margin:0 0 10px">${esc(res.message || '磁力已提交离线下载。')}</p><div class="ds-note">后台会自动监听（最长 20 分钟），115 云下载完成后自动入库并生成 STRM。非秒下资源也可在 115 云下载查看进度。</div></div>
           <div class="ds-sheet-foot"><button class="ds-btn primary" ${tf} data-layer-close>知道了</button></div>`,
         focusSel: '[data-layer-close]',
@@ -937,13 +940,18 @@
     const encKeys = [['nvenc', 'NVIDIA NVENC（独显）'], ['qsv', 'Intel Quick Sync（核显/Arc）'], ['amf', 'AMD AMF（独显/核显）'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 libx264']];
     const encs = hw.encoders || {};
     const gpus = hw.gpus || [];
+    const driNodes = hw.driNodes || [];
+    const isLinux = hw.platform === 'linux';
     return `<div class="ds-hwline"><span class="ds-badge ok">${ic('check')} ffmpeg 可用</span><code>${esc(hw.ffmpegVersion || '')}</code><span class="ds-dim ds-break">${esc(hw.ffmpegPath || '')}</span></div>
       <div class="ds-label">检测到的显卡（核显 / 独显）</div>
       ${gpus.length ? `<div class="ds-hwgrid">${gpus.map((g) => `<div class="ds-hwcard">
           <div class="ds-hwcard-top"><span class="ds-badge ${g.kind === '独显' ? 'blue' : 'accent'}">${esc(g.kind)}</span><span class="ds-badge">${esc((g.vendor || '').toUpperCase())}</span></div>
           <div class="ds-hwcard-n">${esc(g.name)}</div>
-          <div class="ds-dim">显存 ${g.vram ? fmtSize(g.vram) : '未知'}${g.driver ? ' · 驱动 ' + esc(g.driver) : ''}</div>
-        </div>`).join('')}</div>` : `<div class="ds-dim">未检测到显卡信息（非 Windows 或驱动未上报）</div>`}
+          <div class="ds-dim">${g.vram ? '显存 ' + fmtSize(g.vram) + ' · ' : ''}${g.driver ? '驱动 ' + esc(g.driver) : ''}</div>
+        </div>`).join('')}</div>` : `<div class="ds-dim">${isLinux ? '未检测到 Intel / AMD / NVIDIA 显卡（请检查核显驱动或容器权限）' : '未检测到显卡信息（驱动未上报）'}</div>`}
+      ${isLinux ? (driNodes.length
+        ? `<div class="ds-dim">DRI 渲染节点：${driNodes.map((n) => `<code>${esc(n)}</code>`).join(' ')}</div>`
+        : `<div class="ds-note warn">${ic('chip')} <div>${gpus.length ? '检测到核显但容器内没有 /dev/dri 渲染节点，QSV/VAAPI 无法使用。请在 docker-compose 中开启 devices: /dev/dri:/dev/dri 并重启容器。' : '容器内未发现 /dev/dri 渲染节点；若为 Docker 部署，请确认宿主机有 /dev/dri 并在 compose 中挂载 devices: /dev/dri:/dev/dri。'}</div></div>`) : ''}
       <div class="ds-label">硬件编码器实测</div>
       <div class="ds-enclist">${encKeys.map(([k, label]) => `<div class="ds-encitem">
           <span class="ds-encst ${encs[k] ? 'yes' : 'no'}">${encs[k] ? ic('check') : ic('x')}</span>
@@ -973,7 +981,9 @@
       ['jying', '聚影账号', 'key'],
       ['tmdb', 'TMDB 与代理', 'film'],
       ['play', '播放与硬件加速', 'chip'],
+      ['dirs', '目录分类', 'folder'],
       ['security', '访问安全', 'shield'],
+      ['about', '关于', 'info'],
     ];
     let tab = tabs.some((t) => t[0] === r.params.tab) ? r.params.tab : 'appearance';
     const tf = dev.tf || '';
@@ -994,6 +1004,8 @@
       if (k === 'tmdb') return tmdbHTML();
       if (k === 'play') return playHTML();
       if (k === 'security') return securityHTML();
+      if (k === 'dirs') return dirsHTML();
+      if (k === 'about') return aboutShellHTML();
       return '';
     }
 
@@ -1148,8 +1160,9 @@
     function playHTML() {
       const pl = boot().play || {};
       return `<div class="ds-card">
-        <div class="ds-card-head"><div class="ds-card-ico">${ic('chip')}</div><div><h3>播放与硬件加速</h3><p>浏览器原生支持的格式直接 302 跳转 115 CDN；其余格式由 ffmpeg 转封装或调用核显/独显硬件编码器（NVENC / QSV / AMF）实时转码为 H.264 + AAC。ISO 镜像会先缓存到本地再播放。</p></div></div>
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('chip')}</div><div><h3>播放与硬件加速</h3><p>所有非 ISO 文件默认先 302 跳转 115 CDN（按播放端 UA 取链，视频流不经过服务器上传带宽）。302 失败默认不自动回退到服务器中转/转码。</p></div></div>
         <div class="ds-form">
+          <div class="ds-field" style="grid-column:1/-1"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="dsPlDirectFallback" ${pl.directFallback ? 'checked' : ''} ${tf} style="width:16px;height:16px">302 失败自动回退服务器转封装/转码（会占 NAS 上行）</label><div class="ds-hint">默认关闭：302 直连失败时只提示，可用外部播放器直接播 115 原画，或手动点击转封装兜底。开启后浏览器播不了的格式才会自动由服务器处理。</div></div>
           <div class="ds-field"><label>解码内核</label><div class="ds-hint">已内置 ffmpeg / ffprobe（随程序提供，启动时自动解压到数据目录 bin），无需填写路径；检测结果见下方。</div></div>
           <div class="ds-field"><label>硬件编码器</label><select class="ds-input" id="dsPlEncoder" ${tf}>${selOpts([['auto', '自动选择（推荐）'], ['nvenc', 'NVIDIA NVENC'], ['qsv', 'Intel Quick Sync (QSV)'], ['amf', 'AMD AMF'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 x264（兼容优先）']], pl.encoder || 'auto')}</select><div class="ds-hint">自动模式优先独显 NVENC，其次核显 QSV / AMF；所选编码器不可用时会自动回退。</div></div>
           <div class="ds-field"><label>转码画质上限</label><select class="ds-input" id="dsPlQuality" ${tf}>${selOpts([['original', '原画（不缩放）'], ['1080', '1080P'], ['720', '720P'], ['480', '480P']], pl.quality || '1080')}</select></div>
@@ -1163,6 +1176,50 @@
         <div class="ds-label">硬件加速检测结果</div>
         <div id="dsHwPanel">${renderHWHTML(pl.hwCache || boot().hw)}</div>
       </div>`;
+    }
+
+    function dirsHTML() {
+      const mode = boot().categoryMode || 'moviepilot';
+      const mount = boot().mount || 'MetaStream';
+      const pl = boot().play || {};
+      return `<div class="ds-card">
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('folder')}</div><div><h3>网盘与 STRM 目录分类</h3><p>参考 MoviePilot 默认规则，将转存、云下载和 STRM 放入 电影/电视剧 → 二级分类 → 片名 (年份) 目录。</p></div></div>
+        <div class="ds-form">
+          <div class="ds-field"><label>115 挂载目录名</label><input class="ds-input" id="dsDirMount" value="${esc(mount)}" placeholder="MetaStream" ${tf}><div class="ds-hint">位于网盘根目录下，例如 /MetaStream</div></div>
+          <div class="ds-field"><label>分类模式</label><select class="ds-input" id="dsDirMode" ${tf}><option value="moviepilot" ${mode === 'moviepilot' ? 'selected' : ''}>MoviePilot 分类（推荐）</option><option value="flat" ${mode === 'flat' ? 'selected' : ''}>平铺（仅挂载目录）</option></select></div>
+        </div>
+        <div class="ds-actions"><button class="ds-btn primary" id="dsDirSave" ${tf}>${ic('check')} 保存目录设置</button><button class="ds-btn" id="dsOrganizeStrm" ${tf}>${ic('refresh')} 整理现有 STRM</button></div>
+        <div id="dsDirResult" style="margin-top:8px"></div>
+        <hr class="ds-hr">
+        <div class="ds-note">电影：动画电影 / 华语电影 / 外语电影<br>剧集：国漫 / 日番 / 纪录片 / 儿童 / 综艺 / 国产剧 / 欧美剧 / 日韩剧 / 未分类<br>STRM 输出目录：<code>${esc(pl.strmDir || './data/strm')}</code>（剧集写入 Season XX 子目录；在「播放与硬件加速」中修改 STRM 目录）</div>
+      </div>`;
+    }
+
+    function aboutShellHTML() {
+      return `<div id="dsAboutBody"><div class="ds-card"><div class="ds-note">正在加载版本与数据库信息…</div></div></div>`;
+    }
+
+    async function loadAboutShared() {
+      const box = view.querySelector('#dsAboutBody');
+      if (!box) return;
+      try {
+        const a = await api('/api/about');
+        const d = a.database || {};
+        const item = (k, v) => `<div style="display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid rgba(128,128,128,.14);font-size:13px"><span style="color:var(--muted,#888);flex:none">${k}</span><span style="text-align:right;word-break:break-all">${v}</span></div>`;
+        box.innerHTML = `<div class="ds-card">
+          <div class="ds-card-head"><div class="ds-card-ico">${ic('info')}</div><div><h3>MetaStream <span class="ds-badge ok">v${esc(a.version || '')}</span></h3><p>115 网盘 302 影视中心 · MoviePilot 分类 · SQLite 数据库</p></div></div>
+          ${item('软件版本', '<b>v' + esc(a.version || '') + '</b>')}
+          ${item('运行环境', esc((a.goVersion || '') + ' · ' + (a.platform || '')))}
+          ${item('数据库引擎', esc(d.engine || 'SQLite') + ' · ' + esc(d.journalMode || 'WAL'))}
+          ${item('数据库文件', '<code style="font-size:11px">' + esc(d.path || '') + '</code> · ' + fmtSize(d.sizeBytes || 0))}
+          ${item('数据规模', (d.libraryCount || 0) + ' 部影片 · ' + (d.transferCount || 0) + ' 条转存记录')}
+          ${item('网盘挂载目录', '/' + esc(a.mount || 'MetaStream') + (a.categoryMode === 'flat' ? '（平铺）' : '（分类）'))}
+          ${item('STRM 目录', '<code style="font-size:11px">' + esc(a.strmDir || '') + '</code>')}
+          <div class="ds-actions" style="margin-top:12px"><a class="ds-btn primary" href="${esc(a.repo || '#')}" target="_blank" rel="noreferrer">${ic('link')} GitHub 项目主页</a><button class="ds-btn" id="dsAboutRefresh" ${tf}>${ic('refresh')} 刷新</button></div>
+        </div>`;
+      } catch (e) {
+        box.innerHTML = `<div class="ds-card"><div class="ds-note">加载失败：${esc(e.message)}</div></div>`;
+      }
     }
 
     function pwInput(id, ph, ac) {
@@ -1189,6 +1246,8 @@
       if (k === 'tmdb') return '#dsTmSave';
       if (k === 'play') return '#dsPlSave';
       if (k === 'security') return '#dsPwSave';
+      if (k === 'dirs') return '#dsDirSave';
+      if (k === 'about') return '#dsAboutRefresh';
       return '';
     }
     function repaintPane(k, sel) {
@@ -1196,6 +1255,7 @@
       if (!el) return;
       el.innerHTML = paneHTML(k);
       painted[k] = true;
+      if (k === 'about') loadAboutShared();
       if (dev.kind === 'tv') dev.pageRefresh(sel || paneSelector(k));
     }
     function paintPane(k) {
@@ -1203,6 +1263,7 @@
       if (!el) return;
       el.innerHTML = paneHTML(k);
       painted[k] = true;
+      if (k === 'about') loadAboutShared();
     }
 
     view.innerHTML = pageShell(dev, 'settings', `<div class="ds-setwrap">
@@ -1314,6 +1375,7 @@
       const body = {
         encoder: val('dsPlEncoder') || 'auto', quality: val('dsPlQuality') || '1080',
         strmDir: val('dsPlStrm'), cacheDir: val('dsPlCache'), publicUrl: val('dsPlPublic'),
+        directFallback: !!(view.querySelector('#dsPlDirectFallback') && view.querySelector('#dsPlDirectFallback').checked),
       };
       await api('/api/settings/play', { method: 'POST', body });
       const skEl = view.querySelector('#dsPlSubKey');
@@ -1488,6 +1550,33 @@
       }
       const hwBtn = e.target.closest('#dsHwRefresh');
       if (hwBtn) { await refreshHW(hwBtn); return; }
+      /* ----- 目录与关于 ----- */
+      const dsDirBtn = e.target.closest('#dsDirSave');
+      if (dsDirBtn) {
+        dsDirBtn.disabled = true;
+        try {
+          await api('/api/settings/library', { method: 'POST', body: { mount: val('dsDirMount'), categoryMode: val('dsDirMode') || 'moviepilot' } });
+          await sh().refreshBoot();
+          const resBox = view.querySelector('#dsDirResult');
+          if (resBox) resBox.innerHTML = `<span class="ds-test ok">已保存：/${esc((sh().boot && sh().boot.mount) || 'MetaStream')}</span>`;
+          toast('目录设置已保存', 'ok', 2400);
+        } catch (err) { toast(err.message || '保存失败', 'err'); }
+        dsDirBtn.disabled = false;
+        return;
+      }
+      const dsOrgBtn = e.target.closest('#dsOrganizeStrm');
+      if (dsOrgBtn) {
+        dsOrgBtn.disabled = true;
+        try {
+          const res = await api('/api/library/organize-strm', { method: 'POST', body: {} });
+          const resBox = view.querySelector('#dsDirResult');
+          if (resBox) resBox.innerHTML = `<span class="ds-test ok">已整理 ${res.updated} 条 STRM</span>`;
+          toast('STRM 已按分类目录整理完成', 'ok', 3000);
+        } catch (err) { toast(err.message || '整理失败', 'err'); }
+        dsOrgBtn.disabled = false;
+        return;
+      }
+      if (e.target.closest('#dsAboutRefresh')) { loadAboutShared(); return; }
       /* ----- 安全 ----- */
       const pwSave = e.target.closest('#dsPwSave');
       if (pwSave) {

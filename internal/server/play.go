@@ -56,20 +56,66 @@ func (s *Server) findItem(id string) (*store.LibItem, store.Config) {
 	return nil, snap.Config
 }
 
-// downURL resolves (and caches) the 115 CDN URL for an item.
+// downURL resolves (and caches) a 115 CDN URL for server-side use (ffprobe /
+// ffmpeg / proxy), signed with the fixed server-side playUA.
 func (s *Server) downURL(ctx context.Context, cfg store.Config, item *store.LibItem) (string, error) {
+	return s.downURLForUA(ctx, cfg, item, playUA, false)
+}
+
+// downURLForUA resolves a 115 CDN URL signed for the given client User-Agent.
+// 115 CDN returns 403 when the media request's User-Agent differs from the UA
+// used at downurl time, so each browser/player UA gets its own cache bucket.
+func (s *Server) downURLForUA(ctx context.Context, cfg store.Config, item *store.LibItem, userAgent string, fresh bool) (string, error) {
 	if item.PickCode == "" {
 		return "", errors.New("该文件缺少 pickcode，无法获取 115 下载地址")
 	}
-	now := time.Now()
-	s.downMu.Lock()
-	if e, ok := s.downs[item.ID]; ok && now.Before(e.expiresAt) && e.url != "" {
-		s.downMu.Unlock()
-		return e.url, nil
+	userAgent = strings.TrimSpace(userAgent)
+	if userAgent == "" {
+		userAgent = playUA
 	}
+	cached := func() string {
+		s.downMu.Lock()
+		defer s.downMu.Unlock()
+		if byUA := s.downs[item.ID]; byUA != nil {
+			if e, ok := byUA[userAgent]; ok && time.Now().Before(e.expiresAt) && e.url != "" {
+				return e.url
+			}
+		}
+		return ""
+	}
+	if !fresh {
+		if u := cached(); u != "" {
+			return u, nil
+		}
+	}
+
+	// Serialize downurl requests with a small gap: concurrent downurl calls for
+	// the same pickcode (e.g. browser /direct racing background ffprobe) can make
+	// 115 issue an immediately-403 token on one branch.
+	s.downFetchMu.Lock()
+	defer s.downFetchMu.Unlock()
+	if !fresh {
+		if u := cached(); u != "" {
+			return u, nil
+		}
+	}
+	s.downMu.Lock()
+	wait := 600*time.Millisecond - time.Since(s.lastDownFetch)
 	s.downMu.Unlock()
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		}
+	}
 	client := pan115.New(cfg.Pan115.Cookie)
-	info, err := client.DownURL(ctx, item.PickCode)
+	info, err := client.DownURLWithUA(ctx, item.PickCode, userAgent)
+	s.downMu.Lock()
+	s.lastDownFetch = time.Now()
+	s.downMu.Unlock()
 	if err != nil {
 		return "", err
 	}
@@ -77,7 +123,10 @@ func (s *Server) downURL(ctx context.Context, cfg store.Config, item *store.LibI
 		return "", errors.New("115 未返回下载地址")
 	}
 	s.downMu.Lock()
-	s.downs[item.ID] = &downEntry{url: info.URL, expiresAt: now.Add(6 * time.Minute)}
+	if s.downs[item.ID] == nil {
+		s.downs[item.ID] = map[string]*downEntry{}
+	}
+	s.downs[item.ID][userAgent] = &downEntry{url: info.URL, expiresAt: time.Now().Add(5 * time.Minute)}
 	s.downMu.Unlock()
 	return info.URL, nil
 }
@@ -193,6 +242,9 @@ func (s *Server) startBackgroundProbe(item *store.LibItem, cfg store.Config) {
 		return
 	}
 	go func(it store.LibItem, c store.Config) {
+		// Let the player's initial 302 /direct request win the first downurl slot;
+		// background probing competes for neither CDN tokens nor downurl rate limits.
+		time.Sleep(5 * time.Second)
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		// Backfill missing poster / promotional backdrop for older library items
@@ -281,15 +333,21 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	enc := media.ResolveEncoder(cfg.Play.HWCache, cfg.Play.Encoder)
 	iso := media.IsISO(item.FileName)
+	directPath := "/api/play/" + id + "/direct"
+	externalDirectURL := baseURL(r, cfg) + directPath
+	if cfg.Auth.Secret != "" {
+		externalDirectURL += "?key=" + cfg.Auth.Secret
+	}
 	resp := map[string]any{
 		"id": id, "title": item.Title, "fileName": item.FileName, "mediaType": item.MediaType,
 		"season": item.Season, "episode": item.Episode, "size": item.Size,
 		"poster": s.proxyImg(item.Poster), "backdrop": s.proxyImg(item.Backdrop),
-		"mode": media.ModeDirect, "reason": "优先尝试浏览器原生直连播放（302 跳转 115 CDN）；不支持时自动降级",
-		"fallbackMode": media.ModeRemux,
+		"mode": media.ModeDirect, "reason": "优先 302 原画直连（视频流直接由 115 CDN 发给播放器，不经过服务器上传带宽）",
+		"fallbackMode": media.ModeRemux, "compatMode": media.ModeRemux,
+		"autoFallback": cfg.Play.DirectFallback,
 		"encoder":      enc, "encoderLabel": media.EncoderLabel(enc), "quality": cfg.Play.Quality,
 		"iso": iso, "duration": item.Duration, "position": item.PlayPos,
-		"directUrl": "/api/play/" + id + "/direct", "streamUrl": "/api/play/" + id + "/stream",
+		"directUrl": directPath, "externalDirectUrl": externalDirectURL, "streamUrl": "/api/play/" + id + "/stream",
 		"proxyUrl": "/api/play/" + id + "/proxy", "strm": item.STRMPath,
 	}
 	if eps, prevID, nextID, idx := s.seriesFor(item); len(eps) > 0 {
@@ -312,23 +370,20 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 		st := s.isoState(item, cfg)
 		resp["isoState"] = st
 	} else {
-		// 原画直通优先（参考飞牛影视）：能直连就直连，不能直连就无损转封装，
-		// 不重新编码；前端播放失败时才自动回退到 GPU 色调映射转码。
-		// 只用已缓存的探测结果，不在请求路径里等远端 ffprobe；没有探测过
-		// 的文件放到后台探测，拿到时长后前端会回查更新进度条。
+		// 非 ISO 一律先尝试 302 原画直连：115 本身支持 302 播放，不能因为是
+		// MKV 或 HEVC/TrueHD 就提前在服务端换成 remux/transcode 偷跑 NAS 上行带宽。
+		// 探测结果只用于时长、音轨列表与兜底策略提示（compatMode），不阻止 302 起播。
 		e := s.cachedProbe(item)
 		if e != nil && e.probe != nil {
-			mode, reason := media.DecideMode(e.probe, item.FileName)
-			resp["mode"] = mode
-			resp["reason"] = reason
-			if mode == media.ModeDirect {
-				resp["fallbackMode"] = media.ModeRemux
-			} else {
+			compatMode, _ := media.DecideMode(e.probe, item.FileName)
+			resp["compatMode"] = compatMode
+			if compatMode != media.ModeDirect {
 				resp["fallbackMode"] = media.ModeTranscode
 			}
 			if hdr := media.HDRDescription(e.probe); hdr != "" {
 				resp["hdr"] = hdr
-				resp["toneMap"] = true // 仅用于界面提示；浏览器播不了原画时才真正转码
+				resp["toneMap"] = true // 仅用于界面提示；仅在用户开启「转码正色」时跳过直通
+				resp["reason"] = hdr + " 302 原画直连优先（不经过服务器流量）"
 			}
 			resp["probe"] = e.probe
 			if e.probe.Duration > 0 {
@@ -340,15 +395,6 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if strings.TrimSpace(cfg.Pan115.Cookie) != "" {
 			resp["durationPending"] = true
-			// 还没探测过：mp4/mov 先试浏览器直连，其他容器（mkv/ts/avi…）
-			// 浏览器基本播不了，直接走无损转封装，省掉一次失败重试。
-			switch media.ContainerExt(item.FileName) {
-			case "mp4", "m4v", "mov":
-			default:
-				resp["mode"] = media.ModeRemux
-				resp["reason"] = "无损转封装起播（不重新编码）；浏览器若无法解码将自动切换 GPU 色调映射转码"
-				resp["fallbackMode"] = media.ModeTranscode
-			}
 		}
 		s.startBackgroundProbe(item, cfg)
 	}
@@ -369,12 +415,19 @@ func (s *Server) handlePlayDirect(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	u, err := s.downURL(ctx, cfg, item)
+	// 115 CDN 校验媒体请求 UA 必须与 downurl 取链 UA 完全一致：必须用当前
+	// 请求 302 接口的客户端 UA 取链，不能统一用 Windows Chrome UA（否则手机/TV 403）。
+	ua := strings.TrimSpace(r.UserAgent())
+	if ua == "" {
+		ua = playUA
+	}
+	u, err := s.downURLForUA(ctx, cfg, item, ua, r.URL.Query().Get("fresh") == "1")
 	if err != nil {
 		writeErr(w, 502, "获取 115 直链失败："+err.Error())
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	http.Redirect(w, r, u, http.StatusFound)
 }
 
@@ -675,6 +728,9 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 		Probe: probe, Encoder: enc, Quality: quality, ISO: iso, HwDecode: true,
 		AudioIndex: aidx,
 	}
+	if cfg.Play.HWCache != nil {
+		base.QSVDevice = cfg.Play.HWCache.QSVDevice
+	}
 	// attemptsForAudio builds an ordered fallback list for one audio track:
 	// lossless remux first, then libplacebo GPU tone-map transcode, then CPU
 	// zscale tone-map (for ffmpeg builds without libplacebo/Vulkan), then
@@ -687,7 +743,7 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 		var out []media.StreamOptions
 		seen := map[string]bool{}
 		add := func(s media.StreamOptions) {
-			k := fmt.Sprintf("%s|%s|%s|%t|%d", s.Mode, s.Encoder, s.ToneMapEngine, s.HwDecode, s.AudioIndex)
+			k := fmt.Sprintf("%s|%s|%s|%t|%d|%s", s.Mode, s.Encoder, s.ToneMapEngine, s.HwDecode, s.AudioIndex, s.QSVDevice)
 			if !seen[k] {
 				seen[k] = true
 				out = append(out, s)
@@ -698,6 +754,11 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 			tr := b
 			tr.Mode = media.ModeTranscode
 			add(tr)
+			if b.QSVDevice != "" {
+				plain := tr
+				plain.QSVDevice = ""
+				add(plain)
+			}
 			if hasToneMap {
 				zt := tr
 				zt.ToneMapEngine = "zscale"
@@ -716,6 +777,11 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			add(b)
+			if b.QSVDevice != "" {
+				plain := b
+				plain.QSVDevice = ""
+				add(plain)
+			}
 			if hasToneMap {
 				legacy := b
 				legacy.ToneMapEngine = "zscale"

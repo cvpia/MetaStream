@@ -238,7 +238,11 @@ public class MainActivity extends Activity {
         if (url == null) return false;
         if (url.startsWith("http://") || url.startsWith("https://")) return false;
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            if (url.startsWith("intent://") || url.startsWith("intent:")) {
+                startActivity(Intent.parseUri(url, Intent.URI_INTENT_SCHEME));
+            } else {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            }
         } catch (Exception ignored) {
         }
         return true;

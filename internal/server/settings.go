@@ -32,6 +32,8 @@ type bootstrapResp struct {
 		Cookie    string            `json:"cookie"`
 	} `json:"pan115"`
 	Play         store.Play     `json:"play"`
+	Mount        string         `json:"mount"`
+	CategoryMode string         `json:"categoryMode"`
 	HW           *store.HWCache `json:"hw"`
 	LibraryCount int            `json:"libraryCount"`
 }
@@ -41,6 +43,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	cfg := snap.Config
 	resp := bootstrapResp{
 		Version: Version, UI: cfg.UI, TMDB: cfg.TMDB, Play: cfg.Play, HW: cfg.Play.HWCache,
+		Mount: cfg.Mount, CategoryMode: cfg.CategoryMode,
 		LibraryCount: len(snap.Library),
 	}
 	resp.JYing.BaseURL = cfg.JYing.BaseURL
@@ -171,13 +174,14 @@ func (s *Server) handleSaveJYing(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSavePlay(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		FFmpeg    string `json:"ffmpeg"`
-		FFprobe   string `json:"ffprobe"`
-		Encoder   string `json:"encoder"`
-		Quality   string `json:"quality"`
-		STRMDir   string `json:"strmDir"`
-		CacheDir  string `json:"cacheDir"`
-		PublicURL string `json:"publicUrl"`
+		FFmpeg         string `json:"ffmpeg"`
+		FFprobe        string `json:"ffprobe"`
+		Encoder        string `json:"encoder"`
+		Quality        string `json:"quality"`
+		STRMDir        string `json:"strmDir"`
+		CacheDir       string `json:"cacheDir"`
+		PublicURL      string `json:"publicUrl"`
+		DirectFallback bool   `json:"directFallback"`
 	}
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
@@ -214,6 +218,7 @@ func (s *Server) handleSavePlay(w http.ResponseWriter, r *http.Request) {
 			p.CacheDir = v
 		}
 		p.PublicURL = strings.TrimRight(strings.TrimSpace(in.PublicURL), "/")
+		p.DirectFallback = in.DirectFallback
 		// force re-detection on next request
 		p.HWCache = nil
 	})
@@ -307,7 +312,7 @@ func (s *Server) ensureHW(force bool) *store.HWCache {
 		// A failed probe (e.g. transient environment issue) must not stick for 12h.
 		ttl = 30 * time.Second
 	}
-	if !force && cfg.Play.HWCache != nil && cfg.Play.HWCache.FFmpegPath == ff && time.Since(cfg.Play.HWCache.CheckedAt) < ttl {
+	if !force && cfg.Play.HWCache != nil && cfg.Play.HWCache.Platform != "" && cfg.Play.HWCache.FFmpegPath == ff && time.Since(cfg.Play.HWCache.CheckedAt) < ttl {
 		return cfg.Play.HWCache
 	}
 	hw := media.Detect(context.Background(), ff)
@@ -328,7 +333,7 @@ func (s *Server) ensureHW(force bool) *store.HWCache {
 
 func (s *Server) handleHW(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfg()
-	if cfg.Play.HWCache != nil && cfg.Play.HWCache.FFmpegPath == resolveFFmpegCfg(cfg) {
+	if cfg.Play.HWCache != nil && cfg.Play.HWCache.Platform != "" && cfg.Play.HWCache.FFmpegPath == resolveFFmpegCfg(cfg) {
 		if cfg.Play.HWCache.FFmpegOK || time.Since(cfg.Play.HWCache.CheckedAt) < 30*time.Second {
 			writeJSON(w, 200, cfg.Play.HWCache)
 			return

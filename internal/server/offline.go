@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"meta/internal/pan115"
+	"meta/internal/store"
 )
 
 var reMagnetHash = regexp.MustCompile(`(?i)btih:([a-z0-9]{32,40})`)
@@ -89,11 +90,13 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 
-	_, folderName, targetCID, title, err := s.prepareTargetFolder(ctx, client, cfg, in.Title, "")
+	s.enrichTransferForCategory(ctx, &in.transferReq)
+	tf, err := s.prepareTargetFolder(ctx, client, cfg, in.transferReq, "")
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
+	targetCID, title := tf.TargetCID, tf.Title
 	retHash, err := client.AddOfflineURL(ctx, magnet, targetCID)
 	if err != nil {
 		writeErr(w, 502, err.Error())
@@ -102,6 +105,13 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 	if infoHash == "" {
 		infoHash = strings.ToLower(retHash)
 	}
+
+	rec := &store.TransferRecord{
+		Kind: "offline", Title: title, MediaType: in.MediaType, TMDBID: in.TMDBID,
+		Category: tf.Category, PanPath: tf.PanPath, StrmDir: cfg.Play.STRMDir,
+		Source: infoHash, ResourceID: in.ResourceID, Status: "downloading",
+	}
+	_ = s.st.RecordTransfer(rec)
 
 	// Poll briefly for popular magnets that 115 caches instantly ("秒下").
 	// Never import while the cloud-download task is still transferring.
@@ -121,11 +131,13 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 		}
 		videos, verr := s.recursiveVideos(ctx, client, targetCID, 4)
 		if taskDone && verr == nil && len(videos) > 0 {
-			items, ierr := s.importTargetFolder(ctx, client, r, targetCID, title, in.transferReq)
+			items, ierr := s.importTargetFolder(ctx, client, r, tf, in.transferReq)
 			if ierr == nil {
+				rec.Status, rec.ItemCount = "completed", len(items)
+				_ = s.st.RecordTransfer(rec)
 				writeJSON(w, 200, map[string]any{
-					"ok": true, "completed": true, "folder": folderName,
-					"targetCid": targetCID, "items": items, "count": len(items),
+					"ok": true, "completed": true, "folder": tf.RelDir, "panPath": tf.PanPath, "category": tf.Category,
+					"mount": mountDirName(cfg.Mount), "targetCid": targetCID, "items": items, "count": len(items),
 				})
 				return
 			}
@@ -149,11 +161,12 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 	}
 	s.offlineMu.Unlock()
 	if !running {
-		go s.watchOfflineDownload(targetCID, title, infoHash, in.transferReq, r2)
+		go s.watchOfflineDownload(tf, title, infoHash, in.transferReq, r2, rec)
 	}
 
 	writeJSON(w, 200, map[string]any{
-		"ok": true, "completed": false, "folder": folderName, "targetCid": targetCID,
+		"ok": true, "completed": false, "folder": tf.RelDir, "panPath": tf.PanPath, "category": tf.Category,
+		"mount": mountDirName(cfg.Mount), "targetCid": targetCID,
 		"infoHash": infoHash, "watching": true,
 		"message": "已推送到 115 云下载，正在离线下载；下载完成后会自动同步到影视库（可在 115 云下载查看进度）",
 		"startedAt": func() time.Time {
@@ -165,7 +178,8 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) watchOfflineDownload(targetCID, title, infoHash string, in transferReq, r *http.Request) {
+func (s *Server) watchOfflineDownload(tf *targetFolderResult, title, infoHash string, in transferReq, r *http.Request, rec *store.TransferRecord) {
+	targetCID := tf.TargetCID
 	defer func() {
 		s.offlineMu.Lock()
 		delete(s.offlineJobs, targetCID)
@@ -187,6 +201,8 @@ func (s *Server) watchOfflineDownload(targetCID, title, infoHash string, in tran
 				if t := findOfflineTask(tasks, infoHash); t != nil {
 					if t.Failed() {
 						cancel()
+						rec.Status, rec.Message = "failed", "115 云下载任务失败（可能被屏蔽或无效）"
+						_ = s.st.RecordTransfer(rec)
 						log.Printf("[offline] task failed for %s (hash %s)", title, infoHash)
 						return
 					}
@@ -198,12 +214,17 @@ func (s *Server) watchOfflineDownload(targetCID, title, infoHash string, in tran
 		cancel()
 		if taskDone && err == nil && len(videos) > 0 {
 			ictx, icancel := context.WithTimeout(context.Background(), 120*time.Second)
-			items, ierr := s.importTargetFolder(ictx, client, r, targetCID, title, in)
+			items, ierr := s.importTargetFolder(ictx, client, r, tf, in)
 			icancel()
 			if ierr == nil {
+				rec.Status, rec.ItemCount = "completed", len(items)
+				rec.Message = ""
+				_ = s.st.RecordTransfer(rec)
 				log.Printf("[offline] imported %d videos from cloud download into library: %s", len(items), title)
 				return
 			}
 		}
 	}
+	rec.Message = "已超过 20 分钟后台监听窗口，任务仍在下载；完成后可在影视库「补生成 STRM」"
+	_ = s.st.RecordTransfer(rec)
 }

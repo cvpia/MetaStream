@@ -2,6 +2,7 @@ package media
 
 import (
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -75,6 +76,7 @@ type StreamOptions struct {
 	HwDecode   bool
 	AudioIndex int      // selected audio stream index (0-based)
 	PreInput   []string // extra input options placed right before -i (e.g. -f dvdvideo)
+	QSVDevice  string   // Linux render node (e.g. /dev/dri/renderD128) for explicit VAAPI->QSV hwupload pipeline
 	// ToneMapEngine selects the HDR→SDR filter chain: "" / "libplacebo" uses
 	// GPU Vulkan tone mapping (handles Dolby Vision incl. Profile 5, fast),
 	// "zscale" keeps the legacy CPU zscale+tonemap chain as a fallback.
@@ -88,6 +90,9 @@ func hwDecodeName(encoder string) string {
 	case "qsv":
 		return "qsv"
 	case "amf":
+		if runtime.GOOS != "windows" {
+			return "vaapi"
+		}
 		return "d3d11va"
 	case "videotoolbox":
 		return "videotoolbox"
@@ -117,11 +122,25 @@ func BuildStreamArgs(o StreamOptions) []string {
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
 	toneMap := o.Mode == ModeTranscode && o.Probe != nil && NeedsToneMap(o.Probe)
 	usePlacebo := toneMap && o.ToneMapEngine != "zscale"
+	// linuxQSVUpload is the verified VAAPI->QSV pipeline for Linux builds whose
+	// QSV session cannot auto-init from software frames. It decodes on CPU,
+	// runs CPU filters (scale / zscale), then uploads to a QSV hw device ctx.
+	// libplacebo uses its own Vulkan device so it is left to the default path
+	// (and falls back to zscale on failure, which lands here).
+	linuxQSVUpload := o.Mode == ModeTranscode && o.Encoder == "qsv" &&
+		strings.HasPrefix(o.QSVDevice, "/dev/dri/") && !usePlacebo
+	if linuxQSVUpload {
+		args = append(args,
+			"-init_hw_device", "vaapi=qsvva:"+o.QSVDevice,
+			"-init_hw_device", "qsv=qsvs@qsvva",
+			"-filter_hw_device", "qsvs",
+		)
+	}
 	// When seeking into a remote stream (-ss > 0) or using the CPU zscale
 	// tone-map chain, hardware decode often fails on mid-GOP parameter sets,
 	// so use software decode there. GPU tone mapping (libplacebo) decodes
 	// frames on the GPU and downloads them, which is fast and safe for seeks.
-	if o.Mode == ModeTranscode && o.HwDecode && !o.ISO && o.Encoder != "software" {
+	if o.Mode == ModeTranscode && o.HwDecode && !o.ISO && o.Encoder != "software" && !linuxQSVUpload {
 		if usePlacebo || (!toneMap && o.Start <= 0.05) {
 			if dec := hwDecodeName(o.Encoder); dec != "" {
 				args = append(args, "-hwaccel", dec)
@@ -214,6 +233,9 @@ func BuildStreamArgs(o StreamOptions) []string {
 			} else if o.Probe.Video.Width > 3840 || o.Probe.Video.Height > 2160 {
 				vf = append(vf, "scale=-2:2160")
 			}
+		}
+		if linuxQSVUpload {
+			vf = append(vf, "format=nv12", "hwupload")
 		}
 		if len(vf) > 0 {
 			args = append(args, "-vf", strings.Join(vf, ","))

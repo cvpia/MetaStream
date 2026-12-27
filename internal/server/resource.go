@@ -140,27 +140,30 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 // ---------- Transfer ----------
 
 type transferReq struct {
-	ShareLink    string   `json:"shareLink"`
-	ReceiveCode  string   `json:"receiveCode"`
-	Title        string   `json:"title"`
-	Poster       string   `json:"poster"`
-	Backdrop     string   `json:"backdrop"`
-	MediaType    string   `json:"mediaType"`
-	TMDBID       int      `json:"tmdbId"`
-	Season       int      `json:"season"`
-	Episode      int      `json:"episode"`
-	ResourceID   int      `json:"resourceId"`
-	ResourceDesc string   `json:"resourceDesc"`
-	Original     string   `json:"originalTitle"`
-	Overview     string   `json:"overview"`
-	Year         int      `json:"year"`
-	ReleaseDate  string   `json:"releaseDate"`
-	Runtime      int      `json:"runtime"`
-	Genres       []string `json:"genres"`
-	Countries    []string `json:"countries"`
-	Vote         float64  `json:"vote"`
-	VoteCount    int      `json:"voteCount"`
-	Popularity   float64  `json:"popularity"`
+	ShareLink        string   `json:"shareLink"`
+	ReceiveCode      string   `json:"receiveCode"`
+	Title            string   `json:"title"`
+	Poster           string   `json:"poster"`
+	Backdrop         string   `json:"backdrop"`
+	MediaType        string   `json:"mediaType"`
+	TMDBID           int      `json:"tmdbId"`
+	Season           int      `json:"season"`
+	Episode          int      `json:"episode"`
+	ResourceID       int      `json:"resourceId"`
+	ResourceDesc     string   `json:"resourceDesc"`
+	Original         string   `json:"originalTitle"`
+	Overview         string   `json:"overview"`
+	Year             int      `json:"year"`
+	ReleaseDate      string   `json:"releaseDate"`
+	Runtime          int      `json:"runtime"`
+	Genres           []string `json:"genres"`
+	Countries        []string `json:"countries"`
+	Vote             float64  `json:"vote"`
+	VoteCount        int      `json:"voteCount"`
+	Popularity       float64  `json:"popularity"`
+	GenreIDs         []int    `json:"genreIds"`
+	OriginCountry    []string `json:"originCountry"`
+	OriginalLanguage string   `json:"originalLanguage"`
 }
 
 var (
@@ -227,38 +230,6 @@ func baseURL(r *http.Request, cfg store.Config) string {
 		host = h
 	}
 	return scheme + "://" + host
-}
-
-// writeSTRM writes a .strm file pointing at the 302 redirect endpoint.
-func (s *Server) writeSTRM(r *http.Request, cfg store.Config, it *store.LibItem) string {
-	dir := strings.TrimSpace(cfg.Play.STRMDir)
-	if dir == "" {
-		return ""
-	}
-	root, err := filepath.Abs(dir)
-	if err != nil {
-		root = dir
-	}
-	folder := sanitizeName(it.Title)
-	base := strings.TrimSuffix(it.FileName, filepath.Ext(it.FileName))
-	ext := filepath.Ext(it.FileName)
-	if ext != "" && it.MediaType == "tv" {
-		// keep episode suffix for Emby/Jellyfin ordering
-		_ = ext
-	}
-	full := filepath.Join(root, folder, sanitizeName(base)+".strm")
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return ""
-	}
-	content := strings.TrimRight(baseURL(r, cfg), "/") + "/api/play/" + it.ID + "/direct"
-	if cfg.Auth.Secret != "" {
-		content += "?key=" + cfg.Auth.Secret
-	}
-	content += "\n"
-	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-		return ""
-	}
-	return full
 }
 
 func (s *Server) recursiveVideos(ctx context.Context, c *pan115.Client, cid string, depth int) ([]pan115.FileEntry, error) {
@@ -356,63 +327,49 @@ func (s *Server) runTransfer(w http.ResponseWriter, r *http.Request, in transfer
 		return
 	}
 
-	mountCID, folderName, targetCID, title, err := s.prepareTargetFolder(ctx, client, cfg, in.Title, snap.ShareTitle)
+	s.enrichTransferForCategory(ctx, &in)
+	tf, err := s.prepareTargetFolder(ctx, client, cfg, in, snap.ShareTitle)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	_ = mountCID
+	rec := &store.TransferRecord{
+		Kind: "share", Title: tf.Title, MediaType: in.MediaType, TMDBID: in.TMDBID,
+		Category: tf.Category, PanPath: tf.PanPath, StrmDir: cfg.Play.STRMDir,
+		Source: in.ShareLink, ResourceID: in.ResourceID, Status: "downloading",
+	}
+	_ = s.st.RecordTransfer(rec)
 
-	if err := client.ShareReceive(ctx, shareCode, pwd, fileIDs, targetCID); err != nil {
+	if err := client.ShareReceive(ctx, shareCode, pwd, fileIDs, tf.TargetCID); err != nil {
+		rec.Status = "failed"
+		rec.Message = err.Error()
+		_ = s.st.RecordTransfer(rec)
 		writeErr(w, 502, "115 转存失败："+err.Error())
 		return
 	}
 
-	items, err := s.importTargetFolder(ctx, client, r, targetCID, title, in)
+	items, err := s.importTargetFolder(ctx, client, r, tf, in)
 	if err != nil {
+		rec.Status = "failed"
+		rec.Message = err.Error()
+		_ = s.st.RecordTransfer(rec)
 		writeErr(w, 502, err.Error())
 		return
 	}
+	rec.Status = "completed"
+	rec.ItemCount = len(items)
+	_ = s.st.RecordTransfer(rec)
 	writeJSON(w, 200, map[string]any{
-		"ok": true, "folder": folderName, "shareTitle": snap.ShareTitle,
-		"targetCid": targetCID, "items": items, "count": len(items),
+		"ok": true, "folder": tf.RelDir, "panPath": tf.PanPath, "category": tf.Category,
+		"mount": mountDirName(cfg.Mount), "shareTitle": snap.ShareTitle,
+		"targetCid": tf.TargetCID, "items": items, "count": len(items),
 	})
-}
-
-// prepareTargetFolder creates/reuses <mount>/<title> inside the user's 115 pan.
-func (s *Server) prepareTargetFolder(ctx context.Context, client *pan115.Client, cfg store.Config, titleIn, fallbackTitle string) (mountCID, folderName, targetCID, title string, err error) {
-	mountCID = cfg.MountCID
-	if mountCID == "" {
-		mountCID, err = client.EnsureFolder(ctx, "0", cfg.Mount)
-		if err != nil {
-			err = fmt.Errorf("创建 115 转存目录失败：%w", err)
-			return
-		}
-		_ = s.st.Update(func(d *store.Data) { d.Config.MountCID = mountCID })
-	}
-	title = strings.TrimSpace(titleIn)
-	if title == "" {
-		title = strings.TrimSpace(fallbackTitle)
-	}
-	folderName = sanitizeName(title)
-	targetCID, err = client.EnsureFolder(ctx, mountCID, folderName)
-	if err != nil {
-		// mount folder may have been deleted on 115 side: recreate once
-		mountCID, err2 := client.EnsureFolder(ctx, "0", cfg.Mount)
-		if err2 == nil {
-			_ = s.st.Update(func(d *store.Data) { d.Config.MountCID = mountCID })
-			targetCID, err = client.EnsureFolder(ctx, mountCID, folderName)
-		}
-		if err != nil {
-			err = fmt.Errorf("创建 115 目标目录失败：%w", err)
-		}
-	}
-	return
 }
 
 // importTargetFolder waits for videos to appear in targetCID, builds library
 // entries, writes .strm files and upserts them into the local library.
-func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, r *http.Request, targetCID, title string, in transferReq) ([]store.LibItem, error) {
+func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, r *http.Request, tf *targetFolderResult, in transferReq) ([]store.LibItem, error) {
+	targetCID, title := tf.TargetCID, tf.Title
 	cfg := s.cfg()
 	// Wait for the files to show up and stabilise: 115 receives large folders
 	// incrementally, so stopping at the first non-empty listing misses episodes.
@@ -460,12 +417,17 @@ func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, 
 			Title: title, MediaType: mediaType, TMDBID: in.TMDBID,
 			Season: in.Season, Episode: in.Episode, Poster: in.Poster, Backdrop: in.Backdrop,
 			ShareLink: in.ShareLink, ResourceID: in.ResourceID, SourceName: in.ResourceDesc,
-			CID: targetCID, AddedAt: now,
+			CID: targetCID, AddedAt: now, PanDir: tf.PanPath,
 			OriginalTitle: in.Original, Overview: in.Overview, ReleaseDate: in.ReleaseDate,
 			Year: in.Year, Runtime: in.Runtime, Genres: uniqueStrings(in.Genres),
 			Countries: uniqueStrings(in.Countries), Vote: in.Vote, VoteCount: in.VoteCount,
 			Popularity: in.Popularity, MetaAt: now,
+			GenreIDs: in.GenreIDs, OriginCountry: in.OriginCountry, OriginalLanguage: in.OriginalLanguage,
 		}
+		if it.Year == 0 && len(it.ReleaseDate) >= 4 {
+			it.Year, _ = strconv.Atoi(it.ReleaseDate[:4])
+		}
+		it.Category = itemCategory(it)
 		// force poster to the stable proxied form
 		if strings.HasPrefix(it.Poster, "http") {
 			it.Poster = s.proxyImg(it.Poster)
@@ -981,6 +943,7 @@ func (s *Server) handleLibraryDeleteBatch(w http.ResponseWriter, r *http.Request
 	for _, it := range targets {
 		if it.STRMPath != "" {
 			_ = os.Remove(it.STRMPath)
+			pruneEmptySTRMDirs(snap.Config.Play.STRMDir, filepath.Dir(it.STRMPath))
 		}
 		_ = s.st.RemoveItem(it.ID)
 		s.purgeItemCaches(it.ID)
@@ -999,6 +962,7 @@ func (s *Server) handleLibraryDelete(w http.ResponseWriter, r *http.Request) {
 	for _, it := range snap.Library {
 		if it.ID == id && it.STRMPath != "" {
 			_ = os.Remove(it.STRMPath)
+			pruneEmptySTRMDirs(snap.Config.Play.STRMDir, filepath.Dir(it.STRMPath))
 		}
 	}
 	if err := s.st.RemoveItem(id); err != nil {

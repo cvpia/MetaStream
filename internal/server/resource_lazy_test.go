@@ -23,6 +23,7 @@ func newTestServer(t *testing.T, jyURL string) *Server {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	_ = st.Update(func(d *store.Data) {
 		d.Config.JYing.BaseURL = jyURL
 		d.Config.JYing.Token = "tok-test"

@@ -147,6 +147,10 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 		Encoders:     map[string]bool{},
 		EncodersHEVC: map[string]bool{},
 		GPUs:         []store.GPU{},
+		Platform:     runtime.GOOS,
+	}
+	if runtime.GOOS == "linux" {
+		hw.DRINodes = driRenderNodes("/dev/dri")
 	}
 	if ffmpegPath == "" {
 		hw.Message = "未找到 ffmpeg，请安装后在设置中填写 ffmpeg 路径"
@@ -192,8 +196,29 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 
 	// functional tests
 	test := func(enc string) bool {
-		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=size=256x144:rate=5", "-t", "0.3", "-pix_fmt", "yuv420p", "-c:v", enc, "-f", "null", "-"}
+		pixFmt := "yuv420p"
+		if strings.HasSuffix(enc, "_qsv") {
+			// h264_qsv / hevc_qsv native software formats are nv12 (and qsv hw
+			// surfaces), never yuv420p — forcing yuv420p breaks the probe.
+			pixFmt = "nv12"
+		}
+		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=size=256x144:rate=5", "-t", "0.3", "-pix_fmt", pixFmt, "-c:v", enc, "-f", "null", "-"}
 		return runBounded(5*time.Second, ffmpegPath, args...)
+	}
+	// testQSVUpload verifies explicit VAAPI -> QSV device init with software
+	// decode + hwupload, which works reliably on Linux oneVPL builds where a
+	// bare MFXInit session fails to find the GPU.
+	testQSVUpload := func(node string) bool {
+		args := []string{
+			"-hide_banner", "-loglevel", "error", "-nostdin",
+			"-init_hw_device", "vaapi=qsvva:" + node,
+			"-init_hw_device", "qsv=qsvs@qsvva",
+			"-filter_hw_device", "qsvs",
+			"-f", "lavfi", "-i", "testsrc=size=256x144:rate=5",
+			"-t", "0.3", "-vf", "format=nv12,hwupload",
+			"-c:v", "h264_qsv", "-f", "null", "-",
+		}
+		return runBounded(6*time.Second, ffmpegPath, args...)
 	}
 	type cand struct{ key, enc, hevc string }
 	cands := []cand{
@@ -203,9 +228,23 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 		{"videotoolbox", "h264_videotoolbox", "hevc_videotoolbox"},
 	}
 	for _, c := range cands {
-		if hasEnc(c.enc) && test(c.enc) {
+		if !hasEnc(c.enc) {
+			continue
+		}
+		if test(c.enc) {
 			hw.Encoders[c.key] = true
 			hw.EncodersHEVC[c.key] = hasEnc(c.hevc)
+			continue
+		}
+		if c.key == "qsv" {
+			for _, node := range hw.DRINodes {
+				if testQSVUpload(node) {
+					hw.Encoders["qsv"] = true
+					hw.EncodersHEVC["qsv"] = hasEnc(c.hevc)
+					hw.QSVDevice = node
+					break
+				}
+			}
 		}
 	}
 	hw.Encoders["software"] = hasEnc("libx264") || hasEnc("h264")
@@ -247,6 +286,9 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 
 func detectGPUs() []store.GPU {
 	out := []store.GPU{}
+	if runtime.GOOS == "linux" {
+		return detectLinuxGPUs()
+	}
 	if runtime.GOOS != "windows" {
 		return out
 	}

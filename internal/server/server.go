@@ -15,9 +15,6 @@ import (
 	"meta/web"
 )
 
-// Version is the application version.
-const Version = "0.2.0"
-
 // Server wires all HTTP handlers.
 type Server struct {
 	st   *store.Store
@@ -25,15 +22,17 @@ type Server struct {
 	qrMu sync.Mutex
 	qr   map[string]*pan115.QRSession
 
-	probeMu   sync.Mutex
-	probes    map[string]*probeEntry
-	probing   map[string]chan struct{}
-	downMu    sync.Mutex
-	downs     map[string]*downEntry
-	hwMu      sync.Mutex
-	isoMu     sync.Mutex
-	isos      map[string]*isoJob
-	hwRunning bool
+	probeMu       sync.Mutex
+	probes        map[string]*probeEntry
+	probing       map[string]chan struct{}
+	downMu        sync.Mutex
+	downs         map[string]map[string]*downEntry // item ID -> client User-Agent -> cached URL
+	downFetchMu   sync.Mutex                       // serializes proapi downurl calls to avoid burst bad tokens
+	lastDownFetch time.Time
+	hwMu          sync.Mutex
+	isoMu         sync.Mutex
+	isos          map[string]*isoJob
+	hwRunning     bool
 
 	metaMu      sync.Mutex
 	metaRunning bool
@@ -75,7 +74,7 @@ func New(st *store.Store) *Server {
 		qr:           map[string]*pan115.QRSession{},
 		probes:       map[string]*probeEntry{},
 		probing:      map[string]chan struct{}{},
-		downs:        map[string]*downEntry{},
+		downs:        map[string]map[string]*downEntry{},
 		isos:         map[string]*isoJob{},
 		finds:        map[string]*findCacheEntry{},
 		resMeta:      map[int]*resCacheMeta{},
@@ -127,6 +126,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/settings/tmdb", s.handleSaveTMDB)
 	s.mux.HandleFunc("POST /api/settings/jying", s.handleSaveJYing)
 	s.mux.HandleFunc("POST /api/settings/play", s.handleSavePlay)
+	s.mux.HandleFunc("POST /api/settings/library", s.handleSaveLibraryConfig)
+	s.mux.HandleFunc("GET /api/about", s.handleAbout)
+	s.mux.HandleFunc("GET /api/transfers", s.handleTransfersList)
 	s.mux.HandleFunc("POST /api/settings/pan115", s.handleSavePanCookie)
 	s.mux.HandleFunc("POST /api/tmdb/ping", s.handleTMDBPing)
 	s.mux.HandleFunc("GET /api/hwaccel", s.handleHW)
@@ -159,6 +161,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/library/{id}", s.handleLibraryDelete)
 	s.mux.HandleFunc("POST /api/library/{id}/progress", s.handleProgress)
 	s.mux.HandleFunc("POST /api/library/{id}/strm", s.handleMakeSTRM)
+	s.mux.HandleFunc("POST /api/library/organize-strm", s.handleOrganizeSTRM)
 
 	s.mux.HandleFunc("GET /api/play/{id}/info", s.handlePlayInfo)
 	s.mux.HandleFunc("GET /api/play/{id}/direct", s.handlePlayDirect)

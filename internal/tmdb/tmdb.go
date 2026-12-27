@@ -338,18 +338,21 @@ type Season struct {
 // Detail is the full detail payload.
 type Detail struct {
 	Item
-	Backdrop  string   `json:"backdrop,omitempty"`
-	Tagline   string   `json:"tagline,omitempty"`
-	Runtime   int      `json:"runtime,omitempty"`
-	Status    string   `json:"status,omitempty"`
-	Genres    []Name   `json:"genres,omitempty"`
-	Countries []Name   `json:"countries,omitempty"`
-	Cast      []Cast   `json:"cast,omitempty"`
-	Directors []string `json:"directors,omitempty"`
-	Seasons   []Season `json:"seasons,omitempty"`
-	Episodes  int      `json:"episodes,omitempty"`
-	IMDBID    string   `json:"imdbId,omitempty"`
-	Similar   []Item   `json:"similar,omitempty"`
+	Backdrop     string   `json:"backdrop,omitempty"`
+	Tagline      string   `json:"tagline,omitempty"`
+	Runtime      int      `json:"runtime,omitempty"`
+	Status       string   `json:"status,omitempty"`
+	Genres       []Name   `json:"genres,omitempty"`
+	Countries    []Name   `json:"countries,omitempty"`
+	Cast         []Cast   `json:"cast,omitempty"`
+	Directors    []string `json:"directors,omitempty"`
+	Seasons      []Season `json:"seasons,omitempty"`
+	Episodes     int      `json:"episodes,omitempty"`
+	IMDBID       string   `json:"imdbId,omitempty"`
+	Similar      []Item   `json:"similar,omitempty"`
+	GenreIDs     []int    `json:"genreIds,omitempty"`
+	OriginCodes  []string `json:"originCodes,omitempty"`  // TMDB origin_country ISO codes
+	CountryCodes []string `json:"countryCodes,omitempty"` // production_countries ISO codes
 }
 
 // Detail fetches a movie or tv detail together with credits and similar titles.
@@ -367,7 +370,8 @@ func (c *Client) Detail(ctx context.Context, mediaType string, id int) (*Detail,
 		Status              string `json:"status"`
 		Genres              []Name `json:"genres"`
 		ProductionCountries []struct {
-			Name string `json:"name"`
+			Name      string `json:"name"`
+			ISO3166_1 string `json:"iso_3166_1"`
 		} `json:"production_countries"`
 		OriginCountry []string `json:"origin_country"`
 		Credits       struct {
@@ -410,9 +414,16 @@ func (c *Client) Detail(ctx context.Context, mediaType string, id int) (*Detail,
 		d.Runtime = raw.EpisodeRunTime[0]
 	}
 	d.Genres = raw.Genres
+	for _, g := range raw.Genres {
+		d.GenreIDs = append(d.GenreIDs, g.ID)
+	}
 	for _, pc := range raw.ProductionCountries {
 		d.Countries = append(d.Countries, Name{Name: pc.Name})
+		if pc.ISO3166_1 != "" {
+			d.CountryCodes = append(d.CountryCodes, pc.ISO3166_1)
+		}
 	}
+	d.OriginCodes = append(d.OriginCodes, raw.OriginCountry...)
 	for _, oc := range raw.OriginCountry {
 		d.Countries = append(d.Countries, Name{Name: oc})
 	}

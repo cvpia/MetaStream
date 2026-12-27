@@ -231,13 +231,14 @@
         <aside class="sidebar">
           <div class="brand">
             <div class="brand-mark">M</div>
-            <div><div class="brand-name">MetaStream</div><div class="brand-sub">115 影视 · 302 播放</div></div>
+            <div><div class="brand-name">MetaStream</div><div class="brand-sub" id="brandSub">115 影视 · v${esc((S.boot && S.boot.version) || '')}</div></div>
           </div>
           <div class="nav-section">媒体库</div>
           <nav class="nav" id="nav">
             <button class="nav-item" data-nav="discover">${ICON.compass}<span>发现</span></button>
             <button class="nav-item" data-nav="library">${ICON.library}<span>影视库</span></button>
             <button class="nav-item" data-nav="settings">${ICON.settings}<span>系统设置</span></button>
+            <button class="nav-item" data-goto="settings?tab=about">${ICON.info}<span>关于</span></button>
           </nav>
           <div class="sidebar-foot">
             <button class="pan-mini" id="sideFoot" data-goto="settings?tab=pan115">${sidebarFootHTML()}</button>
@@ -320,6 +321,7 @@
     applyUI(S.boot.ui);
     const sf = $('#sideFoot');
     if (sf) sf.innerHTML = sidebarFootHTML();
+    const bs = $('#brandSub'); if (bs) bs.textContent = '115 影视 · v' + (S.boot.version || '');
     updateThemeIcon();
   }
   const tmdbConfigured = () => !!(S.boot && (S.boot.tmdb.apiKey || S.boot.tmdb.accessToken));
@@ -865,6 +867,9 @@
       runtime: d.runtime || 0,
       genres: d.genres || [],
       countries: d.countries || [],
+      genreIds: d.genreIds || [],
+      originCountry: d.originCountry || [],
+      originalLanguage: d.originalLanguage || '',
       vote: Number(d.vote) || 0,
       voteCount: Number(d.voteCount) || 0,
       popularity: Number(d.popularity) || 0,
@@ -903,7 +908,7 @@
           <div class="modal-head">
             <div style="width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);flex:none">${ICON.cloud}</div>
             <div style="flex:1;min-width:0"><h3>已推送到 115 云下载</h3>
-            <div style="font-size:12px;color:var(--muted)">目标目录 <code>/${esc(mount)}/${esc(res.folder || '')}</code></div></div>
+            <div style="font-size:12px;color:var(--muted)">目标目录 <code>${esc(res.panPath || ('/' + mount + '/' + (res.folder || '')))}</code></div></div>
             <button class="icon-btn" data-close="1">${ICON.x}</button>
           </div>
           <div class="modal-body">
@@ -929,7 +934,7 @@
         <div class="modal-head">
           <div style="width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:color-mix(in srgb,var(--ok) 16%,transparent);color:var(--ok);flex:none">${ICON.check}</div>
           <div style="flex:1;min-width:0"><h3>转存成功 · 已生成 STRM</h3>
-          <div style="font-size:12px;color:var(--muted)">115 目录 <code>/${esc(mount)}/${esc(res.folder)}</code> · ${items.length} 个视频文件</div></div>
+          <div style="font-size:12px;color:var(--muted)">115 目录 <code>${esc(res.panPath || ('/' + mount + '/' + res.folder))}</code> · ${items.length} 个视频文件</div></div>
           <button class="icon-btn" data-close="1">${ICON.x}</button>
         </div>
         <div class="modal-body">
@@ -1017,6 +1022,7 @@
     let info = null, video = null, quality = (S.boot.play && S.boot.play.quality) || '1080';
     let timers = [], watchdog = null, autoNextTimer = null, encOverride = '';
     let streamKind = '', streamMode = '', pendingResume = 0;
+    let directRetried = false, manualServer = false;
     let totalDuration = 0, seekBase = 0, dragging = false;
     let left = false, infoPoll = null, pollGen = 0;
     onLeave(() => { left = true; pollGen++; if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; } });
@@ -1316,9 +1322,10 @@
       if (remote && remote.state !== 'disconnected') {
         try { await remote.prompt(); return; } catch (e) {}
       }
-      const u = (streamKind === 'direct' || streamKind === 'proxy')
-        ? location.origin + info.directUrl
-        : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (streamMode || 'remux') + (audioIndex ? '&aidx=' + audioIndex : '');
+      const u = streamKind === 'direct'
+        ? external302URL(false)
+        : (streamKind === 'proxy' ? location.origin + info.directUrl
+          : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (streamMode || 'remux') + (audioIndex ? '&aidx=' + audioIndex : ''));
       copyText(u, '当前浏览器不支持投屏，已复制播放地址');
     }
     // 播放列表侧栏高度与 16:9 舞台保持同步，避免侧栏内容把整行网格撑高
@@ -1363,7 +1370,7 @@
         </div>
         <div class="player-body ${playlistOpen ? 'pl-open' : ''}" id="pBody">
           <div class="player-stage" id="pStage">
-            <video id="video" playsinline preload="metadata" ${art ? `poster="${esc(art)}"` : ''}></video>
+            <video id="video" playsinline preload="metadata" referrerpolicy="no-referrer" ${art ? `poster="${esc(art)}"` : ''}></video>
             <div class="player-overlay" id="overlay"></div>
             <div class="player-controls" id="pControls">
               <div class="pc-menu" id="pcMenu" hidden></div>
@@ -1428,9 +1435,10 @@
       if ($('#pEpisodes')) $('#pEpisodes').addEventListener('click', openEpisodeDrawer);
       $('#pMute').addEventListener('click', () => { if (video) { video.muted = !video.muted; toast(video.muted ? '已静音' : '已取消静音', 'info', 1300); } });
       $('#pCopy').addEventListener('click', () => {
-        const u = (streamKind === 'direct' || streamKind === 'proxy')
-          ? location.origin + info.directUrl
-          : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (streamMode || 'remux') + (audioIndex ? '&aidx=' + audioIndex : '') + (encOverride ? '&enc=' + encOverride : '');
+        const u = streamKind === 'direct'
+          ? external302URL(false)
+          : (streamKind === 'proxy' ? location.origin + info.directUrl
+            : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (streamMode || 'remux') + (audioIndex ? '&aidx=' + audioIndex : '') + (encOverride ? '&enc=' + encOverride : ''));
         copyText(u, '播放地址已复制');
       });
       $('#pToggle').addEventListener('click', () => {
@@ -1464,7 +1472,8 @@
           if (knownDuration() > 0) setDuration(knownDuration());
           pollGen++;
           updateControls();
-          startPlayback(at);
+          if (manualServer && streamKind === 'stream') startStreamWithMode(streamMode || 'remux', at);
+          else startPlayback(at);
           updateControls();
           if (!info.iso && knownDuration() <= 0) pollInfoDuration(0);
         } else if (activeMenu === 'rate') {
@@ -1648,16 +1657,37 @@
       startStreamWithMode(streamMode || 'remux', target);
     }
 
-    function tryDirect(at) {
+    function external302URL(fresh) {
+      if (!info) return '';
+      try {
+        const u = new URL(info.externalDirectUrl || info.directUrl, location.origin);
+        if (fresh) u.searchParams.set('fresh', '1');
+        return u.href;
+      } catch (e) { return info.externalDirectUrl || (location.origin + info.directUrl); }
+    }
+    function openExternal302() {
+      const u = external302URL(false);
+      if (!u) return;
+      if (/Android/i.test(navigator.userAgent) || window.MSApp) {
+        const scheme = u.indexOf('https:') === 0 ? 'https' : 'http';
+        const rest = u.replace(/^[a-z]+:\/\//i, '');
+        try { window.location.href = 'intent://' + rest + '#Intent;scheme=' + scheme + ';type=video/*;end'; return; } catch (e) {}
+      }
+      try { window.open(u, '_blank', 'noopener'); } catch (e) { window.location.href = u; }
+    }
+
+    function tryDirect(at, fresh) {
+      manualServer = false;
       streamKind = 'direct';
       streamMode = '';
       seekBase = 0;
       if (subCtl) subCtl.syncBase();
       pendingResume = at;
-      setStrategy('115 CDN 直连', 'ok', '优先尝试浏览器原生直连，能正常播放就不转码；不支持时自动降级');
-      setOverlay(overlayHTML('spin', '正在连接 115 直链…', '浏览器原生优先，若不支持会自动切换，无需等待转码'));
-      armWatchdog(9000, () => onVideoError('timeout'));
-      video.src = info.directUrl + '?k=' + Date.now();
+      setStrategy('115 CDN 302 直连', 'ok', '302 跳转 115 CDN 原画：视频流直接发给浏览器，不经过服务器上传带宽');
+      setOverlay(overlayHTML('spin', '正在 302 跳转 115 直链…', '视频流由 115 CDN 直发本机，不经 NAS 中转'));
+      armWatchdog(15000, () => onVideoError('timeout'));
+      try { video.referrerPolicy = 'no-referrer'; } catch (e) {}
+      video.src = info.directUrl + '?k=' + Date.now() + (fresh ? '&fresh=1' : '');
       video.load();
       try { video.playbackRate = rate; } catch (e) {}
       video.play().catch(() => {});
@@ -1681,6 +1711,7 @@
     }
 
     function startStreamWithMode(mode, startAt) {
+      manualServer = true;
       const at = Math.max(0, Math.floor(startAt || 0));
       clearWatchdog();
       streamMode = mode;
@@ -1714,12 +1745,14 @@
     function startPlayback(startAt) {
       if (!video) return;
       const at = Math.max(0, Math.floor(startAt || 0));
-      // 原画直通优先：能直连就直连（302 跳 115，浏览器原生拖进度），不能直连就
-      // 无损转封装（不重新编码，秒开）；浏览器确实解不了原画时才回退到转码。
-      const forceColor = colorFix && !!info.toneMap; // 转码正色：跳过直通，强制 HDR→SDR 色调映射
+      // 非 ISO 一律先试 302 原画直连，不再因 MKV / TrueHD 等预判直接转封装。
+      // 只有用户开启「转码正色」或主动点软件编码兜底才直接跳过 302。
+      const forceColor = colorFix && !!info.toneMap;
+      manualServer = false;
+      directRetried = false;
       if (forceColor) { startStreamWithMode('transcode', at); return; }
-      if (!info.iso && !encOverride && (info.mode === 'direct' || !info.mode)) {
-        tryDirect(at);
+      if (!info.iso && !encOverride) {
+        tryDirect(at, false);
         return;
       }
       startStreamWithMode(info.mode === 'direct' || !info.mode ? 'remux' : info.mode, at);
@@ -1743,13 +1776,39 @@
         }
       }
       if (streamKind === 'direct') {
-        if (reason !== 'timeout' && code === 2) {
-          toast('直链访问受限，切换为服务器转发', 'info', 2600);
-          tryProxy(pendingResume || video.currentTime || seekBase);
+        const fallbackAt = pendingResume || video.currentTime || seekBase;
+        // Chromium 对 403/直链异常有时报 code 4 而非 code 2：首次失败一律换新签名重试一次。
+        if (!directRetried) {
+          directRetried = true;
+          toast('302 直链首次连接未成功，正在刷新签名重试（不经服务器中转）', 'info', 2600);
+          tryDirect(fallbackAt, true);
           return;
         }
-        toast('浏览器无法原生播放该格式，自动切换无损转封装 / 转码', 'info', 3000);
-        startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', pendingResume || video.currentTime || seekBase);
+        if (info.autoFallback) {
+          toast('302 直连失败，按设置回退服务器转封装 / 转码（将占用 NAS 上行）', 'info', 3000);
+          startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', fallbackAt);
+          return;
+        }
+        const why = code === 4
+          ? '115 302 直链已返回，但当前浏览器原生不支持该封装/编码（例如 MKV 容器或特殊音轨）。'
+          : (reason === 'timeout' ? '连接 115 直链超时。' : '115 302 直链请求失败或被 CDN 拒绝。');
+        setStrategy('302 未建立（未走服务器中转）', 'warn', '已停止自动回退，服务器不会代传视频流');
+        const potBtn = /Windows/i.test(navigator.userAgent)
+          ? `<a class="btn" href="potplayer://${esc(external302URL(false))}" style="text-decoration:none">PotPlayer 302 打开</a>` : '';
+        setOverlay(overlayHTML('err', '302 直连未建立 · 已保护 NAS 上行带宽',
+          esc(why) + '<br>服务器没有接管视频流。推荐用外部播放器直接 302 播 115 原画；若坚持网页内看，可手动选服务器转封装。',
+          `<div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
+            <button class="btn primary" id="errRetry">${ICON.refresh} 重试 302 直连</button>
+            <button class="btn" id="errExternal">外部播放器 302</button>
+            ${potBtn}
+            <button class="btn" id="errCopy">复制 302 地址</button>
+            <button class="btn" id="errRemux" style="background:rgba(255,255,255,.12);color:#fff;border-color:rgba(255,255,255,.25)">服务器转封装（耗 NAS 上行）</button>
+          </div>`));
+        const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
+        bind('#errRetry', () => { encOverride = ''; startPlayback(fallbackAt); });
+        bind('#errExternal', openExternal302);
+        bind('#errCopy', () => copyText(external302URL(false), '已复制 302 播放地址（带访问密钥）'));
+        bind('#errRemux', () => startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', fallbackAt));
         return;
       }
       if (streamKind === 'proxy') {
@@ -2179,14 +2238,19 @@
     const encKeys = [['nvenc', 'NVIDIA NVENC（独显）'], ['qsv', 'Intel Quick Sync（核显/Arc）'], ['amf', 'AMD AMF（独显/核显）'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 libx264']];
     const encs = hw.encoders || {};
     const gpus = hw.gpus || [];
+    const driNodes = hw.driNodes || [];
+    const isLinux = hw.platform === 'linux';
     return `
       <div class="kv-line"><span class="badge ok">${ICON.check} ffmpeg 可用</span><code>${esc(hw.ffmpegVersion || '')}</code><span style="word-break:break-all">${esc(hw.ffmpegPath || '')}</span></div>
       <div class="fb-title" style="font-size:11.5px;letter-spacing:1px;color:var(--muted);margin-bottom:8px">检测到的显卡（核显 / 独显）</div>
       ${gpus.length ? `<div class="hw-grid">${gpus.map((g) => `<div class="hw-card">
           <div class="hd"><span class="badge ${g.kind === '独显' ? 'blue' : 'accent'}">${esc(g.kind)}</span><span class="badge">${esc((g.vendor || '').toUpperCase())}</span></div>
           <div class="hn">${esc(g.name)}</div>
-          <div style="font-size:12px;color:var(--muted)">显存 ${g.vram ? fmtSize(g.vram) : '未知'}${g.driver ? ' · 驱动 ' + esc(g.driver) : ''}</div>
-        </div>`).join('')}</div>` : `<div class="kv-line">未检测到显卡信息（非 Windows 或驱动未上报）</div>`}
+          <div style="font-size:12px;color:var(--muted)">${g.vram ? '显存 ' + fmtSize(g.vram) + ' · ' : ''}${g.driver ? '驱动 ' + esc(g.driver) : ''}</div>
+        </div>`).join('')}</div>` : `<div class="kv-line">${isLinux ? '未检测到 Intel / AMD / NVIDIA 显卡（请检查核显驱动或容器权限）' : '未检测到显卡信息（驱动未上报）'}</div>`}
+      ${isLinux ? (driNodes.length
+        ? `<div class="kv-line" style="font-size:12px">DRI 渲染节点：${driNodes.map((n) => `<code>${esc(n)}</code>`).join(' ')}</div>`
+        : `<div class="kv-line" style="font-size:12px;color:#e6a23c">${gpus.length ? '检测到核显但容器内没有 /dev/dri 渲染节点，QSV/VAAPI 无法使用。请在 docker-compose 中开启 devices: /dev/dri:/dev/dri 并重启容器。' : '容器内未发现 /dev/dri 渲染节点；若为 Docker 部署，请确认宿主机有 /dev/dri 并在 compose 中挂载 devices: /dev/dri:/dev/dri。'}</div>`) : ''}
       <div class="fb-title" style="font-size:11.5px;letter-spacing:1px;color:var(--muted);margin:16px 0 8px">硬件编码器实测</div>
       <div class="enc-list">${encKeys.map(([k, label]) => `<div class="enc-item">
           <span class="st ${encs[k] ? 'yes' : 'no'}">${encs[k] ? ICON.check : ICON.x}</span>
@@ -2311,7 +2375,9 @@
       ['jying', '聚影账号', ICON.key],
       ['tmdb', 'TMDB 与代理', ICON.film],
       ['play', '播放与硬件加速', ICON.chip],
+      ['dirs', '目录与分类', ICON.folder],
       ['security', '访问安全', ICON.shield],
+      ['about', '关于', ICON.info],
     ];
     const meta = S.meta || {};
     const tm = b.tmdb || {}, jy = b.jying || {}, pl = b.play || {};
@@ -2397,8 +2463,9 @@
 
         <!-- 播放 -->
         <section class="pane ${tab === 'play' ? '' : 'hidden'}" data-pane="play">
-          <div class="pane-head"><div class="ico">${ICON.chip}</div><div><h3>播放与硬件加速</h3><p>浏览器原生支持的格式直接 302 跳转 115 CDN；其余格式由 ffmpeg 转封装或调用核显/独显硬件编码器（NVENC / QSV / AMF）实时转码为 H.264 + AAC。ISO 镜像会先缓存到本地再播放。</p></div></div>
+          <div class="pane-head"><div class="ico">${ICON.chip}</div><div><h3>播放与硬件加速</h3><p>所有非 ISO 文件默认先走 302 跳转 115 CDN（按播放端 UA 取链，视频流不经过服务器）。302 失败时默认停在提示页，不会偷偷改用服务器中转/转码消耗上行带宽。ISO 镜像会先缓存到本地再播放。</p></div></div>
           <div class="form-grid">
+            <div class="field full" style="display:flex;align-items:flex-start;gap:10px"><input type="checkbox" id="setPlDirectFallback" ${pl.directFallback ? 'checked' : ''} style="margin-top:4px;width:16px;height:16px"><div><label for="setPlDirectFallback" style="margin:0">302 直连失败时自动回退到服务器转封装 / 转码</label><div class="hint">默认关闭（推荐）：关闭时 302 失败只提示并可用外部播放器播放，不产生 NAS 上行流量；开启后浏览器播不了的 MKV 等会自动由服务器转封装/转码，NAS 将承担视频上传流量。</div></div></div>
             <div class="field full"><label>解码内核</label><div class="hint">已内置 ffmpeg / ffprobe（随程序提供，启动时自动解压到数据目录 bin），无需填写路径；检测结果见下方。</div></div>
             <div class="field"><label>硬件编码器</label><select class="select" id="setPlEncoder">
               ${selOpt([['auto', '自动选择（推荐）'], ['nvenc', 'NVIDIA NVENC'], ['qsv', 'Intel Quick Sync (QSV)'], ['amf', 'AMD AMF'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 x264（兼容优先）']], pl.encoder || 'auto')}
@@ -2438,6 +2505,31 @@
           </div>
           <hr class="hr">
           <div class="kv-line" style="margin-bottom:0">连续 5 次密码错误将临时锁定 30 秒；修改密码后其它已登录设备的会话会立即失效。</div>
+        </section>
+
+        <!-- 目录与分类 -->
+        <section class="pane ${tab === 'dirs' ? '' : 'hidden'}" data-pane="dirs">
+          <div class="pane-head"><div class="ico">${ICON.folder}</div><div><h3>网盘与 STRM 目录分类</h3><p>参考 MoviePilot 默认分类规则，把 115 分享转存、磁力云下载和 STRM 统一放进「电影 / 电视剧 → 二级分类 → 片名 (年份)」目录，不再全部堆在挂载根目录。</p></div></div>
+          <div class="form-grid">
+            <div class="field"><label>115 网盘挂载目录名（根目录下）</label><input class="input" id="setDirMount" value="${esc(b.mount || 'MetaStream')}" placeholder="MetaStream"><div class="hint">完整路径形如 /${esc(b.mount || 'MetaStream')}/电影/华语电影/片名 (年份)。修改名称会重新定位网盘文件夹。</div></div>
+            <div class="field"><label>目录分类模式</label><select class="select" id="setDirMode">${selOpt([['moviepilot', 'MoviePilot 分类（推荐）'], ['flat', '平铺（仅放在挂载目录下）']], b.categoryMode || 'moviepilot')}</select></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" id="btnDirSave">${ICON.check} 保存目录设置</button>
+            <button class="btn" id="btnOrganizeStrm">${ICON.refresh} 一键整理现有 STRM 到分类目录</button>
+            <span id="dirResult"></span>
+          </div>
+          <hr class="hr">
+          <div class="kv-line">STRM 当前输出目录：<code>${esc(pl.strmDir || './data/strm')}</code>（可在「播放与硬件加速」页修改）</div>
+          <div class="kv-line">电影路径：<code>/挂载目录/电影/动画电影|华语电影|外语电影/片名 (年份)/</code></div>
+          <div class="kv-line">剧集路径：<code>/挂载目录/电视剧/国漫|日番|纪录片|儿童|综艺|国产剧|欧美剧|日韩剧|未分类/剧名 (年份)/</code></div>
+          <div class="hint" style="margin-top:8px;line-height:1.8">STRM 同样按上述层级写入，剧集额外带 <code>Season 01</code> 子目录，方便 Emby / Jellyfin 刮削。新转存与补生成 STRM 立即按此规则执行；旧位置的 STRM 在重新生成或点击「一键整理」时会自动迁移并清理空文件夹。分类优先级与 MoviePilot <code>config/category.yaml</code> 一致：动画电影优先于华语/外语；剧集依次匹配国漫、日番、纪录片、儿童、综艺、国产剧、欧美剧、日韩剧，未命中归为「未分类」。</div>
+        </section>
+
+        <!-- 关于 -->
+        <section class="pane ${tab === 'about' ? '' : 'hidden'}" data-pane="about">
+          <div class="pane-head"><div class="ico">${ICON.info}</div><div><h3>关于 MetaStream</h3><p>软件版本、运行环境、SQLite 数据库与目录分类信息。</p></div></div>
+          <div id="aboutContent"><div class="hint">正在加载版本与数据库信息…</div></div>
         </section>
       </div>
     </div>`;
@@ -2683,6 +2775,7 @@
       const body = {
         encoder: $('#setPlEncoder').value, quality: $('#setPlQuality').value,
         strmDir: $('#setPlStrm').value.trim(), cacheDir: $('#setPlCache').value.trim(), publicUrl: $('#setPlPublic').value.trim(),
+        directFallback: $('#setPlDirectFallback') ? $('#setPlDirectFallback').checked : false,
       };
       await api('/api/settings/play', { method: 'POST', body });
       if ($('#setPlSubKey')) await api('/api/subtitle/config', { method: 'POST', body: { apiKey: $('#setPlSubKey').value.trim() } });
@@ -2711,6 +2804,65 @@
       } catch (err) { toast(err.message, 'err'); }
       btn.disabled = false; btn.innerHTML = old;
     });
+
+    /* ----- dirs & about ----- */
+    $('#btnDirSave').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/settings/library', { method: 'POST', body: { mount: $('#setDirMount').value.trim(), categoryMode: $('#setDirMode').value, strmDir: pl.strmDir } });
+        await refreshBoot();
+        $('#dirResult').innerHTML = `<span class="test-result ok">已保存：挂载目录 /${esc(res.mount)}</span>`;
+        toast('目录与分类设置已保存，新转存立即生效', 'ok', 3000);
+      } catch (e) { toast(e.message, 'err', 4200); }
+    });
+    $('#btnOrganizeStrm').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      const old = btn.innerHTML;
+      btn.innerHTML = '整理中…';
+      try {
+        const res = await api('/api/library/organize-strm', { method: 'POST', body: {} });
+        $('#dirResult').innerHTML = `<span class="test-result ok">已整理 ${res.updated} 条 STRM → ${esc(res.root)}</span>`;
+        toast(`已重新生成并分类 ${res.updated} 条 STRM`, 'ok', 3600);
+      } catch (err) { toast(err.message, 'err', 4200); }
+      btn.disabled = false; btn.innerHTML = old;
+    });
+    async function loadAbout() {
+      const box = $('#aboutContent');
+      if (!box) return;
+      try {
+        const a = await api('/api/about');
+        const d = a.database || {};
+        const cell = (k, v, sub) => `<div style="background:var(--panel-2);border:1px solid var(--border);border-radius:12px;padding:14px 16px"><div style="font-size:12px;color:var(--muted)">${esc(k)}</div><div style="font-size:17px;font-weight:700;margin-top:4px;word-break:break-all">${v}</div>${sub ? `<div style="font-size:12px;color:var(--muted);margin-top:5px;word-break:break-all;line-height:1.6">${sub}</div>` : ''}</div>`;
+        const recRows = (a.recentTransfers || []).map((r) => `<div class="file-row" style="align-items:flex-start"><div style="flex:1;min-width:0"><div class="fn">${esc(r.title)} <span class="badge accent">${esc(r.category || (r.mediaType === 'tv' ? '电视剧' : '电影'))}</span></div><div class="fs" style="word-break:break-all">${esc(r.panPath || '')}</div></div><div style="font-size:12px;color:var(--muted);white-space:nowrap">${r.status === 'completed' ? '已完成' : r.status === 'failed' ? '失败' : '下载中'} · ${esc(String(r.createdAt || '').replace('T', ' ').slice(0, 19))}</div></div>`).join('');
+        box.innerHTML = `
+          <div style="display:flex;align-items:center;gap:16px;padding:20px;background:var(--panel-2);border:1px solid var(--border);border-radius:14px;margin-bottom:16px">
+            <div class="brand-mark" style="width:54px;height:54px;font-size:26px;border-radius:14px">M</div>
+            <div style="flex:1;min-width:0"><div style="font-size:22px;font-weight:800">MetaStream <span class="badge accent" style="font-size:14px;padding:4px 10px">v${esc(a.version || '')}</span></div><div style="font-size:12.5px;color:var(--muted);margin-top:4px">115 网盘 302 影视中心 · MoviePilot 分类 · SQLite 数据库存储</div></div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px">
+            ${cell('软件版本', 'v' + esc(a.version || ''), esc((a.goVersion || '') + ' · ' + (a.platform || '')))}
+            ${cell('SQLite 数据库', esc(d.engine || 'SQLite') + ' · ' + esc(d.journalMode || 'wal'), esc(d.path || '') + ' · ' + fmtSize(d.sizeBytes || 0))}
+            ${cell('数据规模', (d.libraryCount || 0) + ' 部影片 · ' + (d.transferCount || 0) + ' 条转存记录', '配置、影视库与播放进度均保存在 SQLite（meta.db）中')}
+            ${cell('目录与挂载', '/' + esc(a.mount || 'MetaStream'), (a.categoryMode === 'flat' ? '平铺目录' : 'MoviePilot 分类目录') + ' · STRM：' + esc(a.strmDir || ''))}
+          </div>
+          <div class="form-actions" style="margin-top:16px">
+            <a class="btn primary" href="${esc(a.repo || '#')}" target="_blank" rel="noreferrer">${ICON.link} GitHub 项目主页</a>
+            <a class="btn" href="${esc(a.moviePilot || '#')}" target="_blank" rel="noreferrer">${ICON.clapper} 分类规则参考 MoviePilot</a>
+            <button class="btn" id="btnAboutRefresh">${ICON.refresh} 刷新信息</button>
+          </div>
+          <hr class="hr">
+          <div class="fb-title" style="font-size:12.5px;font-weight:700;margin-bottom:8px">最近转存记录（存于 SQLite）</div>
+          ${recRows || '<div class="hint">暂无转存记录</div>'}
+          <hr class="hr">
+          <div class="kv-line" style="margin-bottom:0">开源参考：分类规则基于 MoviePilot 默认 <code>category.yaml</code>。版本号在每次执行镜像打包/发布脚本时自动递增。</div>
+        `;
+        const rf = $('#btnAboutRefresh');
+        if (rf) rf.addEventListener('click', loadAbout);
+      } catch (e) {
+        box.innerHTML = `<div class="hint" style="color:var(--err,#ff6b6b)">加载关于信息失败：${esc(e.message)}</div>`;
+      }
+    }
+    loadAbout();
 
     /* ----- security ----- */
     $('#btnPwSave').addEventListener('click', async () => {
@@ -2753,7 +2905,7 @@
     app.innerHTML = `<div class="auth-page">
       <div class="auth-bg"></div>
       <div class="auth-card">
-        <div class="auth-brand"><div class="brand-mark">M</div><div><div class="brand-name">MetaStream</div><div class="brand-sub">115 影视 · 302 播放</div></div></div>
+        <div class="auth-brand"><div class="brand-mark">M</div><div><div class="brand-name">MetaStream</div><div class="brand-sub" id="brandSub">115 影视 · v${esc((S.boot && S.boot.version) || '')}</div></div></div>
         <div class="auth-icon">${ICON.lock}</div>
         <h1>${setup ? '设置访问密码' : '欢迎回来'}</h1>
         <p>${setup ? '首次使用需设置访问密码，只有输入密码的设备才能访问影视库与播放服务。' : (expired ? '登录状态已过期，请重新输入访问密码。' : '请输入访问密码以进入 MetaStream。')}</p>

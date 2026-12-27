@@ -17,23 +17,26 @@ import (
 // ---------- TMDB metadata enrichment for library classification ----------
 
 type libMeta struct {
-	TMDBID     int
-	Original   string
-	Overview   string
-	Date       string
-	Year       int
-	Runtime    int
-	Genres     []string
-	Countries  []string
-	Vote       float64
-	VoteCount  int
-	Popularity float64
-	Poster     string
-	Backdrop   string
+	TMDBID           int
+	Original         string
+	Overview         string
+	Date             string
+	Year             int
+	Runtime          int
+	Genres           []string
+	Countries        []string
+	Vote             float64
+	VoteCount        int
+	Popularity       float64
+	Poster           string
+	Backdrop         string
+	GenreIDs         []int
+	OriginalLanguage string
+	OriginCountry    []string
 }
 
 func metaNeeded(it store.LibItem) bool {
-	if it.Year > 0 && len(it.Genres) > 0 {
+	if it.Year > 0 && len(it.Genres) > 0 && it.Category != "" && it.OriginalLanguage != "" {
 		return false
 	}
 	if !it.MetaAt.IsZero() && time.Since(it.MetaAt) < 7*24*time.Hour {
@@ -117,6 +120,12 @@ func (s *Server) lookupLibMeta(ctx context.Context, c *tmdb.Client, it store.Lib
 	}
 	for _, cn := range d.Countries {
 		m.Countries = append(m.Countries, cn.Name)
+	}
+	m.GenreIDs = append([]int{}, d.GenreIDs...)
+	m.OriginalLanguage = d.OriginalLan
+	m.OriginCountry = append([]string{}, d.OriginCodes...)
+	if len(m.OriginCountry) == 0 {
+		m.OriginCountry = append([]string{}, d.CountryCodes...)
 	}
 	m.Genres = uniqueStrings(m.Genres)
 	m.Countries = uniqueStrings(m.Countries)
@@ -224,6 +233,15 @@ func (s *Server) ensureLibraryMeta() {
 			cancel()
 			now := time.Now()
 			if m == nil {
+				// Compute category offline from whatever fields already exist.
+				_ = s.st.Update(func(d *store.Data) {
+					for i := range d.Library {
+						x := &d.Library[i]
+						if strings.EqualFold(strings.TrimSpace(x.Title), title) && x.MediaType == it.MediaType && x.Category == "" {
+							x.Category = itemCategory(*x)
+						}
+					}
+				})
 				// Remember the failed attempt (~1 day) so we don't hammer the
 				// metadata sources on every library load.
 				retryAt := now.Add(-6 * 24 * time.Hour)
@@ -275,6 +293,16 @@ func (s *Server) ensureLibraryMeta() {
 					if len(x.Countries) == 0 {
 						x.Countries = m.Countries
 					}
+					if len(x.GenreIDs) == 0 {
+						x.GenreIDs = m.GenreIDs
+					}
+					if x.OriginalLanguage == "" {
+						x.OriginalLanguage = m.OriginalLanguage
+					}
+					if len(x.OriginCountry) == 0 {
+						x.OriginCountry = m.OriginCountry
+					}
+					x.Category = itemCategory(*x)
 					if x.Vote == 0 {
 						x.Vote = m.Vote
 					}
