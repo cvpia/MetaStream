@@ -45,8 +45,12 @@ type Server struct {
 	lastAccess   time.Time
 	accessFlight map[int]*resFlight
 
-	offlineMu   sync.Mutex
-	offlineJobs map[string]time.Time
+	offlineMu       sync.Mutex
+	offlineJobs     map[string]time.Time
+	offlineRunMu    sync.Mutex
+	offlineFailSeen map[int64]int
+	offlineCIDs     map[int64]string
+	offlineStable   map[int64]offlineStability
 
 	subMu    sync.Mutex
 	subCache map[string]*subCacheEntry
@@ -69,18 +73,21 @@ type downEntry struct {
 // New builds the server.
 func New(st *store.Store) *Server {
 	s := &Server{
-		st:           st,
-		mux:          http.NewServeMux(),
-		qr:           map[string]*pan115.QRSession{},
-		probes:       map[string]*probeEntry{},
-		probing:      map[string]chan struct{}{},
-		downs:        map[string]map[string]*downEntry{},
-		isos:         map[string]*isoJob{},
-		finds:        map[string]*findCacheEntry{},
-		resMeta:      map[int]*resCacheMeta{},
-		accessFlight: map[int]*resFlight{},
-		offlineJobs:  map[string]time.Time{},
-		subCache:     map[string]*subCacheEntry{},
+		st:              st,
+		mux:             http.NewServeMux(),
+		qr:              map[string]*pan115.QRSession{},
+		probes:          map[string]*probeEntry{},
+		probing:         map[string]chan struct{}{},
+		downs:           map[string]map[string]*downEntry{},
+		isos:            map[string]*isoJob{},
+		finds:           map[string]*findCacheEntry{},
+		resMeta:         map[int]*resCacheMeta{},
+		accessFlight:    map[int]*resFlight{},
+		offlineJobs:     map[string]time.Time{},
+		offlineFailSeen: map[int64]int{},
+		offlineCIDs:     map[int64]string{},
+		offlineStable:   map[int64]offlineStability{},
+		subCache:        map[string]*subCacheEntry{},
 	}
 	s.routes()
 	// Warm up hardware detection in the background.
@@ -89,6 +96,7 @@ func New(st *store.Store) *Server {
 		s.ensureHW(false)
 	}()
 	s.loadProbeCache()
+	go s.offlineReconcilerLoop()
 	return s
 }
 

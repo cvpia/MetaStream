@@ -31,26 +31,42 @@ func (f *flexFloat) UnmarshalJSON(b []byte) error {
 // OfflineTask is one 115 cloud-download (云下载 / 离线下载) task.
 // Status: 0 waiting, 1 downloading, 2 finished, 4 finding resources, -1 failed.
 type OfflineTask struct {
-	InfoHash string  `json:"info_hash"`
-	Name     string  `json:"name"`
-	Status   int     `json:"status"`
-	Percent  float64 `json:"percent"`
-	Size     int64   `json:"size"`
-	FileID   string  `json:"fileId"`
-	CID      string  `json:"cid"`
-	URL      string  `json:"url"`
+	InfoHash      string  `json:"info_hash"`
+	Name          string  `json:"name"`
+	Status        int     `json:"status"`
+	StatusText    string  `json:"statusText"`
+	DisplayStatus string  `json:"displayStatus"`
+	Percent       float64 `json:"percent"`
+	Size          int64   `json:"size"`
+	FileID        string  `json:"fileId"`
+	CID           string  `json:"cid"` // wp_path_id (save directory)
+	URL           string  `json:"url"`
 }
 
 func (t OfflineTask) Done() bool {
+	if strings.EqualFold(t.DisplayStatus, "finished") || t.StatusText == "下载成功" {
+		return true
+	}
 	return t.Status == 2 || (t.Status >= 10 && t.Status <= 11) || (t.Status != -1 && t.Percent >= 100)
 }
 
-func (t OfflineTask) Failed() bool { return t.Status == -1 }
+func (t OfflineTask) Failed() bool {
+	return t.Status == -1 || strings.EqualFold(t.DisplayStatus, "failed")
+}
+
+func (t OfflineTask) FailReason() string {
+	if t.StatusText != "" {
+		return t.StatusText
+	}
+	return "任务失败"
+}
 
 type rawOfflineTask struct {
 	InfoHash   string    `json:"info_hash"`
 	Name       string    `json:"name"`
 	Status     flexInt   `json:"status"`
+	StatusText string    `json:"status_text"`
+	DispStatus string    `json:"display_status"`
 	Percent    flexFloat `json:"percentDone"`
 	PercentAlt flexFloat `json:"percent"`
 	Size       flexInt   `json:"size"`
@@ -64,6 +80,7 @@ type rawOfflineTask struct {
 func (r rawOfflineTask) convert() OfflineTask {
 	t := OfflineTask{
 		InfoHash: r.InfoHash, Name: r.Name, Status: int(r.Status),
+		StatusText: r.StatusText, DisplayStatus: r.DispStatus,
 		Percent: float64(r.Percent), Size: int64(r.Size),
 		FileID: string(r.FileID), CID: string(r.CID), URL: r.URL,
 	}
@@ -113,6 +130,9 @@ func jsonErrMsg(m map[string]any) string {
 	}
 	if c, ok := m["code"]; ok {
 		return fmt.Sprintf("code=%v", c)
+	}
+	if c, ok := m["errcode"]; ok {
+		return fmt.Sprintf("errcode=%v", c)
 	}
 	return "请求失败"
 }
@@ -190,38 +210,59 @@ func (c *Client) AddOfflineURL(ctx context.Context, rawURL, targetCID string) (s
 
 // ListOfflineTasks returns the first page of the user's cloud-download tasks.
 func (c *Client) ListOfflineTasks(ctx context.Context) ([]OfflineTask, error) {
-	q := url.Values{"ac": {"task_lists"}, "page": {"1"}, "page_size": {"30"}, "stat": {"0"}}
+	return c.ListOfflineTasksPage(ctx, 1, 50)
+}
+
+// ListOfflineTasksPage fetches one page of cloud-download tasks and surfaces
+// API-level errors (expired cookie, WAF/sign rejection) instead of returning
+// an empty list that callers would mistake for "task not found".
+func (c *Client) ListOfflineTasksPage(ctx context.Context, page, pageSize int) ([]OfflineTask, error) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 || pageSize > 200 {
+		pageSize = 50
+	}
+	q := url.Values{
+		"ac": {"task_lists"}, "page": {strconv.Itoa(page)},
+		"page_size": {strconv.Itoa(pageSize)}, "stat": {"0"},
+	}
 	b, err := c.do(ctx, "GET", "https://clouddownload.115.com/web/", q, nil, map[string]string{
 		"Referer": "https://clouddownload.115.com/",
 	}, true)
 	if err != nil {
 		return nil, err
 	}
-	var out struct {
-		State  any              `json:"state"`
-		Tasks  []rawOfflineTask `json:"tasks"`
-		Errno  flexInt          `json:"errno"`
-		ErrMsg string           `json:"error_msg"`
-		Msg    string           `json:"message"`
-	}
-	if err := json.Unmarshal(b, &out); err != nil {
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("115 云下载列表解析失败: %w", err)
 	}
-	tasks := out.Tasks
-	if len(tasks) == 0 {
-		// tolerate nested data.tasks shape
-		var alt struct {
-			Data struct {
-				Tasks []rawOfflineTask `json:"tasks"`
-			} `json:"data"`
-		}
-		if json.Unmarshal(b, &alt) == nil && len(alt.Data.Tasks) > 0 {
-			tasks = alt.Data.Tasks
+	if state, hasState := m["state"]; hasState && !jsonStateOK(m) {
+		return nil, errors.New("115 云下载列表返回异常：" + jsonErrMsg(m) + fmt.Sprintf(" (state=%v)", state))
+	}
+	tasks := m["tasks"]
+	if tasks == nil {
+		if dm, ok := m["data"].(map[string]any); ok {
+			tasks = dm["tasks"]
 		}
 	}
-	res := make([]OfflineTask, 0, len(tasks))
-	for _, t := range tasks {
-		res = append(res, t.convert())
+	arr, _ := tasks.([]any)
+	res := make([]OfflineTask, 0, len(arr))
+	for _, it := range arr {
+		im, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		rawB, err := json.Marshal(im)
+		if err != nil {
+			continue
+		}
+		var rt rawOfflineTask
+		if err := json.Unmarshal(rawB, &rt); err != nil {
+			// One malformed task must not hide every other task.
+			continue
+		}
+		res = append(res, rt.convert())
 	}
 	return res, nil
 }

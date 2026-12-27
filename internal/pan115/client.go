@@ -39,7 +39,30 @@ func (f *flexInt) UnmarshalJSON(b []byte) error {
 type flexStr string
 
 func (f *flexStr) UnmarshalJSON(b []byte) error {
-	*f = flexStr(strings.Trim(string(b), `"`))
+	raw := strings.TrimSpace(string(b))
+	if raw == "" || raw == "null" {
+		*f = ""
+		return nil
+	}
+	if strings.HasPrefix(raw, `"`) {
+		var s string
+		if err := json.Unmarshal(b, &s); err == nil {
+			*f = flexStr(s)
+		} else {
+			*f = flexStr(strings.Trim(raw, `"`))
+		}
+		return nil
+	}
+	if raw == "true" {
+		*f = "1"
+		return nil
+	}
+	if raw == "false" {
+		*f = "0"
+		return nil
+	}
+	// Numeric JSON value (cid / fid may arrive unquoted).
+	*f = flexStr(raw)
 	return nil
 }
 
@@ -71,7 +94,7 @@ func (r *basicResp) err() error {
 	if bool(r.State) {
 		return nil
 	}
-	if r.Code == 0 && r.Errno == 0 && r.ErrNo == 0 && r.Message == "" && r.Msg == "" {
+	if r.Code == 0 && r.Errno == 0 && r.ErrNo == 0 && r.Message == "" && r.Msg == "" && r.Error == "" {
 		return nil
 	}
 	msg := r.Message
@@ -630,6 +653,28 @@ type FileEntry struct {
 	IsDir    bool   `json:"-"`
 }
 
+// UnmarshalJSON tolerates 115 returning cid/fid/s as either numbers or strings.
+func (e *FileEntry) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		FID      flexStr `json:"fid"`
+		CID      flexStr `json:"cid"`
+		Name     string  `json:"n"`
+		PickCode string  `json:"pc"`
+		Size     flexInt `json:"s"`
+		Ico      string  `json:"ico"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	e.FID = string(raw.FID)
+	e.CID = string(raw.CID)
+	e.Name = raw.Name
+	e.PickCode = raw.PickCode
+	e.Size = int64(raw.Size)
+	e.Ico = raw.Ico
+	return nil
+}
+
 // ListDir lists a folder in the user's pan.
 func (c *Client) ListDir(ctx context.Context, cid string) ([]FileEntry, error) {
 	if cid == "" {
@@ -675,8 +720,8 @@ func (c *Client) ListDir(ctx context.Context, cid string) ([]FileEntry, error) {
 		}
 		for i := range r.Data {
 			e := r.Data[i]
-			// Files carry fid; folders only carry cid.
-			e.IsDir = e.FID == "" || (e.Ico != "" && strings.HasPrefix(e.Ico, "folder") && e.PickCode == "")
+			// Files carry fid; folders only carry cid (or fid "0").
+			e.IsDir = e.FID == "" || e.FID == "0" || (e.Ico != "" && strings.HasPrefix(e.Ico, "folder") && e.PickCode == "")
 			if e.CID == "" {
 				e.CID = cid
 			}
@@ -762,6 +807,29 @@ type ShareItem struct {
 	IsFile  int     `json:"fc"` // 0 = folder, >0 = file
 	IsDir   bool    `json:"-"`
 	IsVideo bool    `json:"-"`
+}
+
+// UnmarshalJSON accepts numeric or string cid/fid (115 /share/snap mixes both
+// depending on share endpoint and account) and numeric/string size/fc.
+func (it *ShareItem) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		FID    flexStr `json:"fid"`
+		CID    flexStr `json:"cid"`
+		Name   string  `json:"n"`
+		Size   flexInt `json:"s"`
+		Ico    string  `json:"ico"`
+		IsFile flexInt `json:"fc"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	it.FID = string(raw.FID)
+	it.CID = string(raw.CID)
+	it.Name = raw.Name
+	it.Size = raw.Size
+	it.Ico = raw.Ico
+	it.IsFile = int(raw.IsFile)
+	return nil
 }
 
 // ShareSnap is the parsed share snapshot.
@@ -883,11 +951,8 @@ func (c *Client) ShareSnapDir(ctx context.Context, shareCode, receiveCode, dirCI
 	}
 	for i := range r.Data.List {
 		it := r.Data.List[i]
-		it.IsDir = it.IsFile == 0 && it.FID == ""
-		// In 115 share snapshots directories carry fid "0" (or empty) and a cid.
-		if it.FID == "" || it.FID == "0" {
-			it.IsDir = true
-		}
+		// In 115 share snapshots directories carry fid "0" (or omit fid) and a cid.
+		it.IsDir = it.FID == "" || it.FID == "0"
 		snap.Items = append(snap.Items, it)
 	}
 	return snap, nil

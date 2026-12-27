@@ -428,6 +428,11 @@ func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, 
 			it.Year, _ = strconv.Atoi(it.ReleaseDate[:4])
 		}
 		it.Category = itemCategory(it)
+		if len(in.GenreIDs) == 0 && len(in.Genres) == 0 && in.OriginalLanguage == "" && tf.Category != "" {
+			// Resumed offline transfers may not carry full TMDB genre fields;
+			// keep the classified category already chosen for their folder.
+			it.Category = tf.Category
+		}
 		// force poster to the stable proxied form
 		if strings.HasPrefix(it.Poster, "http") {
 			it.Poster = s.proxyImg(it.Poster)
