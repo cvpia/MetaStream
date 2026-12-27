@@ -1067,6 +1067,32 @@
     if (!p || !p.audios || !p.audios.length) return '无音频';
     return p.audios.slice(0, 2).map((a) => `${a.codecName ? a.codecName.toUpperCase() : ((a.codecTag || 'AV3A').toUpperCase() + '(无解码器)')} ${a.channels || '?'} 声道${a.channelLayout ? ' (' + a.channelLayout + ')' : ''}`).join(' / ');
   }
+  function audioTrackDecodable(a) {
+    const c = String((a && a.codecName) || '').trim().toLowerCase();
+    return c !== '' && c !== 'none' && c !== 'unknown' && c.indexOf('av3a') !== 0;
+  }
+  function preferredAudioIdx(probe, hint) {
+    const auds = (probe && probe.audios) || [];
+    if (!auds.length) return 0;
+    if (typeof hint === 'number' && hint >= 0 && hint < auds.length && audioTrackDecodable(auds[hint])) return hint;
+    if (audioTrackDecodable(auds[0])) return 0;
+    for (let i = 0; i < auds.length; i++) {
+      if (String(auds[i].codecName || '').toLowerCase() === 'aac' && audioTrackDecodable(auds[i])) return i;
+    }
+    for (let i = 0; i < auds.length; i++) if (audioTrackDecodable(auds[i])) return i;
+    return 0;
+  }
+  function needsAudioTranscodeNow(probe) {
+    if (!probe || !Array.isArray(probe.audios) || !probe.audios.length) return false;
+    const a = probe.audios[0];
+    if (!audioTrackDecodable(a)) return true;
+    const c = String(a.codecName || '').trim().toLowerCase();
+    if (c === 'aac' || c === 'mp3') return false;
+    const ua = navigator.userAgent || '';
+    if (/Android/i.test(ua) || window.MSApp) return false;
+    if (/Edg\/|EdgA\//.test(ua)) return c !== 'ac3' && c !== 'eac3';
+    return true;
+  }
 
   async function viewPlayer(view, r) {
     const id = r.params.id;
@@ -1081,8 +1107,13 @@
     let directRetried = false, manualServer = false;
     let totalDuration = 0, seekBase = 0, dragging = false;
     let left = false, infoPoll = null, pollGen = 0;
-    onLeave(() => { left = true; pollGen++; if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; } });
-    let audioIndex = 0, activeMenu = '';
+    let silentTimer = null;
+    onLeave(() => {
+      left = true; pollGen++;
+      if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; }
+      if (silentTimer) { clearTimeout(silentTimer); silentTimer = null; }
+    });
+    let audioIndex = 0, audioTouched = false, activeMenu = '';
     let subCtl = null, subDrawerCleanup = null;
     let rate = Number(localStorage.getItem('ms_rate') || 1) || 1;
     let colorFix = localStorage.getItem('ms_colorfix') === '1'; // 转码正色：HDR/广色域不直通，强制色调映射转码
@@ -1164,39 +1195,82 @@
       const art = artUrl.replace(/'/g, '%27');
       view.style.setProperty('--player-art', art ? `url('${art}')` : 'none');
       render(art);
-      // 未探测过或探测暂时失败时都要回查：服务端每次 /info 都会重试后台探测。
-      if (!info.iso && knownDuration() <= 0) pollInfoDuration(0);
+      if (info.probe && !audioTouched) audioIndex = preferredAudioIdx(info.probe, info.preferredAudioIndex);
+      // 未探测过或探测暂时失败时都要回查（时长已知也要拿音轨列表与编码信息）。
+      if (!info.iso && (knownDuration() <= 0 || !info.probe || info.probePending)) pollInfoDuration(0);
     }
-    // 远端 ffprobe 在后台跑，拿到时长/编码信息后回填进度条与播放策略，
+    function clearSilentAudioCheck() {
+      if (silentTimer) { clearTimeout(silentTimer); silentTimer = null; }
+    }
+    // 302 直连在 AC3/EAC3/DTS/TrueHD 下会出现“画面正常、currentTime 前进、error 为 null，
+    // 但音频解码字节数为 0”的静默无声。用解码字节数实测当前设备是否真的解出了声音。
+    function armSilentAudioCheck() {
+      clearSilentAudioCheck();
+      if (!video || streamKind !== 'direct') return;
+      if (typeof video.webkitAudioDecodedByteCount !== 'number') return;
+      let baseMediaTime = -1, ticks = 0;
+      const sample = () => {
+        silentTimer = null;
+        if (left || !video || streamKind !== 'direct' || !video.src) return;
+        if (video.muted || video.volume === 0 || video.seeking || video.readyState < 2) {
+          if (++ticks < 20) silentTimer = setTimeout(sample, 1500);
+          return;
+        }
+        const audioBytes = Number(video.webkitAudioDecodedByteCount) || 0;
+        if (audioBytes > 512) { clearSilentAudioCheck(); return; }
+        const curTime = Number(video.currentTime) || 0;
+        if (baseMediaTime < 0) baseMediaTime = curTime;
+        if ((curTime - baseMediaTime >= 1.5 && audioBytes === 0) || ++ticks >= 14) {
+          clearSilentAudioCheck();
+          const at = Math.max(0, Math.floor(curTime || pendingResume || 0));
+          toast('当前浏览器无法解码原画音轨（有画面但无声），已切换转封装并转 AAC 音轨', 'info', 3200);
+          startStreamWithMode(audioServerMode(), at);
+          return;
+        }
+        silentTimer = setTimeout(sample, 1500);
+      };
+      silentTimer = setTimeout(sample, 2500);
+    }
+    function audioServerMode() {
+      if (colorFix && info && info.toneMap) return 'transcode';
+      return (info && info.compatMode === 'transcode') ? 'transcode' : 'remux';
+    }
+    // 远端 ffprobe 在后台跑，拿到时长/编码/音轨信息后回填进度条与播放策略，
     // 不阻塞起播请求。轮询只保留一条链，页面离开/画质切换后的旧响应不会覆盖状态。
     function pollInfoDuration(tries) {
       if (left || tries > 40) return;
-      if (knownDuration() > 0 && !info.durationPending) return;
+      if (knownDuration() > 0 && info.probe) return;
       if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; }
       const gen = pollGen;
       infoPoll = setTimeout(async () => {
         infoPoll = null;
         if (left || gen !== pollGen) return;
-        if (knownDuration() > 0 && !info.durationPending) return;
+        if (knownDuration() > 0 && info.probe) return;
         try {
           const j = await api(`/api/play/${encodeURIComponent(id)}/info`);
           if (left || gen !== pollGen) return;
           const d = Number(j.duration) || 0;
           if (d > 0 || j.probe) {
-            if (d > 0) Object.assign(info, j); // 0 不能覆盖已知时长
+            Object.assign(info, j);
+            if (j.probe) info.probe = j.probe;
+            if (d > 0) info.duration = d;
             setDuration(d);
+            if (!audioTouched && info.probe) audioIndex = preferredAudioIdx(info.probe, info.preferredAudioIndex);
             const strat = $('#pStrategy');
             if (strat && j.reason) strat.textContent = j.reason;
             const badge = $('#pModeBadge');
             if (badge && j.mode === 'remux' && !(colorFix && j.toneMap)) { badge.textContent = j.toneMap ? (j.hdr || 'HDR') + ' 原画直通' : '无损转封装'; badge.className = 'badge ok'; }
             const vcell = view.querySelectorAll('.info-cell .v');
-            if (vcell && vcell.length >= 4 && j.probe) {
-              vcell[1].textContent = probeDesc(j.probe);
-              vcell[2].textContent = audioDescOf(j.probe);
+            if (vcell && vcell.length >= 3 && info.probe) {
+              vcell[1].textContent = probeDesc(info.probe);
+              vcell[2].textContent = audioDescOf(info.probe);
             }
             if (activeMenu === 'audio') openMenu(activeMenu);
             updateControls();
-            return;
+            if (j.probe && streamKind === 'direct' && video && typeof video.webkitAudioDecodedByteCount !== 'number' && needsAudioTranscodeNow(info.probe)) {
+              startStreamWithMode(audioServerMode(), Math.max(0, Math.floor(displayTime())));
+            }
+            if (info.probe && knownDuration() > 0) return;
           }
         } catch (e) {}
         pollInfoDuration(tries + 1);
@@ -1381,7 +1455,7 @@
       const u = streamKind === 'direct'
         ? external302URL(false)
         : (streamKind === 'proxy' ? location.origin + info.directUrl
-          : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (streamMode || 'remux') + (audioIndex ? '&aidx=' + audioIndex : ''));
+          : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (streamMode || 'remux') + '&aidx=' + audioIndex);
       copyText(u, '当前浏览器不支持投屏，已复制播放地址');
     }
     // 播放列表侧栏高度与 16:9 舞台保持同步，避免侧栏内容把整行网格撑高
@@ -1494,7 +1568,7 @@
         const u = streamKind === 'direct'
           ? external302URL(false)
           : (streamKind === 'proxy' ? location.origin + info.directUrl
-            : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (streamMode || 'remux') + (audioIndex ? '&aidx=' + audioIndex : '') + (encOverride ? '&enc=' + encOverride : ''));
+            : location.origin + info.streamUrl + '?t=' + Math.floor(seekBase) + '&q=' + quality + '&mode=' + (streamMode || 'remux') + '&aidx=' + audioIndex + (encOverride ? '&enc=' + encOverride : ''));
         copyText(u, '播放地址已复制');
       });
       $('#pToggle').addEventListener('click', () => {
@@ -1517,6 +1591,7 @@
           const idx = Number(val.slice(2));
           closeMenu();
           if (idx === audioIndex) return;
+          audioTouched = true;
           audioIndex = idx;
           switchAudio();
         } else if (activeMenu === 'quality') {
@@ -1603,7 +1678,11 @@
           setOverlay(overlayHTML('spin', '缓冲中…', desc));
         }
       });
-      video.addEventListener('error', () => onVideoError());
+      video.addEventListener('error', () => { clearSilentAudioCheck(); onVideoError(); });
+      video.addEventListener('seeking', () => { if (streamKind === 'direct') armSilentAudioCheck(); });
+      video.addEventListener('volumechange', () => {
+        if (video && !video.muted && video.volume > 0 && streamKind === 'direct' && silentTimer === null) armSilentAudioCheck();
+      });
       video.addEventListener('ended', () => {
         saveProgress(false);
         updateControls();
@@ -1748,9 +1827,11 @@
       try { video.playbackRate = rate; } catch (e) {}
       video.play().catch(() => {});
       updateControls();
+      armSilentAudioCheck();
     }
 
     function tryProxy(at) {
+      clearSilentAudioCheck();
       streamKind = 'proxy';
       streamMode = '';
       seekBase = 0;
@@ -1785,9 +1866,10 @@
         isRemux ? (tone ? `${info.hdr || 'HDR'} 原画直通：仅无损转封装为 fMP4，不重新编码，秒开可拖进度` : '仅转换容器封装，不重新编码，画质无损、起播快')
           : tone ? `${info.hdr || 'HDR'} 片源经 GPU（libplacebo）色调映射转为 SDR BT.709；由 ${encName} 编码`
             : `浏览器无法直接解码，由 ${encName} 转码兜底`);
+      clearSilentAudioCheck();
       const qs = new URLSearchParams({ t: String(at), q: quality, mode });
       if (encOverride) qs.set('enc', encOverride);
-      if (audioIndex > 0) qs.set('aidx', String(audioIndex));
+      qs.set('aidx', String(audioIndex));
       setOverlay(overlayHTML('spin', ((isRemux ? (tone ? '原画直通 · 无损转封装…' : '正在无损转封装…') : (tone ? 'HDR 色调映射处理中…' : '转码兜底起播中…')) + (at ? ' · ' + fmtTime(at) : '')),
         isRemux ? (tone ? '仅换封装不重新编码，秒开可拖进度' : '仅转换封装格式，秒开无损')
           : (tone ? `将 ${info.hdr || 'HDR'} 转换为标准 BT.709 SDR 色彩` : `由 ${encName} 加速`)));
@@ -1808,6 +1890,12 @@
       directRetried = false;
       if (forceColor) { startStreamWithMode('transcode', at); return; }
       if (!info.iso && !encOverride) {
+        if (needsAudioTranscodeNow(info.probe)) {
+          const ac = String((info.probe.audios[0] && info.probe.audios[0].codecName) || '特殊编码').toUpperCase();
+          toast(`默认音轨 ${ac} 当前浏览器不支持解码，已切换无损转封装并转 AAC 音轨（视频原画不压缩）`, 'info', 3400);
+          startStreamWithMode(audioServerMode(), at);
+          return;
+        }
         tryDirect(at, false);
         return;
       }
@@ -1816,6 +1904,7 @@
 
     function onVideoError(reason) {
       clearWatchdog();
+      clearSilentAudioCheck();
       if (!video || !info) return;
       const code = video.error ? video.error.code : 0;
       if (info.toneMap && streamKind === 'stream') {

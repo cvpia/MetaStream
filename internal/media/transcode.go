@@ -176,9 +176,16 @@ func BuildStreamArgs(o StreamOptions) []string {
 	}
 	args = append(args, o.PreInput...)
 	args = append(args, "-i", o.Input)
-	audioMap := "0:a:0?"
+	// Optional audio mapping (`?`) silently drops the audio stream and outputs a
+	// video-only MP4 (picture plays, zero sound) when the map index is invalid.
+	// Once probe confirms audio exists, map it strictly so failure triggers fallback.
+	audioSuffix := "?"
+	if o.Probe != nil && o.AudioIndex >= 0 && o.AudioIndex < len(o.Probe.Audios) {
+		audioSuffix = ""
+	}
+	audioMap := "0:a:0" + audioSuffix
 	if o.AudioIndex > 0 {
-		audioMap = fmt.Sprintf("0:a:%d?", o.AudioIndex)
+		audioMap = fmt.Sprintf("0:a:%d%s", o.AudioIndex, audioSuffix)
 	}
 	args = append(args, "-map", "0:v:0", "-map", audioMap, "-sn", "-dn")
 

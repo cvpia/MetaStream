@@ -1064,20 +1064,31 @@ func (c *Client) DownURLWithUA(ctx context.Context, pickCode, userAgent string) 
 	if err != nil {
 		return nil, err
 	}
+	return parseDownURLBody(body, key)
+}
+
+func parseDownURLBody(body []byte, key Key) (*DownloadInfo, error) {
 	var r struct {
 		basicResp
-		Encoded string `json:"data"`
+		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, fmt.Errorf("下载链接响应异常: %w", err)
 	}
+	// Check state/errno/error BEFORE decoding data: on errors 115 returns
+	// "data":[] which previously failed string unmarshal and hid "请重新登录".
 	if err := r.err(); err != nil {
 		return nil, err
 	}
-	if r.Encoded == "" {
+	var encoded string
+	rawData := bytes.TrimSpace(r.Data)
+	if len(rawData) > 0 && rawData[0] == '"' {
+		_ = json.Unmarshal(rawData, &encoded)
+	}
+	if encoded == "" {
 		return nil, errors.New("下载链接为空")
 	}
-	plain, err := M115Decode(r.Encoded, key)
+	plain, err := M115Decode(encoded, key)
 	if err != nil {
 		return nil, fmt.Errorf("下载链接解密失败: %w", err)
 	}

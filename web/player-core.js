@@ -104,6 +104,37 @@
     const s = window.MS && window.MS.shared;
     if (s && s.toast) s.toast(msg, kind || 'info');
   }
+  function audioTrackDecodable(a) {
+    const c = String((a && a.codecName) || '').trim().toLowerCase();
+    return c !== '' && c !== 'none' && c !== 'unknown' && c.indexOf('av3a') !== 0;
+  }
+  function preferredAudioIdx(probe, hint) {
+    const auds = (probe && probe.audios) || [];
+    if (!auds.length) return 0;
+    if (typeof hint === 'number' && hint >= 0 && hint < auds.length && audioTrackDecodable(auds[hint])) return hint;
+    if (audioTrackDecodable(auds[0])) return 0;
+    for (let i = 0; i < auds.length; i++) {
+      const c = String(auds[i].codecName || '').toLowerCase();
+      if (c === 'aac' && audioTrackDecodable(auds[i])) return i;
+    }
+    for (let i = 0; i < auds.length; i++) if (audioTrackDecodable(auds[i])) return i;
+    return 0;
+  }
+  // Chrome/Chromium cannot decode AC3/EAC3/DTS/TrueHD in 302 direct: video plays
+  // with zero audio and video.error === null. Android MediaCodec and Edge on
+  // Windows often DO decode AC3/EAC3, so those devices try 302 first and are
+  // guarded by the webkitAudioDecodedByteCount watchdog instead.
+  function needsAudioTranscodeNow(probe) {
+    if (!probe || !Array.isArray(probe.audios) || !probe.audios.length) return false;
+    const a = probe.audios[0];
+    if (!audioTrackDecodable(a)) return true;
+    const c = String(a.codecName || '').trim().toLowerCase();
+    if (c === 'aac' || c === 'mp3') return false;
+    const ua = navigator.userAgent || '';
+    if (/Android/i.test(ua) || window.MSApp) return false;
+    if (/Edg\/|EdgA\//.test(ua)) return c !== 'ac3' && c !== 'eac3';
+    return true;
+  }
 
   /**
    * 创建播放控制器。
@@ -134,6 +165,8 @@
     let rate = Number(prefs.rate) || 1;
     let colorFix = !!prefs.colorFix; // 转码正色：HDR/广色域不直通，强制色调映射转码为 SDR BT.709
     let audioIndex = 0;       // index of selected audio track (0 = default)
+    let audioTouched = false; // user explicitly picked a track
+    let silentTimer = null;   // 302 silent-audio watchdog timer
     let watchdog = null;
     let destroyed = false;
     let started = false;
@@ -228,36 +261,86 @@
     }
     function clearBuffer() { emit('buffer', { show: false }); }
 
+    function clearSilentAudioCheck() {
+      if (silentTimer) { clearTimeout(silentTimer); silentTimer = null; }
+    }
+    // Detect "video playing, audio decoded bytes stay 0" on 302 direct. Unlike
+    // audio tracks codecs lists, decoded byte counts reflect what THIS device's
+    // decoder actually managed to decode (no false positives on Edge/Android TV).
+    function armSilentAudioCheck() {
+      clearSilentAudioCheck();
+      if (!video || streamKind !== 'direct') return;
+      if (typeof video.webkitAudioDecodedByteCount !== 'number') return;
+      let baseMediaTime = -1, ticks = 0;
+      const sample = () => {
+        silentTimer = null;
+        if (destroyed || !video || streamKind !== 'direct' || !video.src) return;
+        if (video.muted || video.volume === 0 || video.seeking || video.readyState < 2) {
+          if (++ticks < 20) silentTimer = setTimeout(sample, 1500);
+          return;
+        }
+        const audioBytes = Number(video.webkitAudioDecodedByteCount) || 0;
+        if (audioBytes > 512) { clearSilentAudioCheck(); return; } // confirmed audible
+        const curTime = Number(video.currentTime) || 0;
+        if (baseMediaTime < 0) baseMediaTime = curTime;
+        if ((curTime - baseMediaTime >= 1.5 && audioBytes === 0) || ++ticks >= 14) {
+          clearSilentAudioCheck();
+          const at = Math.max(0, Math.floor(curTime || pendingResume || 0));
+          toastFn('当前浏览器无法解码原画音轨（有画面但无声音），已切换转封装并转 AAC 音轨', 'info');
+          startStreamWithMode(audioServerMode(), at);
+          return;
+        }
+        silentTimer = setTimeout(sample, 1500);
+      };
+      silentTimer = setTimeout(sample, 2500);
+    }
+    function audioServerMode() {
+      if (colorFix && info && info.toneMap) return 'transcode';
+      return (info && info.compatMode === 'transcode') ? 'transcode' : 'remux';
+    }
+    function applyProbeInfo(j) {
+      if (!j) return;
+      const hasProbe = !!j.probe;
+      info = Object.assign({}, info, j);
+      if (hasProbe) info.probe = j.probe;
+      setDuration(j.duration);
+      if (!audioTouched && info.probe) audioIndex = preferredAudioIdx(info.probe, info.preferredAudioIndex);
+      emit('info', info);
+      emit('time', snapshot());
+      // Non-Chromium browsers lack webkitAudioDecodedByteCount: switch silent 302
+      // streams once probe proves the default track is incompatible.
+      if (hasProbe && streamKind === 'direct' && video && typeof video.webkitAudioDecodedByteCount !== 'number' && needsAudioTranscodeNow(info.probe)) {
+        const at = Math.max(0, Math.floor(displayTime()));
+        startStreamWithMode(audioServerMode(), at);
+      }
+    }
+
     async function load() {
       info = await api('/api/play/' + encodeURIComponent(id) + '/info');
       setDuration(info.duration);
+      if (info.probe) audioIndex = preferredAudioIdx(info.probe, info.preferredAudioIndex);
       skip = loadSkip(id);
       emit('info', info);
-      // 未探测过或探测暂时失败时都要回查：服务端每次 /info 都会重试后台探测。
-      if (!info.iso && duration() <= 0) pollDuration(0);
+      // 未探测过或探测暂时失败时都要回查（即便时长已知，音轨列表也要拿到）：服务端每次 /info 都会重试后台探测。
+      if (!info.iso && (duration() <= 0 || !info.probe || info.probePending)) pollDuration(0);
       return info;
     }
-    // 远端 ffprobe 在后台跑：拿到时长与编码信息后回填进度条与策略，不阻塞起播。
-    // 探测慢时不能只试 10 秒就放弃，否则时长会永远停在 --:--、进度条 max=1。
+    // 远端 ffprobe 在后台跑：拿到时长与编码信息后回填进度条、音轨列表与策略，不阻塞起播。
     // destroyed / 代数检查保证切画质、离开页面后的旧响应不会覆盖状态。
     function pollDuration(tries) {
-      if (destroyed || duration() > 0) return;
+      if (destroyed || (duration() > 0 && info && info.probe)) return;
       if (tries > 40) return; // 约 1 分钟后停止，期间每 3 秒回查一次
       if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; }
       const gen = pollGen;
       infoPoll = setTimeout(async () => {
         infoPoll = null;
-        if (destroyed || gen !== pollGen || duration() > 0) return;
+        if (destroyed || gen !== pollGen || (duration() > 0 && info && info.probe)) return;
         try {
           const j = await api('/api/play/' + encodeURIComponent(id) + '/info');
           if (destroyed || gen !== pollGen) return;
-          const d = Number(j.duration) || 0;
-          if (d > 0) {
-            info = Object.assign({}, info, j);
-            setDuration(d);
-            emit('info', info);
-            emit('time', snapshot());
-            return;
+          if (Number(j.duration) > 0 || j.probe) {
+            applyProbeInfo(j);
+            if (info.probe) return;
           }
         } catch (e) {}
         pollDuration(tries + 1);
@@ -281,9 +364,11 @@
       video.load();
       applyRate();
       video.play().catch(() => {});
+      armSilentAudioCheck();
     }
 
     function tryProxy(at) {
+      clearSilentAudioCheck();
       streamKind = 'proxy';
       streamMode = '';
       seekBase = 0;
@@ -319,9 +404,10 @@
       const desc = isRemux ? (tone ? '仅换封装不重新编码，秒开可拖进度' : '仅转换封装格式，秒开无损')
         : (tone ? ('将 ' + (info.hdr || 'HDR') + ' 转换为标准 BT.709 SDR 色彩' + (isColorFix ? '（修正直通偏色）' : '')) : ('由 ' + encName + ' 加速'));
       setBuffer(title, desc, true);
+      clearSilentAudioCheck();
       const qs = new URLSearchParams({ t: String(at), q: quality, mode });
       if (encOverride) qs.set('enc', encOverride);
-      if (audioIndex > 0) qs.set('aidx', String(audioIndex));
+      qs.set('aidx', String(audioIndex));
       video.src = info.streamUrl + '?' + qs.toString() + '&k=' + Date.now();
       video.load();
       applyRate();
@@ -340,10 +426,18 @@
       directRetried = false;
       introChecked = false;
       outroFired = false;
-      // 非 ISO 一律先走 302 原画直连（不限容器/编码）；只有用户主动开启「转码正色」
-      // 或主动选择软件转码时才跳过 302。失败后的去向由 onVideoError 决定。
+      // 非 ISO 且默认音轨浏览器可解码时优先 302 原画直连；已知音轨浏览器解不了
+      // （如 Chrome 下的 EAC3/DTS/TrueHD）直接走 remux 转 AAC，避免无声播放。
       if (colorFix && info.toneMap) { startStreamWithMode('transcode', at); return; }
-      if (!info.iso && !encOverride) { tryDirect(at, false); return; }
+      if (!info.iso && !encOverride) {
+        if (needsAudioTranscodeNow(info.probe)) {
+          toastFn('原画默认音轨（' + String(info.probe.audios[0].codecName || '特殊编码').toUpperCase() + '）当前浏览器不支持解码，已切换无损转封装并转 AAC 音轨', 'info');
+          startStreamWithMode(audioServerMode(), at);
+          return;
+        }
+        tryDirect(at, false);
+        return;
+      }
       startStreamWithMode(info.mode === 'direct' || !info.mode ? 'remux' : info.mode, at);
     }
 
@@ -517,6 +611,7 @@
       const auds = (info.probe && info.probe.audios) || [];
       if (idx === audioIndex) return;
       if (auds.length && idx >= auds.length) idx = 0;
+      audioTouched = true;
       audioIndex = idx;
       emit('audio', audioIndex);
       if (!started) return;
@@ -578,7 +673,7 @@
       if (streamKind === 'direct') return directExternalURL(false);
       if (streamKind === 'proxy' && info.proxyUrl) return origin + info.proxyUrl;
       const qs = new URLSearchParams({ t: String(Math.floor(seekBase)), q: quality, mode: streamMode || 'remux' });
-      if (audioIndex > 0) qs.set('aidx', String(audioIndex));
+      qs.set('aidx', String(audioIndex));
       if (encOverride) qs.set('enc', encOverride);
       return origin + (info.streamUrl || ('/api/play/' + encodeURIComponent(id) + '/stream')) + '?' + qs.toString();
     }
@@ -627,7 +722,11 @@
         : '服务器正在转换并传输数据流（转码兜底）…';
       setBuffer('缓冲中…', desc, false);
     }, { signal: sig });
-    video.addEventListener('error', () => onVideoError(), { signal: sig });
+    video.addEventListener('error', () => { clearSilentAudioCheck(); onVideoError(); }, { signal: sig });
+    video.addEventListener('seeking', () => { if (streamKind === 'direct') armSilentAudioCheck(); }, { signal: sig });
+    video.addEventListener('volumechange', () => {
+      if (!video.muted && video.volume > 0 && streamKind === 'direct' && silentTimer === null) armSilentAudioCheck();
+    }, { signal: sig });
     video.addEventListener('volumechange', () => {
       emit('volume', { volume: video.volume, muted: video.muted });
     }, { signal: sig });
@@ -714,6 +813,7 @@
       destroyed = true;
       pollGen++;
       clearWatchdog();
+      clearSilentAudioCheck();
       if (isoPoll) { clearInterval(isoPoll); isoPoll = null; }
       if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; }
       if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }

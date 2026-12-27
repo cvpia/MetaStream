@@ -87,7 +87,8 @@ adb install -r android/dist/MetaStream-android.apk            # 或把 APK 传�
    - **115 秒下**（任务立即完成）且目录内已生成视频文件时，立刻扫描入库并生成 STRM，马上可播；
    - 仍在下载的任务立即返回提示，并由服务端后台监听（每 15 秒检查一次，最长 **20 分钟**），只有任务状态为**已完成**才自动入库（绝不抓取下载中的半成品）；更久未完成的资源可在 115 App 的「云下载」里查看进度，完成后到影视库「补生成 STRM」即可。
 6. 打开播放页：
-   - `direct`：**所有非 ISO 文件一律优先 302 跳转 115 CDN**；`/api/play/{id}/direct` 按请求方自身的 `User-Agent` 向 115 取链并分 UA 缓存（115 CDN 会校验取链 UA 与播放 UA 一致，不一致返回 403），且关闭 Referer 发送；
+   - `direct`：**非 ISO 且默认音轨浏览器可解码（AAC/MP3 等）时优先 302 跳转 115 CDN**；`/api/play/{id}/direct` 按请求方自身的 `User-Agent` 向 115 取链并分 UA 缓存（115 CDN 会校验取链 UA 与播放 UA 一致，不一致返回 403），且关闭 Referer 发送；
+   - **无声自动修复**：Chrome 等浏览器对 AC3/EAC3/DTS/TrueHD/AV3A 音轨会出现“有画面但无声、`video.error` 为空”的静默无声。已知默认音轨浏览器不兼容时（Android WebView / Edge 部分 Dolby 能力除外）直接走 `remux`（视频 `-c:v copy` 原画无损，音轨转 AAC 立体声）；302 直连起播后还有静音看门狗实测 `webkitAudioDecodedByteCount`（用户主动静音时不检测），确认无声后自动从当前位置切到服务器转封装并提示；remux 已知音轨使用严格映射（不用 `?` 静默丢音轨），fMP4 仅直拷 AAC；ffmpeg 缺解码器报错（含 `codec none`/`av3a`）会自动切换备用音轨（优先 AAC），且首分片（moof）输出前失败可继续走编码/音轨回退链；
    - 302 失败默认**不会自动切到服务器转发 `/proxy` 或 remux/transcode**，避免 NAS 悄悄产生大量上传流量：页面会提示改用外部播放器 302 原画（`/api/play/{id}/direct?key=...` 免登录 Cookie）或手动开启服务器转封装；如需浏览器播不了的 MKV 自动回退，可在「系统设置 → 播放与硬件加速 → 302 失败自动回退服务器转封装/转码」开启 `directFallback`；
    - `remux`：仅封装转 fMP4（-c copy），CPU 占用极低（仅在用户手动选择兜底或开启自动回退时触发）；
    - `transcode`：硬件编码（NVENC > QSV > AMF），失败自动回退软件编码（libx264 + AAC），输出 fMP4 流；

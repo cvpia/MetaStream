@@ -393,8 +393,15 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 				item.Duration = e.probe.Duration
 				_ = s.st.UpdateItem(item.ID, func(dst *store.LibItem) { dst.Duration = e.probe.Duration })
 			}
-		} else if strings.TrimSpace(cfg.Pan115.Cookie) != "" {
-			resp["durationPending"] = true
+			resp["durationPending"] = item.Duration <= 0
+			resp["probePending"] = false
+			resp["preferredAudioIndex"] = media.DefaultAudioIndex(e.probe)
+			resp["audioDirect"] = media.AudioDirectCompatible(e.probe)
+		} else {
+			// probePending tells clients to keep polling /info until audio tracks
+			// arrive even when duration was already known (STRM scan).
+			resp["probePending"] = strings.TrimSpace(cfg.Pan115.Cookie) != ""
+			resp["durationPending"] = item.Duration <= 0 && strings.TrimSpace(cfg.Pan115.Cookie) != ""
 		}
 		s.startBackgroundProbe(item, cfg)
 	}
@@ -710,18 +717,22 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 		input = u
 	}
 
-	aidx, _ := strconv.Atoi(q.Get("aidx"))
-	if aidx < 0 {
-		aidx = 0
+	aidx := media.DefaultAudioIndex(probe)
+	if q.Get("aidx") != "" {
+		if v, err := strconv.Atoi(q.Get("aidx")); err == nil && v >= 0 {
+			aidx = v
+		}
 	}
 	if probe != nil && len(probe.Audios) > 0 && aidx >= len(probe.Audios) {
-		aidx = 0
-	}
-	// AV3A (av3a) and similar tracks have no ffmpeg decoder (codecName == "").
-	// Default to a compatible audio track (e.g. AAC) instead of failing to
-	// decode the unsupported default track.
-	if probe != nil && aidx < len(probe.Audios) && strings.TrimSpace(probe.Audios[aidx].CodecName) == "" {
 		aidx = media.DefaultAudioIndex(probe)
+	}
+	// AV3A and similar tracks have no ffmpeg decoder (codecName "", "none" or
+	// "av3a"). Default to a decodable track (e.g. AAC) instead of failing or
+	// silently producing an audio-less stream.
+	if probe != nil && aidx < len(probe.Audios) && !media.AudioDecodableByFFmpeg(probe.Audios[aidx]) {
+		alt := media.DefaultAudioIndex(probe)
+		log.Printf("play stream %s audio track %d codec=%q has no decoder, using track %d", id, aidx, probe.Audios[aidx].CodecName, alt)
+		aidx = alt
 	}
 	base := media.StreamOptions{
 		Mode: mode, Input: input, Start: start, Remote: !iso, UserAgent: playUA,
@@ -863,7 +874,7 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 		log.Printf("play stream %s attempt %d failed (reqMode=%s attMode=%s enc=%s tone=%s aidx=%d): %v", id, i, mode, att.Mode, att.Encoder, att.ToneMapEngine, att.AudioIndex, err)
 		// If the audio stream itself cannot be decoded, retry remaining fallbacks
 		// with a compatible audio track (e.g. AAC) instead of repeating failures.
-		if !switchedAudio && strings.Contains(msg, "no decoder found") {
+		if !switchedAudio && media.IsAudioDecoderError(msg) {
 			if altAudio := media.FallbackAudioIndex(probe, att.AudioIndex); altAudio >= 0 {
 				switchedAudio = true
 				log.Printf("play stream %s switching audio track %d -> %d after decoder failure", id, att.AudioIndex, altAudio)
@@ -912,12 +923,31 @@ func runFFmpegAttempt(ctx context.Context, w http.ResponseWriter, ffmpeg string,
 	}
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 128*1024)
+	moofTag := []byte("moof")
 	var total int64
 	headerSet := false
+	moofSeen := false
+	var carry [3]byte
 	var writeErr error
 	for {
 		nr, er := stdout.Read(buf)
 		if nr > 0 {
+			if !moofSeen {
+				// Check boundary-straddling occurrences without copying the chunk.
+				if bytes.Contains(buf[:nr], moofTag) {
+					moofSeen = true
+				} else {
+					var win [7]byte
+					nw := copy(win[:3], carry[:])
+					copy(win[3:3+nw], buf[:min(nr, 4)])
+					if bytes.Contains(win[:3+min(nr, 4)], moofTag) {
+						moofSeen = true
+					}
+				}
+				if nr >= 3 {
+					copy(carry[:], buf[nr-3:nr])
+				}
+			}
 			if !headerSet {
 				setStreamHeaders(w)
 				w.WriteHeader(200)
@@ -938,11 +968,17 @@ func runFFmpegAttempt(ctx context.Context, w http.ResponseWriter, ffmpeg string,
 		}
 	}
 	waitErr := cmd.Wait()
-	if total > 0 {
-		if writeErr != nil {
-			return total, nil // client disconnected; not an error
-		}
+	if writeErr != nil {
+		return total, nil // client disconnected; not an error
+	}
+	// An fMP4 header (ftyp+empty moov) alone is unplayable: if ffmpeg exited with
+	// an error before emitting any media fragment, report failure so the caller
+	// can try the next encoder or fallback audio track.
+	if total > 0 && (moofSeen || waitErr == nil) {
 		return total, nil
+	}
+	if waitErr != nil && total > 0 {
+		log.Printf("play stream ffmpeg exited before first fragment (bytes=%d): %v", total, waitErr)
 	}
 	msg := strings.TrimSpace(errBuf.String())
 	if msg == "" {

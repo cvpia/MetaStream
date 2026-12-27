@@ -399,9 +399,9 @@ func DecideMode(p *ProbeInfo, fileName string) (mode string, reason string) {
 	if len(p.Audios) > 0 {
 		acodec = strings.ToLower(p.Audios[aidx].CodecName)
 	}
-	// 首音轨无解码器（如 AV3A，codecName 为空）时不做原文件 302 直通，避免浏览器
+	// 首音轨无解码器（如 AV3A，codecName 为空/none/av3a）时不做原文件 302 直通，避免浏览器
 	// 默认选中该音轨后无声；改走 remux 以显式映射兼容音轨。
-	unknownDefaultAudio := len(p.Audios) > 0 && strings.TrimSpace(p.Audios[0].CodecName) == ""
+	unknownDefaultAudio := len(p.Audios) > 0 && !AudioDecodableByFFmpeg(p.Audios[0])
 	// 原画直通优先：不重新编码。HDR/DV 也原样输出（保留 HDR/DV 元数据），
 	// 由浏览器/系统自带的硬件解码负责显示；只有浏览器确实播放失败时，
 	// 前端才回退到 GPU（libplacebo）色调映射转码。
@@ -444,6 +444,8 @@ func DecideMode(p *ProbeInfo, fileName string) (mode string, reason string) {
 func AudioCanCopy(p *ProbeInfo) bool { return AudioCanCopyAt(p, 0) }
 
 // AudioCanCopyAt reports whether the selected audio stream can be copied into fMP4.
+// Only AAC is copied: MP3-in-fMP4 is not reliably decoded on Safari/TV WebViews and
+// Chrome silently drops AC3/EAC3/DTS audio, so everything else is converted to AAC.
 func AudioCanCopyAt(p *ProbeInfo, idx int) bool {
 	if p == nil {
 		// Unknown codec without probe info: transcode audio to AAC instead of
@@ -456,30 +458,64 @@ func AudioCanCopyAt(p *ProbeInfo, idx int) bool {
 	if idx < 0 || idx >= len(p.Audios) {
 		idx = 0
 	}
-	switch strings.ToLower(p.Audios[idx].CodecName) {
+	return strings.ToLower(strings.TrimSpace(p.Audios[idx].CodecName)) == "aac"
+}
+
+// AudioDecodableByFFmpeg reports whether ffmpeg can decode this audio track.
+// AV3A tracks often surface with an empty/"none"/"av3a" codecName while the
+// bundled ffmpeg build has no AV3A decoder.
+func AudioDecodableByFFmpeg(a StreamInfo) bool {
+	c := strings.ToLower(strings.TrimSpace(a.CodecName))
+	if c == "" || c == "none" || c == "unknown" {
+		return false
+	}
+	return !strings.HasPrefix(c, "av3a")
+}
+
+// IsAudioDecoderError matches ffmpeg stderr messages indicating that no decoder
+// exists for the selected audio stream (as opposed to encoder/network failures).
+func IsAudioDecoderError(msg string) bool {
+	m := strings.ToLower(msg)
+	if strings.Contains(m, "no decoder found") || strings.Contains(m, "no such decoder") ||
+		strings.Contains(m, "failed to find decoder") || strings.Contains(m, "cannot find a decoder") {
+		return true
+	}
+	return strings.Contains(m, "decoder") && strings.Contains(m, "not found for input stream")
+}
+
+// AudioDirectCompatible reports whether the container's default (first) audio
+// track is natively decodable by desktop Chromium browsers in 302 direct mode.
+func AudioDirectCompatible(p *ProbeInfo) bool {
+	if p == nil || len(p.Audios) == 0 {
+		return true
+	}
+	if !AudioDecodableByFFmpeg(p.Audios[0]) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Audios[0].CodecName)) {
 	case "aac", "mp3":
 		return true
 	}
 	return false
 }
 
-// DefaultAudioIndex picks the default audio track index. Tracks with an empty
-// codecName (e.g. AV3A `av3a`, which ffmpeg has no decoder for) are skipped in
-// favour of AAC first, then the first track with a known codec.
+// DefaultAudioIndex picks the default audio track index. Tracks without an ffmpeg
+// decoder (e.g. AV3A with empty/none/av3a codecName) are skipped in favour of AAC
+// first, then the first ffmpeg-decodable track.
 func DefaultAudioIndex(p *ProbeInfo) int {
 	if p == nil || len(p.Audios) == 0 {
 		return 0
 	}
-	if strings.TrimSpace(p.Audios[0].CodecName) != "" {
+	if AudioDecodableByFFmpeg(p.Audios[0]) {
 		return 0
 	}
 	for i, a := range p.Audios {
-		if strings.ToLower(strings.TrimSpace(a.CodecName)) == "aac" {
+		if strings.ToLower(strings.TrimSpace(a.CodecName)) == "aac" && AudioDecodableByFFmpeg(a) {
 			return i
 		}
 	}
 	for i, a := range p.Audios {
-		if strings.TrimSpace(a.CodecName) != "" {
+		if AudioDecodableByFFmpeg(a) {
 			return i
 		}
 	}
@@ -487,29 +523,30 @@ func DefaultAudioIndex(p *ProbeInfo) int {
 }
 
 // FallbackAudioIndex returns a browser-friendly alternative audio track index
-// (AAC preferred, then MP3, then any track with a known codec) other than cur,
+// (AAC preferred, then MP3, then any ffmpeg-decodable track) other than cur,
 // or -1 when no alternative exists. Used when the selected audio track cannot
-// be decoded by the active ffmpeg build.
+// be decoded by the active ffmpeg build. Non-AAC codecs are fine because remux
+// and transcode both convert them to AAC for the browser.
 func FallbackAudioIndex(p *ProbeInfo, cur int) int {
 	if p == nil || len(p.Audios) < 2 {
 		return -1
 	}
-	pick := func(match func(c string) bool) int {
+	pick := func(match func(StreamInfo, string) bool) int {
 		for i, a := range p.Audios {
-			if i == cur {
+			if i == cur || !AudioDecodableByFFmpeg(a) {
 				continue
 			}
-			if match(strings.ToLower(strings.TrimSpace(a.CodecName))) {
+			if match(a, strings.ToLower(strings.TrimSpace(a.CodecName))) {
 				return i
 			}
 		}
 		return -1
 	}
-	if i := pick(func(c string) bool { return c == "aac" }); i >= 0 {
+	if i := pick(func(_ StreamInfo, c string) bool { return c == "aac" }); i >= 0 {
 		return i
 	}
-	if i := pick(func(c string) bool { return c == "mp3" }); i >= 0 {
+	if i := pick(func(_ StreamInfo, c string) bool { return c == "mp3" }); i >= 0 {
 		return i
 	}
-	return pick(func(c string) bool { return c != "" })
+	return pick(func(_ StreamInfo, _ string) bool { return true })
 }
