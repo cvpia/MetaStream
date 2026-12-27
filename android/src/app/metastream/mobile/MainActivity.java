@@ -21,6 +21,7 @@ import android.text.TextUtils;
 import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -51,12 +52,14 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 
 /**
- * MetaStream Android 壳：把服务器的手机版（/m）装进 WebView。
+ * MetaStream Android 壳：把服务器的手机版（/m）或 TV 版（/tv）装进 WebView。
  * 首次启动填写服务器地址；支持全屏视频、返回键历史、控制台调试、截图保存到相册。
  */
 public class MainActivity extends Activity {
     private static final String PREFS = "metastream";
     private static final String KEY_SERVER = "server";
+    /** 构建时写入：mobile（手机 /m）或 tv（电视 /tv） */
+    private static final String APP_MODE = "mobile";
     /** 构建时写入的电脑局域网地址，可在应用内修改 */
     private static final String DEFAULT_SERVER = "http://192.168.31.178:8080";
     /** USB 调试时通过 adb reverse tcp:8080 tcp:8080 走这条通道 */
@@ -112,7 +115,11 @@ public class MainActivity extends Activity {
         ensureWeb();
         web.setVisibility(View.VISIBLE);
         showLoading("正在连接 " + url + " …");
-        web.loadUrl(url + "/m");
+        web.loadUrl(url + (isTvApp() ? "/tv" : "/m"));
+    }
+
+    private boolean isTvApp() {
+        return "tv".equals(APP_MODE);
     }
 
     private void onLoadFail(String reason) {
@@ -136,6 +143,7 @@ public class MainActivity extends Activity {
         web.setOverScrollMode(View.OVER_SCROLL_NEVER);
         web.setLongClickable(false);
         web.setHapticFeedbackEnabled(false);
+        web.setFocusable(true);
 
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -331,10 +339,49 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    /** TV 遥控器返回键和部分媒体键默认由 Activity 吞掉，这里转成网页键盘事件交给 tv.js 处理。 */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (isTvApp() && web != null && web.getVisibility() == View.VISIBLE && customView == null
+                && (setupView == null || setupView.getParent() == null)
+                && (errorView == null || errorView.getParent() == null)) {
+            String key = tvRemoteKey(event.getKeyCode());
+            if (key != null) {
+                if (event.getAction() == KeyEvent.ACTION_UP && event.getRepeatCount() == 0) {
+                    String js = "(function(){var e=new KeyboardEvent('keydown',{key:'" + key
+                            + "',bubbles:true,cancelable:true});try{Object.defineProperty(e,'keyCode',{value:"
+                            + event.getKeyCode() + "});}catch(x){}window.dispatchEvent(e);})()";
+                    web.evaluateJavascript(js, null);
+                }
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private String tvRemoteKey(int code) {
+        switch (code) {
+            case 4: case 461: case 10009: return "Escape";          // 返回键
+            case 85: case 179: case 415: return "MediaPlayPause";  // 播放/暂停
+            case 417: case 228: case 90: return "MediaFastForward";
+            case 412: case 227: case 89: return "MediaRewind";
+            case 409: case 87: case 427: return "MediaTrackNext";
+            case 413: case 88: return "MediaTrackPrevious";
+            case 82: case 93: return "ContextMenu";                // 菜单键
+            default: return null;
+        }
+    }
+
     @Override
     public void onBackPressed() {
         if (customView != null) {
             exitCustomView();
+            return;
+        }
+        if (isTvApp() && web != null && web.getVisibility() == View.VISIBLE
+                && (setupView == null || setupView.getParent() == null)
+                && (errorView == null || errorView.getParent() == null)) {
+            web.evaluateJavascript("(function(){window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));})()", null);
             return;
         }
         if (setupView != null && setupView.getParent() == root) {
@@ -403,7 +450,7 @@ public class MainActivity extends Activity {
         box.addView(brand, brandLp);
 
         TextView title = new TextView(this);
-        title.setText("MetaStream");
+        title.setText(isTvApp() ? "MetaStream TV" : "MetaStream");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(TEXT);
@@ -492,13 +539,15 @@ public class MainActivity extends Activity {
         setupView = scroll;
         root.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         input.requestFocus();
-        input.postDelayed(() -> {
-            try {
-                InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-                if (imm != null) imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
-            } catch (Exception ignored) {
-            }
-        }, 350);
+        if (!isTvApp()) {
+            input.postDelayed(() -> {
+                try {
+                    InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                    if (imm != null) imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+                } catch (Exception ignored) {
+                }
+            }, 350);
+        }
     }
 
     private String normalize(String raw) {
@@ -673,6 +722,17 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String getDefaultServer() {
             return DEFAULT_SERVER;
+        }
+
+        @JavascriptInterface
+        public boolean isTv() {
+            return MainActivity.this.isTvApp();
+        }
+
+        /** TV 版根页面按返回时退出 App，而不是退回桌面网页版 */
+        @JavascriptInterface
+        public void finishApp() {
+            runOnUiThread(() -> finish());
         }
 
         /**

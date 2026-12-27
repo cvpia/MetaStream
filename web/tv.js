@@ -205,7 +205,10 @@
     const dev = {
       kind: 'tv', tf: 'data-tv-focus',
       go(p) { ctx.go('tv/' + p); },
-      exitToDesktop() { ctx.go('discover'); },
+      exitToDesktop() {
+        if (window.MSApp && typeof window.MSApp.finishApp === 'function') { window.MSApp.finishApp(); return; }
+        ctx.go('discover');
+      },
       setBack(fn) { backFn = fn; },
       pageRefresh, layerPush, layerPop, layerRefresh,
     };

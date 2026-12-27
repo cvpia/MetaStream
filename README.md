@@ -43,19 +43,36 @@ go build -o meta.exe .
 
 **Android 安装包（WebView 壳）**
 
-仓库不包含原生 Android 工程，`android/` 是把网页版 `/m` 装进 Android WebView 的壳应用：
+仓库不包含原生 Android 工程，`android/` 是把网页版装进 Android WebView 的壳应用：手机版包加载 `/m`（包名 `app.metastream.mobile`），TV 版壳加载 `/tv`（独立包名 `app.metastream.tv`，可与手机版同机共存，带 Leanback 电视桌面入口、横屏、触屏非必需声明和遥控器返回/媒体键转发）。
 
 ```bash
-SERVER_URL=http://192.168.31.178:8080 bash android/build.sh   # 默认服务器地址写入 APK，输出 android/dist/MetaStream-android.apk
-adb install -r android/dist/MetaStream-android.apk            # 或把 APK 传到手机手动安装
+# 单个构建（默认加载 /m；APP_MODE=tv 构建 TV 壳）
+SERVER_URL=http://192.168.31.178:8080 bash android/build.sh
+SERVER_URL=http://192.168.31.178:8080 APP_MODE=tv bash android/build.sh
+
+# 一键构建手机与 TV 的 universal + 各 ABI 包（需要 Zig cc 生成无依赖 ABI 标记库，输出到 dist/release-<版本>/android/）
+bash android/build-release.sh
 ```
 
-- 首次启动填写服务器地址（预填构建时的 `SERVER_URL`）；手机与电脑连同一个 Wi-Fi 即可访问；USB 调试时也可通过 `adb reverse tcp:8080 tcp:8080` 后填 `http://127.0.0.1:8080`，局域网连不上时应用会自动尝试这条回退地址
-- 返回键逐级回退页面历史；到首页再按一次弹出「刷新页面 / 修改服务器地址 / 退出应用」
-- 应用内 **系统设置 → 服务器地址**（仅 Android 应用内显示的首个标签页）：展示当前连接的服务器地址，可直接修改并保存重连（不写端口自动补 8080，可一键填入构建时的默认地址）；通过原生桥 `MSApp.getServer / getDefaultServer / setServer` 读写 SharedPreferences 并重新加载 `<新地址>/m`，切换后旧服务器上的数据不受影响
+发布包选择：
+
+| 类别 | 文件名后缀 | 适用设备 |
+| --- | --- | --- |
+| 手机版 | `universal` | 所有 Android 6.0+ 设备（纯 Java/Dex 无原生代码，天然跨 ABI，最推荐） |
+| 手机版 | `arm64-v8a` / `armeabi-v7a` / `armeabi` / `x86` / `x86_64` | 按对应 CPU ABI 过滤安装；老 ARM 设备仍需 Android 6.0+ |
+| TV 版 | `armeabi`（ARMv5 / v6 基线软浮点 ABI） | 系统仍暴露 `armeabi` ABI 且 **Android ≥ 6.0（minSdk 23）** 的设备 |
+| TV 版 | `armeabi-v7a`（ARMv7-A：Cortex-A7/A8/A9/A17） | ARMv7 32 位电视/盒子（Android 6.0+） |
+| TV 版 | `arm64-v8a`（ARMv8-A AArch64：A53/A55/A72/A73/A76 等） | 64 位 ARM 电视/盒子（Pentonic、瑞芯微、晶晨、海思等，Android 6.0+） |
+| TV 版 | `universal` | 不限 ABI（含 x86 / x86_64 电视盒子与模拟器） |
+
+> **ARMv5 / v6 注意**：`armeabi` 是 CPU ABI，不代表 Android 2.x / 4.x 系统兼容。当前安卓壳最低系统为 Android 6.0（API 23），绝大多数 ARM9 / ARMv5 / ARMv6 古董机顶盒因系统过老无法安装；安卓分架构包通过 `lib/<abi>/libmetastream_abi.so` 标记库让 PackageManager 识别 ABI，该标记库不会被加载执行。
+
+- 首次启动填写服务器地址（预填构建时的 `SERVER_URL`）；手机/TV 与服务端连同一个局域网即可访问；USB 调试时也可通过 `adb reverse tcp:8080 tcp:8080` 后填 `http://127.0.0.1:8080`，局域网连不上时应用会自动尝试这条回退地址
+- 手机版返回键逐级回退页面历史，到首页再按一次弹出「刷新页面 / 修改服务器地址 / 退出应用」；TV 版返回键交给网页遥控器逻辑收起面板/逐级返回，在 TV 首页再按返回直接退出 TV App
+- 应用内 **系统设置 → 服务器地址**（Android 壳内显示的首个标签页）：展示当前连接的服务器地址，可直接修改并保存重连（不写端口自动补 8080，可一键填入构建时的默认地址）；通过原生桥 `MSApp.getServer / getDefaultServer / setServer` 读写 SharedPreferences，手机版重新加载 `<新地址>/m`、TV 版重新加载 `<新地址>/tv`
 - 状态栏与导航栏颜色跟随网页当前主题（浅色主题用深色图标、深色主题用浅色图标，播放页切黑）：网页 `applyUI` / 路由 / 根元素属性变化时调用 `MSApp.setSystemBars(#rrggbb, darkIcons)`
 - 支持网页全屏视频（沉浸式隐藏状态栏与导航栏）、退到后台时暂停视频、截图保存到相册 `Pictures/MetaStream`（原生桥 `window.MSApp.saveImage`，`device-shared.js` 的 `takeShot` 检测到桥时自动改用）、普通 http 文件下载交给系统 DownloadManager
-- 构建不依赖 Gradle，只需 Android build-tools（aapt2 / zipalign / lib/d8.jar / lib/apksigner.jar）、platform 的 `android.jar` 与 JDK 11+，通过 `ANDROID_SDK` / `BUILD_TOOLS` / `PLATFORM_JAR` 指定工具位置
+- 构建不依赖 Gradle，只需 Android build-tools（aapt2 / zipalign / lib/d8.jar / lib/apksigner.jar）、platform 的 `android.jar` 与 JDK 11+，通过 `ANDROID_SDK` / `BUILD_TOOLS` / `PLATFORM_JAR` 指定工具位置；单包 ABI 参数为 `ABI` + `ABI_MARKER_DIR`
 
 ### 首次配置（系统设置 → 共 6 个标签页，Android 应用内额外有「服务器地址」页）
 
@@ -154,7 +171,7 @@ internal/media          ffmpeg 探测、内置 ffmpeg/ffprobe 解压、硬件加
 internal/media/bundled  Windows 构建内嵌的 ffmpeg.exe / ffprobe.exe（不入库，用 scripts/fetch-ffmpeg.sh 获取）
 internal/server         HTTP 路由、设置、发现、资源查找与懒解析转存（resource.go）、云下载推送与监听（offline.go）、字幕代理与导入（subtitles.go）、播放/转码/ISO 缓存
 web/                    内嵌前端（index.html / style.css / app.js，原生 JS SPA；player-core.js 共用播放内核、subtitles.js 三端字幕模块、device-shared.js 设备端共享功能页、mobile.js 手机版、tv.js TV 版、device.css 设备版样式）
-android/                Android WebView 壳（AndroidManifest.xml、src/…/MainActivity.java、res/、build.sh 一键编出 APK）
+android/                Android WebView 壳（手机 AndroidManifest.xml / TV AndroidTvManifest.xml、MainActivity.java、build.sh 单包构建、build-release.sh 多 ABI 批量构建）
 scripts/                 辅助脚本（fetch-ffmpeg.sh：下载内置 ffmpeg.exe / ffprobe.exe）
 ```
 
