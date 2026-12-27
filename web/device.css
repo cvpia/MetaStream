@@ -839,6 +839,50 @@ html.in-mplayer .toast { background: rgba(16, 20, 28, .92); color: #fff; border-
 .ds-res-actions { display: flex; gap: 8px; margin-top: 9px; flex-wrap: wrap; }
 .ds-res-note { padding: 11px 12px; font-size: 12px; line-height: 1.65; color: var(--muted); border-top: 1px dashed var(--border); }
 
+/* 已入库标识与高亮提示（手机触屏 / 鼠标悬停 / TV 遥控器聚焦） */
+.ds-lib-badge {
+  align-self: flex-start; display: inline-flex; align-items: center; gap: 3px; margin-top: 1px;
+  padding: 1px 7px; border-radius: 6px; font-size: 10.5px; font-weight: 700;
+  color: var(--ok); background: color-mix(in srgb, var(--ok) 16%, transparent);
+}
+.ds-lib-badge svg { width: 11px; height: 11px; }
+.ds-mcard.in-library .ds-mcard-poster { border-color: color-mix(in srgb, var(--ok) 55%, var(--border)); }
+.ds-mcard.in-library:hover .ds-mcard-poster, .ds-mcard.in-library.tv-focused .ds-mcard-poster, .ds-mcard.in-library:focus-visible .ds-mcard-poster {
+  border-color: var(--ok);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 40%, transparent), 0 10px 24px color-mix(in srgb, var(--ok) 25%, rgba(0, 0, 0, .4));
+}
+.ds-mcard-hover-tip {
+  position: absolute; left: 6px; right: 6px; bottom: 6px; z-index: 3;
+  display: flex; align-items: center; justify-content: center; gap: 4px; padding: 5px 6px; border-radius: 8px;
+  background: color-mix(in srgb, var(--ok) 92%, #000); color: #fff; font-size: 11px; font-weight: 700;
+  opacity: 0; transition: opacity .18s; pointer-events: none;
+}
+.ds-mcard-hover-tip svg { width: 12px; height: 12px; }
+.ds-mcard.in-library:hover .ds-mcard-hover-tip, .ds-mcard.in-library.tv-focused .ds-mcard-hover-tip, .ds-mcard.in-library:focus-visible .ds-mcard-hover-tip { opacity: 1; }
+.ds-tv .ds-mcard.in-library.tv-focused .ds-mcard-poster { box-shadow: 0 0 0 .12em var(--ok), 0 0 0 .3em color-mix(in srgb, var(--ok) 70%, transparent), 0 1em 2.2em rgba(0, 0, 0, .6); }
+
+.ds-res.in-library {
+  margin: 6px 8px; border: 1px solid color-mix(in srgb, var(--ok) 32%, var(--border));
+  border-radius: 11px; background: color-mix(in srgb, var(--ok) 4%, transparent);
+  transition: border-color .18s, box-shadow .18s, background-color .18s;
+}
+.ds-res.in-library:hover, .ds-res.in-library:focus-within {
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 9%, var(--panel));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 26%, transparent);
+}
+.ds-inlib-tip {
+  margin-top: 7px; display: flex; align-items: flex-start; gap: 6px; padding: 7px 9px; border-radius: 8px;
+  font-size: 11.5px; font-weight: 600; line-height: 1.45; color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 11%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--ok) 26%, transparent);
+}
+.ds-res.in-library:hover .ds-inlib-tip, .ds-res.in-library:focus-within .ds-inlib-tip {
+  background: color-mix(in srgb, var(--ok) 22%, var(--panel));
+  border-color: color-mix(in srgb, var(--ok) 65%, transparent);
+}
+.ds-inlib-tip svg { width: 14px; height: 14px; flex: none; margin-top: 1px; }
+
 .ds-tbody { padding: 12px 14px 18px; overflow-y: auto; flex: 1; min-height: 0; -webkit-overflow-scrolling: touch; }
 .ds-okico { width: 36px; height: 36px; flex: none; display: grid; place-items: center; border-radius: 50%; background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
 .ds-okico svg { width: 19px; height: 19px; }

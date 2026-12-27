@@ -83,6 +83,7 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 		s.findMu.Unlock()
 		out.Cached = true
 		out.Requests = jying.RequestStats{}
+		s.annotateFindResultInLibrary(out, in.TMDBID, in.MediaType, in.Title)
 		writeJSON(w, 200, out)
 		return
 	}
@@ -134,6 +135,7 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 	s.finds[key] = &findCacheEntry{res: res, at: time.Now()}
 	out := snapshotFindResult(res)
 	s.findMu.Unlock()
+	s.annotateFindResultInLibrary(out, in.TMDBID, in.MediaType, in.Title)
 	writeJSON(w, 200, out)
 }
 

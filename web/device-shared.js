@@ -212,16 +212,39 @@
   function mediaCard(it, tf, from) {
     const href = `detail?source=${encodeURIComponent(it.source)}&type=${encodeURIComponent(it.mediaType)}&mid=${encodeURIComponent(it.id)}${from ? '&from=' + encodeURIComponent(from) : ''}`;
     const sub = [it.year || (it.date ? String(it.date).slice(0, 4) : ''), it.mediaType === 'tv' ? '剧集' : '电影', it.source === 'douban' ? '豆瓣' : 'TMDB'].filter(Boolean).join(' · ');
-    return `<button class="ds-mcard" ${tf} data-open="${esc(href)}">
+    const inlib = !!it.inLibrary;
+    return `<button class="ds-mcard${inlib ? ' in-library' : ''}" ${tf} data-open="${esc(href)}"${inlib ? ' title="已入库影视库，无需重复转存"' : ''}>
       <span class="ds-mcard-poster">
         ${it.poster ? `<img src="${esc(it.poster)}" loading="lazy" alt="${esc(it.title)}">` : `<span class="ds-mcard-ph">${ic('film')}</span>`}
         ${it.vote > 0 ? `<span class="ds-mcard-rate">${ic('star')}${Number(it.vote).toFixed(1)}</span>` : ''}
         ${it.mediaType === 'tv' ? '<span class="ds-mcard-flag">剧集</span>' : ''}
         ${it.overview ? `<span class="ds-mcard-ov">${esc(it.overview)}</span>` : ''}
+        ${inlib ? `<span class="ds-mcard-hover-tip">${ic('check')} 已入库影视库</span>` : ''}
       </span>
       <span class="ds-mcard-t">${esc(it.title)}</span>
       <span class="ds-mcard-s">${esc(sub)}</span>
+      ${inlib ? `<span class="ds-lib-badge">${ic('check')} 已入库</span>` : ''}
     </button>`;
+  }
+
+  let dsLibStatus = null;
+  function loadDsLibStatus() {
+    return api('/api/library/status').then((st) => { dsLibStatus = st || {}; return dsLibStatus; });
+  }
+  function applyDsInLibFlags(items) {
+    if (!dsLibStatus || !Array.isArray(items)) return items || [];
+    const tmdbSet = new Set(dsLibStatus.tmdb || []);
+    const yrSet = new Set(dsLibStatus.titleYears || []);
+    const titleSet = new Set(dsLibStatus.titles || []);
+    const normT = (s) => String(s || '').toLowerCase().replace(/[^0-9a-z\u4e00-\u9fa5]+/g, '');
+    items.forEach((it) => {
+      const mt = it.mediaType === 'tv' ? 'tv' : 'movie';
+      if (it.source === 'tmdb' && it.id && tmdbSet.has(mt + ':' + it.id)) { it.inLibrary = true; return; }
+      const nt = normT(it.title);
+      if (!nt || !titleSet.has(nt)) return;
+      it.inLibrary = it.year ? yrSet.has(nt + '|' + it.year) : true;
+    });
+    return items;
   }
 
   function discoverFilterFields(meta, D) {
@@ -351,20 +374,35 @@
       D.loading = true;
       const rid = ++D.reqId;
       paintResults();
-      const qs = new URLSearchParams({ source: D.source, type: D.type, category: D.category, page: String(D.page) });
+      const reqPage = reset ? 1 : D.page + 1;
+      const qs = new URLSearchParams({ source: D.source, type: D.type, category: D.category, page: String(reqPage) });
       if (D.source === 'tmdb') ['year', 'sort', 'genre', 'region', 'rating'].forEach((k) => { if (D[k]) qs.set(k, D[k]); });
       try {
         const data = await api('/api/discover?' + qs.toString());
         if (rid !== D.reqId || !alive) return;
-        D.items = reset ? (data.items || []) : D.items.concat(data.items || []);
+        const fresh = applyDsInLibFlags(data.items || []);
+        if (reset) {
+          D.items = fresh;
+        } else {
+          const seen = new Set(D.items.map((x) => `${x.source}|${x.mediaType}|${x.id}`));
+          for (const it of fresh) {
+            const key = `${it.source}|${it.mediaType}|${it.id}`;
+            if (!seen.has(key)) { seen.add(key); D.items.push(it); }
+          }
+        }
+        D.page = data.page || reqPage;
         D.totalPages = data.totalPages || 1;
         D.total = data.total || D.items.length;
         D.error = '';
       } catch (e) {
         if (rid !== D.reqId || !alive) return;
-        D.error = e.message || String(e);
-        D.errorTitle = '加载失败';
-        if (/TMDB|代理|Key|令牌/i.test(D.error)) D.needsTmdb = true;
+        if (!reset && (D.items || []).length) {
+          toast('加载第 ' + reqPage + ' 页失败：' + (e.message || String(e)), 'err', 3600);
+        } else {
+          D.error = e.message || String(e);
+          D.errorTitle = '加载失败';
+          if (/TMDB|代理|Key|令牌/i.test(D.error)) D.needsTmdb = true;
+        }
       }
       D.loading = false;
       D.loaded = true;
@@ -489,6 +527,11 @@
     else if (D.error) paintResults();
     else if (!(D.items || []).length) await load(true);
     else { paintResults(); if (dev.kind === 'tv') dev.pageRefresh('#dsGridHost [data-tv-focus]'); }
+
+    loadDsLibStatus().then(() => {
+      applyDsInLibFlags(D.items);
+      if (alive) paintResults();
+    }).catch(() => {});
   }
 
   /* ============================================================
@@ -663,25 +706,30 @@
   function resourceItemHTML(r, c, tf) {
     const mg = isMagnetRes(r);
     const link = String(r.share_link || '');
+    const inlib = !!r.in_library;
+    const inlibNote = r.in_library_note || '该影片已在影视库中，请确认是否需要重复转存';
+    const inlibAttrs = inlib ? `data-inlib="1" data-inlib-note="${esc(inlibNote)}"` : '';
     const metaBits = [];
     if (r.added_at) metaBits.push(`<span>收录 ${esc(fmtDate(r.added_at))}</span>`);
     if (r.added_by) metaBits.push(`<span>by ${esc(r.added_by)}</span>`);
     if (r.extraction_code) metaBits.push(`<span>提取码 ${esc(r.extraction_code)}</span>`);
-    return `<div class="ds-res" data-kind="${mg ? 'magnet' : '115'}">
+    return `<div class="ds-res${inlib ? ' in-library' : ''}" data-kind="${mg ? 'magnet' : '115'}">
       <div class="ds-res-tags">
         <span class="ds-badge ${mg ? 'warn' : 'accent'}">${mg ? ic('link') : ic('cloud')} ${mg ? '磁力链接' : '115 网盘'}</span>
         ${r.resource_type_display ? `<span class="ds-badge">${esc(r.resource_type_display)}</span>` : ''}
         ${r.file_size ? `<span class="ds-badge">${esc(r.file_size)}</span>` : ''}
         <span class="ds-badge blue">匹配度 ${Math.round(c.score)}</span>
+        ${inlib ? `<span class="ds-badge ok">${ic('check')} ${r.in_library_exact ? '已入库' : '本片已入库'}</span>` : ''}
       </div>
       <div class="ds-res-desc">${esc(r.description || (mg ? '磁力资源' : '115 分享资源'))}</div>
       <div class="ds-res-meta">${metaBits.join('')}</div>
+      ${inlib ? `<div class="ds-inlib-tip">${ic('check')}<span>${esc(inlibNote)}</span></div>` : ''}
       <div class="ds-res-link" data-ltext="${esc(r.id)}">${esc(link || '链接待解析 · 点击按钮时才向聚影申请')}</div>
       <div class="ds-res-actions">
         <button class="ds-btn sm ghost" ${tf} data-res-copy="1" data-mag="${mg ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ic('copy')} ${mg ? '复制磁力' : '复制'}</button>
         ${mg
-          ? `<button class="ds-btn sm primary" ${tf} data-offline="1" data-link="${esc(link)}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}">${ic('cloud')} 115云下载</button>`
-          : `<button class="ds-btn sm primary" ${tf} data-transfer="1" data-link="${esc(link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}">${ic('play')} 转存并播放</button>`}
+          ? `<button class="ds-btn sm primary" ${tf} data-offline="1" data-link="${esc(link)}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ic('cloud')} 115云下载</button>`
+          : `<button class="ds-btn sm primary" ${tf} data-transfer="1" data-link="${esc(link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ic('play')} 转存并播放</button>`}
       </div>
     </div>`;
   }
@@ -845,7 +893,7 @@
       const ml = openLayer(dev, {
         variant: 'modal',
         html: `<div class="ds-sheet-head"><div class="ds-okico">${ic('cloud')}</div><div class="ds-sheet-title"><b>已推送到 115 云下载</b><span>目标目录 <code>${esc(res.panPath || ('/' + mount + '/' + (res.folder || '')))}</code></span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>
-          <div class="ds-tbody"><p style="line-height:1.7;margin:0 0 10px">${esc(res.message || '磁力已提交离线下载。')}</p><div class="ds-note">后台会自动监听（最长 20 分钟），115 云下载完成后自动入库并生成 STRM。非秒下资源也可在 115 云下载查看进度。</div></div>
+          <div class="ds-tbody"><p style="line-height:1.7;margin:0 0 10px">${esc(res.message || '磁力已提交离线下载。')}</p><div class="ds-note">后台会持续自动跟踪（重启不丢失、不受 20 分钟限制），115 云下载完成后自动入库并生成 STRM。非秒下资源也可在 115 云下载查看进度。</div></div>
           <div class="ds-sheet-foot"><button class="ds-btn primary" ${tf} data-layer-close>知道了</button></div>`,
         focusSel: '[data-layer-close]',
       });
@@ -921,9 +969,29 @@
         return;
       }
       const tr = e.target.closest('[data-transfer]');
-      if (tr && !tr.disabled) { await doTransferUI(tr, d, dev, ctx, layer); return; }
+      if (tr && !tr.disabled) {
+        if (tr.dataset.inlib === '1') {
+          const ok = await confirmBox(dev, {
+            title: '避免重复转存',
+            desc: (tr.dataset.inlibNote || '该影片已在影视库中') + '。重复转存会占用网盘空间，确定仍要继续吗？',
+            ok: '仍要转存', cancel: '取消',
+          });
+          if (!ok) return;
+        }
+        await doTransferUI(tr, d, dev, ctx, layer); return;
+      }
       const ol = e.target.closest('[data-offline]');
-      if (ol && !ol.disabled) { await doOfflinePushUI(ol, d, dev, ctx, layer); }
+      if (ol && !ol.disabled) {
+        if (ol.dataset.inlib === '1') {
+          const ok = await confirmBox(dev, {
+            title: '避免重复推送云下载',
+            desc: (ol.dataset.inlibNote || '该影片已在影视库中') + '。确定仍要继续推送云下载吗？',
+            ok: '继续推送', cancel: '取消',
+          });
+          if (!ok) return;
+        }
+        await doOfflinePushUI(ol, d, dev, ctx, layer);
+      }
     });
 
     run();

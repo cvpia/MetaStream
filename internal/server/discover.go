@@ -172,6 +172,7 @@ type unifiedItem struct {
 	VoteCount int     `json:"voteCount,omitempty"`
 	Episodes  string  `json:"episodes,omitempty"`
 	GenreIDs  []int   `json:"genreIds,omitempty"`
+	InLibrary bool    `json:"inLibrary,omitempty"`
 }
 
 func (s *Server) proxyImg(u string) string {
@@ -339,6 +340,7 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		s.fillMissingDoubanPosters(ctx, items)
+		s.annotateUnifiedInLibrary(items)
 		writeJSON(w, 200, map[string]any{"source": "douban", "type": mediaType, "category": cat.Key, "page": p.Page, "totalPages": p.TotalPages, "total": p.Total, "items": items})
 		return
 	}
@@ -359,7 +361,9 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"source": "tmdb", "type": mediaType, "category": category, "page": p.Page, "totalPages": p.TotalPages, "total": p.Total, "items": s.mapTMDBItems(p.Items)})
+	items := s.mapTMDBItems(p.Items)
+	s.annotateUnifiedInLibrary(items)
+	writeJSON(w, 200, map[string]any{"source": "tmdb", "type": mediaType, "category": category, "page": p.Page, "totalPages": p.TotalPages, "total": p.Total, "items": items})
 }
 
 func atoiSafe(s string) int {
@@ -622,6 +626,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		s.fillMissingDoubanPosters(ctx, dbRes.Items)
 	}()
 	wg.Wait()
+	s.annotateUnifiedInLibrary(tmdbRes.Items)
+	s.annotateUnifiedInLibrary(dbRes.Items)
 	writeJSON(w, 200, map[string]any{"q": q, "tmdb": tmdbRes, "douban": dbRes})
 }
 

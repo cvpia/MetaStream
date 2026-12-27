@@ -148,6 +148,11 @@ type Resource struct {
 	AccessEndpoint   string `json:"access_endpoint,omitempty"`
 	AddedBy          string `json:"added_by"`
 	AddedAt          string `json:"added_at"`
+	// InLibrary / InLibraryExact / InLibraryNote are populated by MetaStream
+	// server responses to mark resources already present in the local library.
+	InLibrary      bool   `json:"in_library,omitempty"`
+	InLibraryExact bool   `json:"in_library_exact,omitempty"`
+	InLibraryNote  string `json:"in_library_note,omitempty"`
 }
 
 // IsMagnet reports whether the resource is a magnet / BT magnet link.

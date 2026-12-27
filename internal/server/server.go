@@ -165,6 +165,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/subtitle/config", s.handleSaveSubConfig)
 
 	s.mux.HandleFunc("GET /api/library", s.handleLibrary)
+	s.mux.HandleFunc("GET /api/library/status", s.handleLibraryStatus)
 	s.mux.HandleFunc("POST /api/library/delete", s.handleLibraryDeleteBatch)
 	s.mux.HandleFunc("DELETE /api/library/{id}", s.handleLibraryDelete)
 	s.mux.HandleFunc("POST /api/library/{id}/progress", s.handleProgress)
