@@ -560,7 +560,7 @@ public class TvDiscoverPane {
         rule.region = region;
         rule.rating = rating;
         rule.sort = !sort.isEmpty() ? sort : ("douban".equals(source) ? "" : "popularity.desc");
-        rule.maxItems = 5;
+        rule.maxItems = 0;
         rule.enabled = true;
         StringBuilder name = new StringBuilder();
         name.append("douban".equals(source) ? "豆瓣" : "TMDB").append(" / ").append("tv".equals(type) ? "剧集" : "电影").append(" / ").append(catLabel());

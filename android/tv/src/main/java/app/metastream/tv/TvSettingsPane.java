@@ -94,7 +94,6 @@ public class TvSettingsPane {
     private boolean apShowForm = false;
     private int apEditIndex = -1;
     private String rfName = "", rfSource = "tmdb", rfType = "movie", rfCategory = "", rfYear = "", rfGenre = "", rfRegion = "", rfRating = "", rfSort = "", rfKind = "any";
-    private int rfMax = 5;
     private boolean apOnlyMissingDraft = true, apDryRunDraft = false;
     private TextView apStatusTv, apDetailTv;
     private ProgressBar apBar;
@@ -1697,7 +1696,7 @@ public class TvSettingsPane {
         if (!isEmpty(r.rating)) parts.add("评分 " + r.rating + " 分以上");
         if (!isEmpty(r.sort)) parts.add("排序 " + r.sort);
         if (!isEmpty(r.kind) && !"any".equals(r.kind)) parts.add("仅 " + labelOfTable(KIND_OPTS, r.kind));
-        parts.add("每轮最多 " + (r.maxItems <= 0 ? 5 : r.maxItems) + " 条");
+        parts.add("聚影查询不限");
         if (!r.enabled) parts.add("已停用");
         return Fmt.joinNonEmpty(" · ", parts);
     }
@@ -1709,7 +1708,6 @@ public class TvSettingsPane {
         rfCategory = defaultCategory("tmdb", "movie");
         rfYear = rfGenre = rfRegion = rfRating = rfSort = "";
         rfKind = "any";
-        rfMax = 5;
     }
 
     private void startAddRule() {
@@ -1732,7 +1730,6 @@ public class TvSettingsPane {
         rfRating = r.rating == null ? "" : r.rating;
         rfSort = r.sort == null ? "" : r.sort;
         rfKind = isEmpty(r.kind) ? "any" : r.kind;
-        rfMax = r.maxItems <= 0 ? 5 : r.maxItems;
         apShowForm = true;
         apEditIndex = idx;
         renderCurrent(true);
@@ -1820,7 +1817,7 @@ public class TvSettingsPane {
         final EditText maxEt = TvUi.input(act, "3", String.valueOf(cfg.maxPerRun), InputType.TYPE_CLASS_NUMBER);
         field(cr, "转存间隔秒数（1–3600）", intervalEt);
         field(cr, "扫描间隔秒数（30–86400）", scanEt);
-        field(cr, "每轮最多转存条数（1–50）", maxEt);
+        field(cr, "每轮最多转存部数（凑够即开转）", maxEt);
         TvUi.Flow rf = flow(cr);
         TvUi.flowAdd(rf, TvUi.switchChip(act, "仅转存缺失资源（onlyMissing）", apOnlyMissingDraft, true, v -> apOnlyMissingDraft = v), 8, 8);
         TvUi.flowAdd(rf, TvUi.switchChip(act, "试运行（dryRun，不实际转存）", apDryRunDraft, true, v -> apDryRunDraft = v), 8, 8);
@@ -1843,8 +1840,8 @@ public class TvSettingsPane {
                 toast("扫描间隔需为 30–86400 秒");
                 return;
             }
-            if (max < 1 || max > 50) {
-                toast("每轮最多转存条数需为 1–50");
+            if (max < 1) {
+                toast("每轮最多转存部数至少为 1");
                 return;
             }
             saveAutoPlan(mapOf("intervalSec", interval, "scanIntervalSec", scan, "maxPerRun", max, "onlyMissing", apOnlyMissingDraft, "dryRun", apDryRunDraft), "节奏设置已保存");
@@ -2070,19 +2067,7 @@ public class TvSettingsPane {
                     rfKind = v;
                     kindBtn[0].setText(labelOfTable(KIND_OPTS, v));
                 }));
-        final TextView[] maxBtn = new TextView[1];
-        maxBtn[0] = choiceRow(form, "每轮最多", rfMax + " 条", () ->
-                TvUi.prompt(act, "每规则最多查询聚影条数", "1–1000", String.valueOf(rfMax), false, val -> {
-                    int n;
-                    try {
-                        n = parseIntStrict(val);
-                    } catch (NumberFormatException ex) {
-                        toast("请输入 1–1000 的数字");
-                        return;
-                    }
-                    rfMax = clamp(n, 1, 1000);
-                    maxBtn[0].setText(rfMax + " 条");
-                }));
+        hint(form, "聚影查询不设单规则条数上限：发现列表凑够「每轮最多转存部数」就立即开转。");
         TvUi.Flow rf = flow(form);
         addBtn(rf, apEditIndex >= 0 ? "保存修改" : "保存规则", true, this::saveRuleFromForm);
         addBtn(rf, "取消", false, () -> {
@@ -2108,7 +2093,7 @@ public class TvSettingsPane {
         rule.rating = rfRating == null ? "" : rfRating;
         rule.sort = rfSort == null ? "" : rfSort;
         rule.kind = isEmpty(rfKind) ? "any" : rfKind;
-        rule.maxItems = clamp(rfMax, 1, 1000);
+        rule.maxItems = 0;
         rule.name = name;
         if (apEditIndex >= 0 && apGet != null && apGet.config != null && apGet.config.rules != null && apEditIndex < apGet.config.rules.size()) {
             final int ei = apEditIndex;

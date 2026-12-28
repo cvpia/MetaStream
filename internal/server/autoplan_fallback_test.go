@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strconv"
 	"testing"
 
 	"meta/internal/jying"
@@ -11,15 +13,45 @@ import (
 	"meta/internal/store"
 )
 
-func TestAutoRuleScanLimitRemovesThirtyCap(t *testing.T) {
-	if got := autoRuleScanLimit(100); got != 100 {
-		t.Fatalf("maxItems=100 must be honored, got %d (old cap was 30)", got)
+func TestAutoScanQueueStopsAtMaxPerRun(t *testing.T) {
+	if !autoScanQueueFull(3, 3) || autoScanQueueFull(2, 3) {
+		t.Fatal("autoScanQueueFull must trigger exactly when queue reaches maxPerRun")
 	}
-	if got := autoRuleScanLimit(0); got != 5 {
-		t.Fatalf("maxItems=0 default = %d, want 5", got)
+	s := newTestServer(t, "")
+	emptyIdx := func() *libraryIndex {
+		return &libraryIndex{tmdb: map[string]string{}, titles: map[string]string{}, titleYr: map[string]bool{}}
 	}
-	if got := autoRuleScanLimit(99999); got != autoRuleScanMax {
-		t.Fatalf("oversized maxItems should clamp to %d, got %d", autoRuleScanMax, got)
+	cfg := store.AutoPlan{Rules: []store.AutoPlanRule{
+		{Name: "r1", Enabled: true, Source: "tmdb", MediaType: "movie", Category: "c1", MaxItems: 1},
+		{Name: "r2", Enabled: true, Source: "tmdb", MediaType: "movie", Category: "c2", MaxItems: 1},
+	}}
+
+	// Page size 1: stop on page 3 of rule 1, never touch rule 2 or page 4.
+	calls := 0
+	fake := func(ctx context.Context, q url.Values) ([]unifiedItem, int, int, int, error) {
+		calls++
+		p, _ := strconv.Atoi(q.Get("page"))
+		return []unifiedItem{{Source: "tmdb", ID: 1000 * calls, MediaType: "movie", Title: fmt.Sprintf("片%d", calls), Year: "2025"}},
+			p, 500, 50000, nil
+	}
+	q := s.autoScanQueue(context.Background(), cfg, 3, emptyIdx(), nil, fake)
+	if len(q.items) != 3 || calls != 3 || q.items[0].rule.Category != "c1" {
+		t.Fatalf("expected exactly 3 items from rule c1 in 3 page fetches, got items=%d calls=%d", len(q.items), calls)
+	}
+
+	// Legacy rule MaxItems=1 must NOT limit queue collection (no per-rule 聚影 cap).
+	calls = 0
+	q2 := s.autoScanQueue(context.Background(), cfg, 6, emptyIdx(), nil, fake)
+	if len(q2.items) != 6 {
+		t.Fatalf("per-rule MaxItems must not cap queue size: got %d want 6", len(q2.items))
+	}
+
+	// Already-existing library films are skipped so only new titles count toward maxPerRun.
+	idx := &libraryIndex{tmdb: map[string]string{"movie:1000": "片1"}, titles: map[string]string{}, titleYr: map[string]bool{}}
+	calls = 0
+	q3 := s.autoScanQueue(context.Background(), cfg, 2, idx, nil, fake)
+	if len(q3.items) != 2 || q3.skippedExisting == 0 {
+		t.Fatalf("existing film should not occupy target count: items=%d skippedExisting=%d", len(q3.items), q3.skippedExisting)
 	}
 }
 

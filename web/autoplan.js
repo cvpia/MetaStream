@@ -132,7 +132,7 @@
       region: D.region || '',
       rating: D.rating || '',
       sort: D.sort || (D.source === 'douban' ? '' : 'popularity.desc'),
-      maxItems: 5,
+      maxItems: 0,
       enabled: true,
     };
     rule.name = [rule.source === 'douban' ? '豆瓣' : 'TMDB', rule.mediaType === 'tv' ? '剧集' : '电影',
@@ -174,12 +174,12 @@
       $('#apBasic').innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
         ${num('apInterval', '资源转存间隔（秒）', c.intervalSec, 1, 3600)}
         ${num('apScanInterval', '扫描间隔（秒）', c.scanIntervalSec, 30, 86400)}
-        ${num('apMaxPerRun', '每轮最多转存部数（上限保护）', c.maxPerRun, 1, '')}
+        ${num('apMaxPerRun', '每轮最多转存部数（凑够即开转）', c.maxPerRun, 1, '')}
       </div>
       <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">
         <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apDryRun" ${c.dryRun ? 'checked' : ''}> 试运行（不取链接、不转存）</label>
       </div>
-      <div style="color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.7">间隔作用于相邻两次聚影资源访问之间。每条规则会持续翻页（仅访问豆瓣 / TMDB 发现列表，不访问聚影）直到最后一页或空页；影视库已有、已转存、刚跳过（7 天内）或失败冷却中的影片在扫描阶段直接过滤，不进入候选队列、不占每规则扫描上限和每轮转存上限、也不会访问聚影，且不会写入执行记录。只有影视库里没有的影片才会按列表顺序逐部访问聚影（每部 1 次 search + 1 次 resources，不取 Access）。每轮最多转存只限制实际转存数量（不设上限），试运行不取 Access、不写入跳过缓存。</div>`;
+      <div style="color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.7">扫描阶段只翻豆瓣 / TMDB 发现列表（不访问聚影），影视库已有、已转存、刚跳过（7 天内）或失败冷却中的影片会直接过滤；<b>一旦凑够「每轮最多转存部数」就立刻停止扫描、马上开始转存</b>，不会把所有规则几百页全扫一遍。每规则查询聚影不设单独条数上限（本轮最多查的就是凑到的这批候选，每部 1 次 search + 1 次 resources，不取 Access）。间隔作用于相邻两次聚影资源访问之间；死链分享会自动换备选资源；试运行不取 Access、不写入跳过缓存。</div>`;
     }
 
     function renderPriority(p) {
@@ -224,7 +224,6 @@
         ${sel('apNRating', '评分', M.ratings || [['', '不限评分']], r ? r.rating : '')}
         ${sel('apNSort', '排序', (M.sorts && M.sorts[typ]) || [['popularity.desc', '热度降序']], r ? r.sort : 'popularity.desc')}
         ${sel('apNKind', '链接类型', KIND, r ? r.kind : 'any')}
-        ${num('apNMax', '每规则最多查询聚影（1–1000 部）', r ? (r.maxItems || 5) : 5, 1, 1000)}
       </div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
         <input class="input" id="apNName" style="flex:1;min-width:140px" placeholder="规则名称（留空自动生成）" value="${esc(r ? (r.name || '') : '')}">
@@ -258,7 +257,7 @@
           rating: $('#apNRating').value,
           sort: $('#apNSort').value,
           kind: $('#apNKind').value,
-          maxItems: Number($('#apNMax').value) || 5,
+          maxItems: 0,
         };
         const editing = editingIndex >= 0 && cfg && (cfg.rules || [])[editingIndex];
         try {
@@ -288,7 +287,7 @@
         <input type="checkbox" class="apREna" data-i="${i}" ${r.enabled ? 'checked' : ''} title="启用规则">
         <div style="flex:1;min-width:180px">
           <div style="font-weight:700">${esc(r.name || ruleDesc(r, M))}</div>
-          <div style="color:var(--muted);font-size:11.5px">${esc(ruleDesc(r, M))} · 每轮最多查 ${r.maxItems || 5} 部${r.kind && r.kind !== 'any' ? ' · 仅 ' + esc(r.kind) : ''} · 失效链接自动换备选</div>
+          <div style="color:var(--muted);font-size:11.5px">${esc(ruleDesc(r, M))}${r.kind && r.kind !== 'any' ? ' · 仅 ' + esc(r.kind) : ''} · 聚影查询不限 · 失效链接自动换备选</div>
         </div>
         <button class="btn sm" data-edit="${i}">编辑</button>
         <button class="btn sm danger" data-del="${i}">删除</button>

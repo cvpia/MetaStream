@@ -410,10 +410,6 @@ const (
 	autoSkipTTL  = 7 * 24 * time.Hour
 	autoExistTTL = 7 * 24 * time.Hour
 
-	// autoRuleScanMax caps per-rule 聚影 lookups per run. The old hard limit of 30
-	// silently stopped large runs ("每轮只存 20 多部就结束") even when the user
-	// configured MaxItems=100 / MaxPerRun=100.
-	autoRuleScanMax = 1000
 	// autoMaxTryPerTitle limits how many ranked alternative resources are tried
 	// for one film before giving up (each link resolution may cost a 聚影 Access).
 	autoMaxTryPerTitle = 5
@@ -421,14 +417,92 @@ const (
 	autoBadTTL = 7 * 24 * time.Hour
 )
 
-func autoRuleScanLimit(maxItems int) int {
-	if maxItems < 1 {
-		return 5
+// autoScanQueueFull reports whether the scan-stage candidate queue already has
+// enough new titles for one round (maxPerRun) so scanning stops immediately and
+// transferring starts. Per-rule 聚影 lookup limits are not applied: each queued
+// film costs at most one 聚影 lookup and the queue is bounded by maxPerRun.
+func autoScanQueueFull(queueLen, maxPerRun int) bool {
+	if maxPerRun < 1 {
+		maxPerRun = 3
 	}
-	if maxItems > autoRuleScanMax {
-		return autoRuleScanMax
+	return queueLen >= maxPerRun
+}
+
+// autoScanQueue fetches discovery pages (豆瓣 / TMDB only, no 聚影 calls yet) for
+// all enabled rules into one deduplicated queue of titles missing from the
+// library. It stops as soon as the queue reaches maxPerRun instead of paging
+// every rule to its last page first. fetchPage is injectable for unit tests.
+func (s *Server) autoScanQueue(ctx context.Context, cfg store.AutoPlan, maxPerRun int, idx *libraryIndex, seenMemo map[string]store.AutoPlanSeen, fetchPage func(context.Context, url.Values) ([]unifiedItem, int, int, int, error)) *autoPlanQueue {
+	if fetchPage == nil {
+		fetchPage = s.fetchDiscover
 	}
-	return maxItems
+	q := newAutoPlanQueue(seenMemo)
+	scanDone := false
+	rulesVisited := 0
+	for ri, rule := range cfg.Rules {
+		if scanDone || ctx.Err() != nil {
+			break
+		}
+		rn := ruleName(rule)
+		rulesVisited = ri + 1
+		s.autoMu.Lock()
+		s.autoStatus.ScanRules = ri
+		s.autoStatus.Current = rn
+		s.autoMu.Unlock()
+		if !rule.Enabled {
+			continue
+		}
+		page := 1
+		for {
+			if ctx.Err() != nil {
+				scanDone = true
+				break
+			}
+			dq := s.ruleQuery(rule)
+			dq.Set("page", strconv.Itoa(page))
+			dctx, dcancel := context.WithTimeout(ctx, 35*time.Second)
+			items, curPage, totalPages, total, err := fetchPage(dctx, dq)
+			dcancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					s.pushAutoHistory(AutoPlanHistoryItem{RuleName: rn, Action: "failed", Reason: err.Error()})
+					s.log().Warn("autoplan", "发现页扫描失败", map[string]any{"rule": rn, "source": rule.Source, "page": page, "error": err.Error()})
+				}
+				break
+			}
+			if len(items) == 0 {
+				break
+			}
+			for _, it := range items {
+				q.add(it, rule, ri, idx, true)
+				if autoScanQueueFull(len(q.items), maxPerRun) {
+					s.autoMu.Lock()
+					s.autoStatus.QueueLen = len(q.items)
+					s.autoMu.Unlock()
+					s.log().Info("autoplan", "候选队列已凑够每轮目标，停止扫描开始转存", map[string]any{
+						"queueLen": len(q.items), "maxPerRun": maxPerRun, "rule": rn, "page": curPage,
+					})
+					scanDone = true
+					break
+				}
+			}
+			s.autoMu.Lock()
+			s.autoStatus.QueueLen = len(q.items)
+			s.autoMu.Unlock()
+			s.log().Info("autoplan", "发现列表已获取", map[string]any{
+				"rule": rn, "source": rule.Source, "mediaType": rule.MediaType,
+				"page": curPage, "totalPages": totalPages, "total": total, "items": len(items),
+			})
+			if scanDone || (totalPages > 0 && page >= totalPages) || (totalPages <= 0 && page >= 500) {
+				break
+			}
+			page++
+		}
+	}
+	s.autoMu.Lock()
+	s.autoStatus.ScanRules = rulesVisited
+	s.autoMu.Unlock()
+	return q
 }
 
 // rankAutoCandidates flattens all checked candidates' resources and orders them
@@ -867,62 +941,16 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 	idx := buildLibraryIndex(s.st)
 	seenMemo := s.st.AutoPlanSeenMap()
 
-	// 1) 扫描阶段：先把所有启用规则（豆瓣与 TMDB）的发现列表都取回来，
-	//    每条规则持续翻页直到最后一页/空页（翻的是豆瓣/TMDB，不访问聚影），
-	//    合成一个候选队列。相同影片只保留一条（优先用 TMDB 条目补全），
-	//    之前已转存 / 已跳过 / 失败冷却中的影片直接过滤；影视库已有的影片
-	//    一律在扫描阶段丢弃（只把影视库里没有的送入后续聚影访问）。
+	// 1) 扫描阶段：按启用规则顺序翻豆瓣/TMDB 发现列表（不访问聚影），合成去重
+	//    且不在影视库 / 跳过缓存中的候选队列。队列一旦凑够 maxPerRun 就立即停止
+	//    扫描，马上进入转存阶段，不再把所有规则几百页全部扫完才开始。
 	ruleNames := make([]string, len(cfg.Rules))
-	q := newAutoPlanQueue(seenMemo)
 	for ri, rule := range cfg.Rules {
 		ruleNames[ri] = ruleName(rule)
-		s.autoMu.Lock()
-		s.autoStatus.ScanRules = ri
-		s.autoStatus.Current = ruleNames[ri]
-		s.autoMu.Unlock()
-		if !rule.Enabled || ctx.Err() != nil {
-			continue
-		}
-		page := 1
-		for {
-			if ctx.Err() != nil {
-				break
-			}
-			dq := s.ruleQuery(rule)
-			dq.Set("page", strconv.Itoa(page))
-			dctx, dcancel := context.WithTimeout(ctx, 35*time.Second)
-			items, curPage, totalPages, total, err := s.fetchDiscover(dctx, dq)
-			dcancel()
-			if err != nil {
-				s.pushAutoHistory(AutoPlanHistoryItem{RuleName: ruleNames[ri], Action: "failed", Reason: err.Error()})
-				s.log().Warn("autoplan", "发现页扫描失败", map[string]any{"rule": ruleNames[ri], "source": rule.Source, "page": page, "error": err.Error()})
-				break
-			}
-			if len(items) == 0 {
-				break
-			}
-			for _, it := range items {
-				q.add(it, rule, ri, idx, true)
-			}
-			s.autoMu.Lock()
-			s.autoStatus.QueueLen = len(q.items)
-			s.autoMu.Unlock()
-			s.log().Info("autoplan", "发现列表已获取", map[string]any{
-				"rule": ruleNames[ri], "source": rule.Source, "mediaType": rule.MediaType,
-				"page": curPage, "totalPages": totalPages, "total": total, "items": len(items),
-			})
-			if totalPages > 0 && page >= totalPages {
-				break
-			}
-			if totalPages <= 0 && page >= 500 {
-				break
-			}
-			page++
-		}
 	}
+	q := s.autoScanQueue(ctx, cfg, maxPerRun, idx, seenMemo, nil)
 	queue := q.items
 	s.autoMu.Lock()
-	s.autoStatus.ScanRules = len(cfg.Rules)
 	s.autoStatus.Stage = "transferring"
 	s.autoStatus.Current = ""
 	s.autoStatus.QueueLen = len(queue)
@@ -943,7 +971,6 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 	//    影视库已有影片不占任何配额；处理过程中因本轮新转存而变成已有的
 	//    重复条目也会再次跳过。任何一次失败后都从失败时刻起重新等满间隔，
 	//    不会失败后立刻访问下一部。
-	ruleLookups := make([]int, len(cfg.Rules))
 	acted := 0
 	for qi, cand := range queue {
 		if ctx.Err() != nil || acted >= maxPerRun {
@@ -957,10 +984,6 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		s.autoStatus.Processed = qi + 1
 		s.autoStatus.Current = it.Title
 		s.autoMu.Unlock()
-		maxItems := autoRuleScanLimit(rule.MaxItems)
-		if ruleLookups[ri] >= maxItems {
-			continue
-		}
 		// 已被扫描阶段过滤的已入库影片不会走到这里；这里只兜底处理本轮
 		// 刚转存入库后剩余的重复条目——同样不消耗任何配额，也不访问聚影，
 		// 不写入执行记录（只入库影视库没有的影片）。
@@ -973,7 +996,6 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		if ctx.Err() != nil {
 			break
 		}
-		ruleLookups[ri]++
 		s.autoMu.Lock()
 		s.autoStatus.Scanned++
 		s.autoMu.Unlock()
@@ -1100,7 +1122,7 @@ func (s *Server) handleAutoPlanSave(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.MaxPerRun != nil {
 		if *in.MaxPerRun < 1 {
-			writeErr(w, 400, "每轮最多转存数至少为 1（不设上限）")
+			writeErr(w, 400, "每轮最多转存数至少为 1")
 			return
 		}
 		cur.MaxPerRun = *in.MaxPerRun
@@ -1132,7 +1154,9 @@ func (s *Server) handleAutoPlanSave(w http.ResponseWriter, r *http.Request) {
 			if rules[i].Category == "" {
 				rules[i].Category = "all"
 			}
-			rules[i].MaxItems = autoRuleScanLimit(rules[i].MaxItems)
+			if rules[i].MaxItems < 0 {
+				rules[i].MaxItems = 0
+			}
 		}
 		cur.Rules = rules
 	}
@@ -1176,7 +1200,9 @@ func (s *Server) handleAutoPlanAddRule(w http.ResponseWriter, r *http.Request) {
 	if rule.Category == "" {
 		rule.Category = "all"
 	}
-	rule.MaxItems = autoRuleScanLimit(rule.MaxItems)
+	if rule.MaxItems < 0 {
+		rule.MaxItems = 0
+	}
 	if rule.Sort == "" && rule.Source == "tmdb" {
 		rule.Sort = "popularity.desc"
 	}

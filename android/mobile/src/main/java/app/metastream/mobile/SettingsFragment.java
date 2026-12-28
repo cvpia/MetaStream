@@ -182,8 +182,7 @@ public class SettingsFragment extends Fragment {
     private boolean apShowForm = false;
     private int apEditIndex = -1;
     private String rfName = "", rfSource = "tmdb", rfType = "movie", rfCategory = "all", rfYear = "", rfGenre = "", rfRegion = "", rfRating = "", rfSort = "popularity.desc", rfKind = "any";
-    private int rfMax = 5;
-    private EditText rfNameEt, rfMaxEt;
+    private EditText rfNameEt;
     private LinearLayout apProgressBox, apHistoryBox;
     private Models.AutoPriority prioDraft = null;
 
@@ -545,7 +544,7 @@ public class SettingsFragment extends Fragment {
         plStrmEt = plCacheEt = plPublicEt = plSubKeyEt = null;
         apProgressBox = null;
         apHistoryBox = null;
-        rfNameEt = rfMaxEt = null;
+        rfNameEt = null;
         logQEt = null;
         if (!core.isAdmin()) {
             renderProfile();
@@ -1827,7 +1826,6 @@ public class SettingsFragment extends Fragment {
             rfRating = "";
             rfSort = "popularity.desc";
             rfKind = "any";
-            rfMax = 5;
         } else {
             rfName = r.name == null ? "" : r.name;
             rfSource = isEmpty(r.source) ? "tmdb" : r.source;
@@ -1839,16 +1837,11 @@ public class SettingsFragment extends Fragment {
             rfRating = r.rating == null ? "" : r.rating;
             rfSort = r.sort == null ? "" : r.sort;
             rfKind = isEmpty(r.kind) ? "any" : r.kind;
-            rfMax = r.maxItems > 0 ? r.maxItems : 5;
         }
     }
 
     private void syncRuleFormInputs() {
         if (rfNameEt != null) rfName = Ui.str(rfNameEt);
-        if (rfMaxEt != null) {
-            int v = parseIntSafe(Ui.str(rfMaxEt), rfMax);
-            rfMax = Math.max(1, Math.min(1000, v));
-        }
     }
 
     private String[][] sourceCats(String source, String type) {
@@ -1957,13 +1950,13 @@ public class SettingsFragment extends Fragment {
         flowBtn(cf, "刷新", false, v -> loadAutoPlan(false));
 
         // rhythm settings
-        LinearLayout bc = card("扫描节奏", "间隔作用于相邻两次聚影资源访问之间。每条规则会持续翻页（仅访问豆瓣 / TMDB 发现列表，不访问聚影）直到最后一页或空页；影视库已有、已转存、刚跳过（7 天内）或失败冷却中的影片在扫描阶段直接过滤，不访问聚影。");
+        LinearLayout bc = card("扫描节奏", "扫描阶段只翻豆瓣 / TMDB 发现列表（不访问聚影），影视库已有、已转存或冷却中的影片直接过滤；候选一旦凑够「每轮最多转存部数」就立刻停止扫描、开始转存。每规则查询聚影不设单独上限，间隔作用于相邻两次聚影访问之间。");
         final EditText intervalEt = Widgets.number(act, "1–3600", String.valueOf(cfg.intervalSec));
         field(bc, "资源转存间隔（秒）", intervalEt);
         final EditText scanEt = Widgets.number(act, "30–86400", String.valueOf(cfg.scanIntervalSec));
         field(bc, "扫描间隔（秒）", scanEt);
         final EditText maxEt = Widgets.number(act, "每轮最多转存数", String.valueOf(cfg.maxPerRun));
-        field(bc, "每轮最多转存（不设上限）", maxEt);
+        field(bc, "每轮最多转存部数（凑够即开转）", maxEt);
         final boolean[] onlyMissing = {cfg.onlyMissing};
         bc.addView(switchRow("仅转存影视库中不存在的影片", "已在库的影片在扫描阶段直接跳过，不占用聚影访问次数。", cfg.onlyMissing, true, v -> onlyMissing[0] = v));
         final boolean[] dryRun = {cfg.dryRun};
@@ -2124,9 +2117,7 @@ public class SettingsFragment extends Fragment {
                 rfKind = key;
                 renderTab();
             });
-            form.addView(Widgets.label(act, "每规则最多查询聚影（1–1000 部）"));
-            rfMaxEt = Widgets.number(act, "每规则最多扫描", String.valueOf(rfMax));
-            form.addView(rfMaxEt);
+            form.addView(Widgets.hint(act, "聚影查询不设单规则条数上限：发现列表凑够「每轮最多转存部数」就立即开转。"));
             form.addView(Widgets.spacer(act, 8));
             Widgets.Flow ff = actions(form);
             final boolean editing = apEditIndex >= 0 && cfg.rules != null && apEditIndex < cfg.rules.size();
@@ -2144,7 +2135,7 @@ public class SettingsFragment extends Fragment {
                 rule.rating = rfRating;
                 rule.sort = rfSort;
                 rule.kind = rfKind;
-                rule.maxItems = rfMax;
+                rule.maxItems = 0;
                 if (editing) {
                     Models.AutoPlanRule old = cfg.rules.get(apEditIndex);
                     rule.id = old.id == null ? "" : old.id;
@@ -2221,7 +2212,7 @@ public class SettingsFragment extends Fragment {
                 LinearLayout texts = Widgets.vbox(act);
                 String nm = isEmpty(r.name) ? ruleDesc(r) : r.name;
                 texts.addView(Widgets.tv(act, nm, 13, Widgets.text(), true));
-                String sub = ruleDesc(r) + " · 扫描 " + (r.maxItems > 0 ? r.maxItems : 5) + " 条" + (!isEmpty(r.kind) && !"any".equals(r.kind) ? " · 仅 " + optLabel(KIND, r.kind) : "");
+                String sub = ruleDesc(r) + (!isEmpty(r.kind) && !"any".equals(r.kind) ? " · 仅 " + optLabel(KIND, r.kind) : "") + " · 聚影查询不限";
                 TextView subTv = Widgets.hint(act, sub);
                 subTv.setPadding(0, dp(2), 0, 0);
                 texts.addView(subTv);
