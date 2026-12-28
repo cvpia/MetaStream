@@ -3,6 +3,7 @@ import SwiftUI
 
 enum AppPhase: Equatable {
     case loading
+    case serverSetup
     case serverError(String)
     case login
     case setup
@@ -44,6 +45,7 @@ final class AppState: ObservableObject {
     @Published var serverInput: String = APIClient.shared.server
 
     private var toastTask: Task<Void, Never>?
+    private var sessionEpoch = 0
 
     var ui: UIState {
         if let u = boot?.ui { return u }
@@ -80,13 +82,20 @@ final class AppState: ObservableObject {
     func startup() async {
         LocalProxy.shared.startIfNeeded()
         setupCallbacks()
+        if !api.hasConfiguredServer {
+            phase = .serverSetup
+            return
+        }
         await reloadSession()
     }
 
     func reloadSession() async {
+        sessionEpoch += 1
+        let epoch = sessionEpoch
         phase = .loading
         do {
-            let a = try await meta.authStatus()
+            let a = try await meta.authStatus(timeout: 8)
+            guard epoch == sessionEpoch else { return }
             auth = a
             if a.setupRequired || !a.configured {
                 phase = .setup
@@ -97,32 +106,50 @@ final class AppState: ObservableObject {
                 return
             }
             try? await refreshBoot()
+            guard epoch == sessionEpoch else { return }
             phase = .ready
         } catch let e as ApiError {
+            guard epoch == sessionEpoch else { return }
             phase = .serverError(e.message)
         } catch {
+            guard epoch == sessionEpoch else { return }
             phase = .serverError(error.localizedDescription)
         }
     }
 
-    @discardableResult
-    func changeServer(_ raw: String) async -> Bool {
+    func openServerSetup() {
+        sessionEpoch += 1
+        phase = .serverSetup
+    }
+
+    /// Saves and connects to a server. Returns an inline error message only when
+    /// the address format is invalid; network errors transition to .serverError.
+    func connectServer(_ raw: String) async -> String? {
         do {
             try api.setServer(raw)
-            serverInput = api.server
-            resetSessionState()
-            await reloadSession()
-            return true
         } catch let e as ApiError {
-            showToast(e.message)
-            return false
+            return e.message
         } catch {
-            showToast(error.localizedDescription)
+            return error.localizedDescription
+        }
+        serverInput = api.server
+        resetSessionState()
+        await reloadSession()
+        return nil
+    }
+
+    @discardableResult
+    func changeServer(_ raw: String) async -> Bool {
+        let err = await connectServer(raw)
+        if let err {
+            showToast(err)
             return false
         }
+        return true
     }
 
     private func resetSessionState() {
+        sessionEpoch += 1
         auth = nil; boot = nil; metaData = nil; libStatus = nil
         discoverPath = NavigationPath()
         libraryPath = NavigationPath()

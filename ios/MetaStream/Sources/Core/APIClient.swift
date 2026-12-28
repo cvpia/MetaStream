@@ -29,19 +29,24 @@ final class APIClient: NSObject {
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpCookieAcceptPolicy = .always
         cfg.httpShouldSetCookies = true
-        cfg.timeoutIntervalForRequest = 150
+        cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 0
-        cfg.waitsForConnectivity = true
+        cfg.waitsForConnectivity = false
         cfg.requestCachePolicy = .useProtocolCachePolicy
         session = URLSession(configuration: cfg, delegate: nil, delegateQueue: nil)
         restoreCookieBackup()
     }
 
+    var hasConfiguredServer: Bool {
+        let saved = (defaults.string(forKey: kServer) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return !saved.isEmpty
+    }
+
     static func normalizeServerSafe(_ raw: String?) -> String {
         let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidate = s.isEmpty ? "http://192.168.31.178:8080" : s
+        let candidate = s.isEmpty ? "http://192.168.1.100:8080" : s
         if let n = try? normalizeServer(candidate) { return n }
-        return "http://192.168.31.178:8080"
+        return "http://192.168.1.100:8080"
     }
 
     static func normalizeServer(_ raw: String) throws -> String {
@@ -158,7 +163,7 @@ final class APIClient: NSObject {
         guard let url = buildURL(path: path, query: query) else {
             throw ApiError(message: "服务器地址无效：\(server)", code: 0)
         }
-        var req = URLRequest(url: url, timeoutInterval: timeout ?? 150)
+        var req = URLRequest(url: url, timeoutInterval: timeout ?? 30)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(Fmt.userAgent, forHTTPHeaderField: "User-Agent")
@@ -221,13 +226,13 @@ final class APIClient: NSObject {
         throw ApiError(message: message, code: http.statusCode, authRequired: authRequired, setupRequired: setupRequired, forbidden: forbidden)
     }
 
-    func get<T: Decodable>(_ path: String, query: [String: String]? = nil, _ type: T.Type = T.self) async throws -> T {
-        let data = try await raw(method: "GET", path: path, query: query)
+    func get<T: Decodable>(_ path: String, query: [String: String]? = nil, _ type: T.Type = T.self, timeout: TimeInterval? = nil) async throws -> T {
+        let data = try await raw(method: "GET", path: path, query: query, timeout: timeout)
         return try decode(T.self, from: data)
     }
 
-    func post<T: Decodable>(_ path: String, _ type: T.Type, body: [String: Any]? = nil) async throws -> T {
-        let data = try await raw(method: "POST", path: path, body: body)
+    func post<T: Decodable>(_ path: String, _ type: T.Type, body: [String: Any]? = nil, timeout: TimeInterval? = nil) async throws -> T {
+        let data = try await raw(method: "POST", path: path, body: body, timeout: timeout)
         return try decode(T.self, from: data)
     }
 
@@ -301,7 +306,9 @@ final class MetaAPI {
     }
 
     // Auth
-    func authStatus() async throws -> AuthStatus { try await api.get("/api/auth/status", AuthStatus.self) }
+    func authStatus(timeout: TimeInterval? = 8) async throws -> AuthStatus {
+        try await api.get("/api/auth/status", AuthStatus.self, timeout: timeout)
+    }
     func setup(username: String, password: String) async throws -> LoginResponse {
         try await api.post("/api/auth/setup", LoginResponse.self, body: ["username": username, "password": password])
     }

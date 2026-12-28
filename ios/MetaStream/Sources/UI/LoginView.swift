@@ -40,64 +40,172 @@ struct LogoMark: View {
     }
 }
 
-struct ServerErrorView: View {
+struct ServerSetupView: View {
     @ObservedObject var state: AppState
-    let message: String
-    @State private var addr: String = APIClient.shared.server
+    @State private var addr: String = ""
+    @State private var formatErr: String = ""
     @State private var busy = false
 
     var body: some View {
         ZStack {
             AppBackground(theme: state.theme)
-            VStack(spacing: 18) {
-                LogoMark(size: 76)
-                Text("无法连接 MetaStream 服务器")
-                    .font(.title3.bold())
-                    .foregroundColor(state.theme.text)
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundColor(state.theme.muted)
-                    .multilineTextAlignment(.center)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("服务器地址")
-                        .font(.caption)
-                        .foregroundColor(state.theme.muted)
-                    TextField("http://192.168.31.178:8080", text: $addr)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(11)
-                        .background(state.theme.panel2)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                        .foregroundColor(state.theme.text)
-                }
-                .glassCard(state.theme, radius: 14, pad: 14)
-
-                Button {
-                    busy = true
-                    Task { await state.changeServer(addr); busy = false }
-                } label: {
-                    HStack {
-                        if busy { ProgressView().tint(.black) }
-                        Text(busy ? "正在连接…" : "连接此服务器")
-                            .font(.headline)
+            ScrollView {
+                VStack(spacing: 20) {
+                    VStack(spacing: 12) {
+                        LogoMark(size: 78)
+                        Text("连接 MetaStream 服务器")
+                            .font(.title2.bold())
+                            .foregroundColor(state.theme.text)
+                        Text("请输入你的电脑或 NAS 上 MetaStream 服务的地址\n（默认端口 8080）")
+                            .font(.subheadline)
+                            .foregroundColor(state.theme.muted)
+                            .multilineTextAlignment(.center)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
-                    .background(state.theme.accent)
-                    .foregroundColor(.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-                .disabled(busy)
+                    .padding(.top, 36)
 
-                Button("重试当前地址") {
-                    Task { await state.reloadSession() }
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("服务器地址")
+                            .font(.caption.bold())
+                            .foregroundColor(state.theme.muted)
+                        TextField("http://192.168.1.100:8080", text: $addr)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(13)
+                            .background(state.theme.panel2)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .foregroundColor(state.theme.text)
+                        if !formatErr.isEmpty {
+                            Text(formatErr)
+                                .font(.footnote)
+                                .foregroundColor(state.theme.danger)
+                        }
+                    }
+                    .glassCard(state.theme, radius: 14, pad: 16)
+
+                    Button {
+                        guard !busy else { return }
+                        busy = true
+                        formatErr = ""
+                        Task {
+                            let err = await state.connectServer(addr)
+                            if let err { formatErr = err }
+                            busy = false
+                        }
+                    } label: {
+                        HStack {
+                            if busy { ProgressView().tint(.black) }
+                            Text(busy ? "正在连接…" : "连接服务器")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(state.theme.accent)
+                        .foregroundColor(.black)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .disabled(busy || addr.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("连接提示")
+                            .font(.caption.bold())
+                            .foregroundColor(state.theme.muted)
+                        Text("• 地址示例：http://192.168.1.10:8080（不带 http:// 会自动补上）")
+                        Text("• 手机/平板通常需要与服务器连接同一个 Wi-Fi")
+                        Text("• 若系统弹出「允许访问本地网络」，请点击允许")
+                    }
+                    .font(.caption)
+                    .foregroundColor(state.theme.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .glassCard(state.theme, radius: 12, pad: 14)
+                    .padding(.bottom, 24)
                 }
-                .foregroundColor(state.theme.accent)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: 480)
+                .frame(maxWidth: .infinity)
             }
-            .padding(24)
-            .frame(maxWidth: 480)
+        }
+        .onAppear {
+            if addr.isEmpty, state.api.hasConfiguredServer { addr = state.api.server }
+        }
+    }
+}
+
+struct ServerErrorView: View {
+    @ObservedObject var state: AppState
+    let message: String
+    @State private var addr: String = APIClient.shared.server
+    @State private var formatErr: String = ""
+    @State private var busy = false
+
+    var body: some View {
+        ZStack {
+            AppBackground(theme: state.theme)
+            ScrollView {
+                VStack(spacing: 18) {
+                    LogoMark(size: 70)
+                        .padding(.top, 20)
+                    Text("无法连接 MetaStream 服务器")
+                        .font(.title3.bold())
+                        .foregroundColor(state.theme.text)
+                    Text(message)
+                        .font(.subheadline)
+                        .foregroundColor(state.theme.muted)
+                        .multilineTextAlignment(.center)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("服务器地址")
+                            .font(.caption)
+                            .foregroundColor(state.theme.muted)
+                        TextField("http://192.168.1.100:8080", text: $addr)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(11)
+                            .background(state.theme.panel2)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .foregroundColor(state.theme.text)
+                        if !formatErr.isEmpty {
+                            Text(formatErr)
+                                .font(.footnote)
+                                .foregroundColor(state.theme.danger)
+                        }
+                    }
+                    .glassCard(state.theme, radius: 14, pad: 14)
+
+                    Button {
+                        guard !busy else { return }
+                        busy = true
+                        formatErr = ""
+                        Task {
+                            let err = await state.connectServer(addr)
+                            if let err { formatErr = err }
+                            busy = false
+                        }
+                    } label: {
+                        HStack {
+                            if busy { ProgressView().tint(.black) }
+                            Text(busy ? "正在连接…" : "连接此服务器")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(state.theme.accent)
+                        .foregroundColor(.black)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .disabled(busy)
+
+                    Button("重试当前地址") {
+                        Task { await state.reloadSession() }
+                    }
+                    .foregroundColor(state.theme.accent)
+                    .padding(.bottom, 24)
+                }
+                .padding(.horizontal, 24)
+                .frame(maxWidth: 480)
+                .frame(maxWidth: .infinity)
+            }
         }
         .onAppear { addr = state.api.server }
     }
