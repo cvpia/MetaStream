@@ -157,3 +157,168 @@ func TestAutoPlanAPIAndPacing(t *testing.T) {
 		t.Fatalf("autoPace did not wait between actions: %v", elapsed)
 	}
 }
+
+func TestAutoPlanSeenMemorySkipsAndExpires(t *testing.T) {
+	now := time.Now()
+	idx := &libraryIndex{tmdb: map[string]string{}, titles: map[string]string{}, titleYr: map[string]bool{}}
+	memo := map[string]store.AutoPlanSeen{
+		"movie|已转存片|2025": {Key: "movie|已转存片|2025", Status: "transferred"},
+		"movie|跳过片|2025":  {Key: "movie|跳过片|2025", Status: "skipped", NextTryAt: now.Add(2 * time.Hour)},
+		"movie|过期片|2025":  {Key: "movie|过期片|2025", Status: "skipped", NextTryAt: now.Add(-time.Hour)},
+		"movie|豆瓣无年份片|":   {Key: "movie|豆瓣无年份片|", Status: "skipped", NextTryAt: now.Add(2 * time.Hour)},
+	}
+	rule := store.AutoPlanRule{Source: "tmdb"}
+	q := newAutoPlanQueue(memo)
+	q.add(unifiedItem{Source: "tmdb", ID: 1, MediaType: "movie", Title: "已转存片", Year: "2025"}, rule, 0, idx, true)
+	q.add(unifiedItem{Source: "tmdb", ID: 2, MediaType: "movie", Title: "跳过片", Year: "2025"}, rule, 0, idx, true)
+	q.add(unifiedItem{Source: "tmdb", ID: 3, MediaType: "movie", Title: "过期片", Year: "2025"}, rule, 0, idx, true)
+	q.add(unifiedItem{Source: "tmdb", ID: 4, MediaType: "movie", Title: "豆瓣无年份片", Year: "2024"}, rule, 0, idx, true)
+	q.add(unifiedItem{Source: "douban", ID: 5, MediaType: "movie", Title: "豆瓣无年份片"}, rule, 0, idx, true)
+	if len(q.items) != 1 || q.items[0].item.Title != "过期片" {
+		t.Fatalf("only the expired skip should be queued, got %+v", q.items)
+	}
+	if q.skippedCached != 4 {
+		t.Fatalf("skippedCached = %d, want 4", q.skippedCached)
+	}
+	// Re-adding a filtered title within the same round is a no-op.
+	q.add(unifiedItem{Source: "tmdb", ID: 2, MediaType: "movie", Title: "跳过片", Year: "2025"}, rule, 0, idx, true)
+	if q.skippedCached != 4 || len(q.items) != 1 {
+		t.Fatalf("duplicate filtered title changed counters: skipped=%d items=%d", q.skippedCached, len(q.items))
+	}
+}
+
+func TestAutoPlanQueueMergesDoubanIntoTMDBWithSeenCache(t *testing.T) {
+	idx := &libraryIndex{tmdb: map[string]string{}, titles: map[string]string{}, titleYr: map[string]bool{}}
+	q := newAutoPlanQueue(map[string]store.AutoPlanSeen{})
+	rule := store.AutoPlanRule{}
+	q.add(unifiedItem{Source: "douban", ID: 9, MediaType: "movie", Title: "新片"}, rule, 0, idx, true)
+	q.add(unifiedItem{Source: "tmdb", ID: 200, MediaType: "movie", Title: "新片", Year: "2025"}, rule, 0, idx, true)
+	if len(q.items) != 1 || q.items[0].item.Source != "tmdb" || q.items[0].item.Year != "2025" {
+		t.Fatalf("douban item should merge into TMDB metadata: %+v", q.items)
+	}
+	if _, ok := q.seen["movie|新片|2025"]; !ok {
+		t.Fatalf("merged queue entry should be re-keyed to TMDB key: %v", q.seen)
+	}
+	if _, ok := q.seen["movie|新片|"]; ok {
+		t.Fatalf("old douban key should be removed after merge: %v", q.seen)
+	}
+}
+
+func TestAutoSeenCacheYearAwareMatching(t *testing.T) {
+	now := time.Now()
+	memo := map[string]store.AutoPlanSeen{
+		"movie|同名|2024": {Key: "movie|同名|2024", Status: "skipped", NextTryAt: now.Add(time.Hour)},
+		"movie|老片|":     {Key: "movie|老片|", Status: "transferred"},
+	}
+	c := newAutoSeenCache(memo, now)
+	if _, ok := c.active(unifiedItem{MediaType: "movie", Title: "同名", Year: "2024"}); !ok {
+		t.Fatal("exact year match should be suppressed")
+	}
+	if _, ok := c.active(unifiedItem{MediaType: "movie", Title: "同名", Year: "2025"}); ok {
+		t.Fatal("different year must not be suppressed by an explicit-year record")
+	}
+	if _, ok := c.active(unifiedItem{MediaType: "movie", Title: "老片", Year: "2025"}); !ok {
+		t.Fatal("year-less record should suppress same title from TMDB")
+	}
+	if _, ok := c.active(unifiedItem{MediaType: "movie", Title: "老片"}); !ok {
+		t.Fatal("year-less record should suppress year-less douban item")
+	}
+	if _, ok := c.active(unifiedItem{MediaType: "tv", Title: "老片"}); ok {
+		t.Fatal("movie record must not suppress tv")
+	}
+	var nilCache *autoSeenCache
+	if _, ok := nilCache.active(unifiedItem{MediaType: "movie", Title: "x"}); ok {
+		t.Fatal("nil cache must be inactive")
+	}
+}
+
+func TestFailBackoff(t *testing.T) {
+	want := map[int]time.Duration{0: time.Hour, 1: time.Hour, 2: 6 * time.Hour, 3: 24 * time.Hour, 4: 72 * time.Hour, 99: 72 * time.Hour}
+	for attempts, d := range want {
+		if got := failBackoff(attempts); got != d {
+			t.Fatalf("failBackoff(%d) = %v, want %v", attempts, got, d)
+		}
+	}
+}
+
+func TestMarkAutoSeenBackoffAndClearAPI(t *testing.T) {
+	s := newTestServer(t, "")
+	it := unifiedItem{Source: "tmdb", ID: 42, MediaType: "movie", Title: "反复失败", Year: "2025"}
+	key := autoCandidateKey(it)
+	for i := 1; i <= 4; i++ {
+		s.markAutoSeen(it, "热门", "failed", "聚影查找失败", time.Time{})
+		e := s.st.AutoPlanSeenMap()[key]
+		if e.Attempts != i {
+			t.Fatalf("attempts = %d, want %d", e.Attempts, i)
+		}
+		want := failBackoff(i)
+		within := time.Until(e.NextTryAt)
+		if within < want-2*time.Second || within > want+2*time.Second {
+			t.Fatalf("attempt %d backoff = %v, want ~%v", i, within, want)
+		}
+		if !e.Active(time.Now()) {
+			t.Fatalf("failed entry should be active right after marking (attempt %d)", i)
+		}
+	}
+
+	okIt := unifiedItem{Source: "tmdb", ID: 43, MediaType: "movie", Title: "转存成功", Year: "2025"}
+	s.markAutoSeen(okIt, "热门", "transferred", "已转存并生成 STRM", time.Time{})
+	if e := s.st.AutoPlanSeenMap()[autoCandidateKey(okIt)]; !e.Active(time.Now().Add(10 * 365 * 24 * time.Hour)) {
+		t.Fatal("transferred entry must be suppressed indefinitely")
+	}
+
+	rec := httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/autoplan", nil))
+	if rec.Code != 200 {
+		t.Fatalf("GET /api/autoplan status %d", rec.Code)
+	}
+	var got struct {
+		SeenCount int `json:"seenCount"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SeenCount != 2 {
+		t.Fatalf("seenCount = %d, want 2", got.SeenCount)
+	}
+
+	rec = httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/autoplan/seen/clear", nil))
+	if rec.Code != 200 {
+		t.Fatalf("POST /api/autoplan/seen/clear status %d: %s", rec.Code, rec.Body.String())
+	}
+	var cleared struct {
+		OK      bool `json:"ok"`
+		Cleared int  `json:"cleared"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cleared); err != nil {
+		t.Fatal(err)
+	}
+	if !cleared.OK || cleared.Cleared != 2 {
+		t.Fatalf("clear response = %+v", cleared)
+	}
+	if n := len(s.st.AutoPlanSeenMap()); n != 0 {
+		t.Fatalf("memo not cleared: %d left", n)
+	}
+	rec = httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/autoplan", nil))
+	_ = json.Unmarshal(rec.Body.Bytes(), &got)
+	if got.SeenCount != 0 {
+		t.Fatalf("seenCount after clear = %d, want 0", got.SeenCount)
+	}
+}
+
+func TestDryRunNeverWritesSeenMemory(t *testing.T) {
+	s := newTestServer(t, "")
+	it := unifiedItem{Source: "tmdb", ID: 77, MediaType: "movie", Title: "试运行片", Year: "2025"}
+	s.noteAutoSeen(true, it, "热门", "skipped", "无符合优先条件的资源", time.Now().Add(autoSkipTTL))
+	s.noteAutoSeen(true, it, "热门", "transferred", "已转存并生成 STRM", time.Time{})
+	s.noteAutoSeen(true, it, "热门", "failed", "聚影查找失败", time.Time{})
+	if n := len(s.st.AutoPlanSeenMap()); n != 0 {
+		t.Fatalf("dry run must not write skip memory, got %d entries", n)
+	}
+	s.noteAutoSeen(false, it, "热门", "skipped", "无符合优先条件的资源", time.Now().Add(autoSkipTTL))
+	if n := len(s.st.AutoPlanSeenMap()); n != 1 {
+		t.Fatalf("real run should write skip memory, got %d entries", n)
+	}
+}

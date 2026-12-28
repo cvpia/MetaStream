@@ -271,7 +271,6 @@
     const catLabel = () => { const c = cats().find((x) => x.key === D.category); return c ? c.label : '全部'; };
     const curFields = () => discoverFilterFields(meta(), D);
     const filterCount = () => {
-      if (D.source !== 'tmdb') return 0;
       let n = 0;
       ['year', 'genre', 'region', 'rating'].forEach((k) => { if (D[k]) n++; });
       if (D.sort) n++;
@@ -304,8 +303,7 @@
 
     function summaryText() {
       const parts = [`${D.source === 'douban' ? '豆瓣' : 'TMDB'} · ${D.type === 'movie' ? '电影' : '电视剧'} · ${catLabel()}`];
-      if (D.source === 'tmdb') {
-        const m = meta();
+      {
         const fields = curFields();
         ['year', 'genre', 'rating', 'sort'].forEach((k) => {
           const f = fields.find((x) => x[0] === k);
@@ -377,7 +375,7 @@
       paintResults();
       const reqPage = reset ? 1 : D.page + 1;
       const qs = new URLSearchParams({ source: D.source, type: D.type, category: D.category, page: String(reqPage) });
-      if (D.source === 'tmdb') ['year', 'sort', 'genre', 'region', 'rating'].forEach((k) => { if (D[k]) qs.set(k, D[k]); });
+      ['year', 'sort', 'genre', 'region', 'rating'].forEach((k) => { if (D[k]) qs.set(k, D[k]); });
       try {
         const data = await api('/api/discover?' + qs.toString());
         if (rid !== D.reqId || !alive) return;
@@ -423,23 +421,6 @@
     /* ----- 筛选面板 ----- */
     function openFilter() {
       const fields = curFields();
-      if (D.source === 'douban') {
-        const layer = openLayer(dev, {
-          variant: 'sheet', focusSel: dev.kind === 'tv' ? '[data-tv-focus]' : null,
-          html: `<div class="ds-sheet-head"><b>筛选</b><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>
-            <div class="ds-sheet-note">豆瓣来源直接抓取，不支持年度 / 类型 / 地区 / 评分 / 排序筛选；可切换为 TMDB 来源后使用完整筛选。</div>
-            <div class="ds-sheet-foot"><button class="ds-btn primary" ${tf} data-navto="settings?tab=tmdb">配置 TMDB</button><button class="ds-btn" ${tf} data-freset data-layer-close>切换为 TMDB 来源</button></div>`,
-        });
-        layer.panel.addEventListener('click', (e) => {
-          const b = e.target.closest('[data-freset]');
-          if (b) {
-            D.source = 'tmdb'; D.category = 'all'; D.type = 'movie'; D.year = D.sort = D.genre = D.region = D.rating = '';
-            layer.close();
-            resetAndLoad();
-          }
-        });
-        return;
-      }
       const cur = (k) => fields.find((x) => x[0] === k);
       const tvBody = `<div class="ds-sheet-head"><b>筛选</b><span class="ds-sheet-sub">OK 选择 · 返回 关闭</span><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>
         <div class="ds-list">
@@ -501,7 +482,7 @@
         if (D[k] === v) return;
         D[k] = v;
         if (k === 'type') { D.category = 'all'; D.genre = ''; D.year = ''; D.region = ''; D.rating = ''; }
-        if (k === 'source') { D.category = 'all'; D.year = D.sort = D.genre = D.region = D.rating = ''; }
+        if (k === 'source') { D.category = v === 'douban' ? 'hot' : 'all'; D.year = D.sort = D.genre = D.region = D.rating = ''; }
         resetAndLoad();
         return;
       }
@@ -522,7 +503,7 @@
       if (e.target.closest('#dsMoreBtn')) { load(false); return; }
       if (e.target.closest('#dsRetry')) { load(true); return; }
       const ud = e.target.closest('#dsUseDouban');
-      if (ud) { D.source = 'douban'; D.category = 'all'; D.year = D.sort = D.genre = D.region = D.rating = ''; resetAndLoad(); }
+      if (ud) { D.source = 'douban'; D.category = 'hot'; D.year = D.sort = D.genre = D.region = D.rating = ''; resetAndLoad(); }
     };
     view.addEventListener('click', onClick);
     ctx.onLeave(() => { alive = false; view.removeEventListener('click', onClick); });

@@ -606,7 +606,16 @@
         <button class="link-btn" id="resetFilters">重置筛选</button>
       </div>`;
     } else {
-      html += `<div class="filter-block"><button class="link-btn" id="resetFilters">切换来源 / 重置</button><div class="hint" style="font-size:11.5px;color:var(--muted);padding:0 6px;line-height:1.6">豆瓣数据直连，不走代理。</div></div>`;
+      html += `<div class="filter-block tmdb-filters">
+        <div class="fb-title">筛选（豆瓣直连）</div>
+        ${sel('year', '年度', meta.years || [{ key: '', label: '全部年度' }], D.year)}
+        ${sel('genre', '类型', [{ key: '', label: '全部类型' }].concat((meta.genres && meta.genres[D.type]) || []), D.genre)}
+        ${sel('region', '地区', meta.regions || [{ key: '', label: '全部地区' }], D.region)}
+        ${sel('rating', '评分', meta.ratings || [{ key: '', label: '不限评分' }], D.rating)}
+        ${sel('sort', '排序', (meta.sorts && meta.sorts[D.type]) || [{ key: '', label: '热度降序' }], D.sort)}
+        <button class="link-btn" id="resetFilters">重置筛选</button>
+        <div class="hint" style="font-size:11.5px;color:var(--muted);padding:0 6px;line-height:1.6;margin-top:4px">豆瓣数据直连：年度 / 类型 / 地区 / 评分 / 排序会转换为豆瓣标签与评分区间筛选。</div>
+      </div>`;
     }
     return html;
   }
@@ -634,7 +643,7 @@
     function renderResults() {
       const head = $('#resultsHead');
       const subParts = [`${D.source === 'douban' ? '豆瓣' : 'TMDB'} · ${D.type === 'movie' ? '电影' : '电视剧'} · ${currentCatLabel(D)}`];
-      if (D.source === 'tmdb') {
+      {
         const meta = S.meta || {};
         const y = (meta.years || []).find((x) => x.key === D.year);
         const g = [{ key: '', label: '' }].concat((meta.genres && meta.genres[D.type]) || []).find((x) => x.key === D.genre);
@@ -701,9 +710,7 @@
       renderResults();
       const reqPage = reset ? 1 : D.page + 1;
       const qs = new URLSearchParams({ source: D.source, type: D.type, category: D.category, page: String(reqPage) });
-      if (D.source === 'tmdb') {
-        ['year', 'sort', 'genre', 'region', 'rating'].forEach((k) => { if (D[k]) qs.set(k, D[k]); });
-      }
+      ['year', 'sort', 'genre', 'region', 'rating'].forEach((k) => { if (D[k]) qs.set(k, D[k]); });
       try {
         const data = await api('/api/discover?' + qs.toString());
         if (rid !== D.reqId) return;
@@ -743,6 +750,7 @@
         if (D[k] === v) return;
         D[k] = v;
         if (k === 'type') { D.category = 'all'; D.genre = ''; D.year = ''; D.region = ''; D.rating = ''; }
+        if (k === 'source') { D.category = v === 'douban' ? 'hot' : 'all'; D.year = D.sort = D.genre = D.region = D.rating = ''; }
         D.page = 1; D.items = []; D.error = ''; D.loaded = false;
         repaint();
         loadDiscover(true);
@@ -759,7 +767,6 @@
       }
       if (e.target.closest('#resetFilters')) {
         ['year', 'sort', 'genre', 'region', 'rating'].forEach((k) => { D[k] = ''; });
-        if (D.source === 'douban') { D.source = 'tmdb'; D.category = 'all'; D.type = 'movie'; }
         D.page = 1; D.items = []; D.error = '';
         repaint();
         loadDiscover(true);

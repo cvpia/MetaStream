@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -28,6 +29,105 @@ type Client struct {
 // New creates a douban client.
 func New() *Client {
 	return &Client{hc: &http.Client{Timeout: 15 * time.Second}}
+}
+
+// Douban's public list endpoints are rate limited: a rapid burst returns HTTP
+// 200 with empty arrays, which used to silently empty auto-plan rules. All
+// list requests therefore share one paced queue + in-memory cache.
+var (
+	doubanBaseURL     = "https://movie.douban.com"
+	doubanReqMu       sync.Mutex
+	doubanLastReqAt   time.Time
+	doubanMinInterval = 3500 * time.Millisecond
+	doubanCacheMu     sync.Mutex
+	doubanCache       = map[string]doubanCacheEntry{}
+	doubanCacheTTL    = 20 * time.Minute
+	doubanStaleTTL    = 3 * time.Hour
+)
+
+type doubanCacheEntry struct {
+	body []byte
+	at   time.Time
+}
+
+func doubanPace(ctx context.Context) error {
+	doubanReqMu.Lock()
+	defer doubanReqMu.Unlock()
+	if !doubanLastReqAt.IsZero() {
+		wait := doubanMinInterval - time.Since(doubanLastReqAt)
+		if wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+	}
+	doubanLastReqAt = time.Now()
+	return nil
+}
+
+// fetchListBody GETs a Douban list URL with shared pacing and cache. It
+// returns (fresh body, stale body or nil, error). Empty fresh results are
+// detected by callers and fall back to stale cache when available.
+func (c *Client) fetchListBody(ctx context.Context, rawURL, referer string) ([]byte, []byte, error) {
+	now := time.Now()
+	doubanCacheMu.Lock()
+	var stale []byte
+	if e, ok := doubanCache[rawURL]; ok {
+		if now.Sub(e.at) < doubanCacheTTL {
+			body := append([]byte(nil), e.body...)
+			doubanCacheMu.Unlock()
+			return body, body, nil
+		}
+		if now.Sub(e.at) < doubanStaleTTL {
+			stale = append([]byte(nil), e.body...)
+		}
+	}
+	doubanCacheMu.Unlock()
+
+	if err := doubanPace(ctx); err != nil {
+		return nil, stale, err
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req.Header.Set("User-Agent", uaDesktop)
+	req.Header.Set("Referer", referer)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		if stale != nil {
+			return stale, stale, nil
+		}
+		return nil, nil, fmt.Errorf("请求豆瓣失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		if stale != nil {
+			return stale, stale, nil
+		}
+		return nil, nil, err
+	}
+	if resp.StatusCode != 200 {
+		if stale != nil {
+			return stale, stale, nil
+		}
+		return nil, nil, fmt.Errorf("豆瓣 HTTP %d", resp.StatusCode)
+	}
+	bodyCopy := append([]byte(nil), body...)
+	doubanCacheMu.Lock()
+	if len(doubanCache) > 200 {
+		for k, e := range doubanCache {
+			if time.Since(e.at) > doubanStaleTTL {
+				delete(doubanCache, k)
+			}
+		}
+	}
+	doubanCache[rawURL] = doubanCacheEntry{body: bodyCopy, at: time.Now()}
+	doubanCacheMu.Unlock()
+	return body, stale, nil
 }
 
 // Item is a unified douban result.
@@ -49,6 +149,30 @@ type Page struct {
 	TotalPages int    `json:"totalPages"`
 	Total      int    `json:"total"`
 	Items      []Item `json:"items"`
+}
+
+func parseSearchSubjects(body []byte, mediaType string) ([]Item, error) {
+	var raw struct {
+		Subjects []struct {
+			ID           string `json:"id"`
+			Title        string `json:"title"`
+			Rate         string `json:"rate"`
+			Cover        string `json:"cover"`
+			EpisodesInfo string `json:"episodes_info"`
+		} `json:"subjects"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("豆瓣响应解析失败: %w", err)
+	}
+	items := make([]Item, 0, len(raw.Subjects))
+	for _, s := range raw.Subjects {
+		it := Item{ID: s.ID, MediaType: mediaType, Title: s.Title, Poster: normalizeCover(s.Cover), Source: "douban", Episodes: s.EpisodesInfo}
+		if f, err := strconv.ParseFloat(s.Rate, 64); err == nil {
+			it.Vote = f
+		}
+		items = append(items, it)
+	}
+	return items, nil
 }
 
 // List fetches douban subjects by tag.
@@ -74,42 +198,24 @@ func (c *Client) List(ctx context.Context, mediaType, tag, sort string, page, pa
 	q.Set("sort", sort)
 	q.Set("page_limit", strconv.Itoa(pageSize))
 	q.Set("page_start", strconv.Itoa((page-1)*pageSize))
-	u := "https://movie.douban.com/j/search_subjects?" + q.Encode()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	req.Header.Set("User-Agent", uaDesktop)
-	req.Header.Set("Referer", "https://movie.douban.com/explore")
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("请求豆瓣失败: %w", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	rawURL := doubanBaseURL + "/j/search_subjects?" + q.Encode()
+	body, stale, err := c.fetchListBody(ctx, rawURL, "https://movie.douban.com/explore")
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("豆瓣 HTTP %d", resp.StatusCode)
+	items, perr := parseSearchSubjects(body, mediaType)
+	if perr != nil {
+		return nil, perr
 	}
-	var raw struct {
-		Subjects []struct {
-			ID           string  `json:"id"`
-			Title        string  `json:"title"`
-			Rate         string  `json:"rate"`
-			Cover        string  `json:"cover"`
-			EpisodesInfo string  `json:"episodes_info"`
-		} `json:"subjects"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("豆瓣响应解析失败: %w", err)
-	}
-	out := &Page{Page: page, Items: make([]Item, 0, len(raw.Subjects))}
-	for _, s := range raw.Subjects {
-		it := Item{ID: s.ID, MediaType: mediaType, Title: s.Title, Poster: normalizeCover(s.Cover), Source: "douban", Episodes: s.EpisodesInfo}
-		if f, err := strconv.ParseFloat(s.Rate, 64); err == nil {
-			it.Vote = f
+	if len(items) == 0 && stale != nil && string(stale) != string(body) {
+		if old, oerr := parseSearchSubjects(stale, mediaType); oerr == nil && len(old) > 0 {
+			items = old
 		}
-		out.Items = append(out.Items, it)
 	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("豆瓣列表返回为空（可能触发限流，请稍后重试）")
+	}
+	out := &Page{Page: page, Items: items}
 	total := page*pageSize + len(out.Items)
 	if len(out.Items) < pageSize {
 		total = (page-1)*pageSize + len(out.Items)
@@ -120,6 +226,107 @@ func (c *Client) List(ctx context.Context, mediaType, tag, sort string, page, pa
 		out.TotalPages = page + 1
 	}
 	return out, nil
+}
+
+// AdvancedQuery carries the structured filters Douban's new_search_subjects
+// endpoint understands: tags (type / genre / region / category / year),
+// rating range and sort code (U 综合, S 评分, R 最新上映).
+type AdvancedQuery struct {
+	MediaType string
+	Tags      []string
+	Sort      string
+	MinRating float64
+	MaxRating float64
+	Limit     int
+}
+
+// SearchAdvanced queries /j/new_search_subjects with Chinese tags so year,
+// genre, region and rating filters actually take effect. Results only come
+// from the first page (Douban caps this endpoint at 20 items).
+func (c *Client) SearchAdvanced(ctx context.Context, in AdvancedQuery) ([]Item, error) {
+	mt := "movie"
+	if in.MediaType == "tv" {
+		mt = "tv"
+	}
+	tags := []string{"电影"}
+	if mt == "tv" {
+		tags = []string{"电视剧"}
+	}
+	seen := map[string]bool{tags[0]: true}
+	for _, t := range in.Tags {
+		t = strings.TrimSpace(t)
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		tags = append(tags, t)
+	}
+	sortCode := strings.ToUpper(strings.TrimSpace(in.Sort))
+	switch sortCode {
+	case "U", "S", "R":
+	default:
+		sortCode = "U"
+	}
+	maxR := in.MaxRating
+	if maxR <= 0 || maxR > 10 {
+		maxR = 10
+	}
+	if in.MinRating < 0 {
+		in.MinRating = 0
+	}
+	limit := in.Limit
+	if limit <= 0 || limit > 20 {
+		limit = 20
+	}
+	q := url.Values{}
+	q.Set("sort", sortCode)
+	q.Set("range", fmt.Sprintf("%.0f,%.0f", in.MinRating, maxR))
+	q.Set("tags", strings.Join(tags, ","))
+	q.Set("start", "0")
+	q.Set("limit", strconv.Itoa(limit))
+	rawURL := doubanBaseURL + "/j/new_search_subjects?" + q.Encode()
+	body, stale, err := c.fetchListBody(ctx, rawURL, "https://movie.douban.com/explore")
+	if err != nil {
+		return nil, err
+	}
+	items, perr := parseNewSearchSubjects(body, mt)
+	if perr != nil {
+		return nil, perr
+	}
+	if len(items) == 0 && stale != nil && string(stale) != string(body) {
+		if old, oerr := parseNewSearchSubjects(stale, mt); oerr == nil && len(old) > 0 {
+			items = old
+		}
+	}
+	if len(items) == 0 && len(tags) == 1 {
+		// Only the base type tag was requested, so an empty list means the
+		// endpoint is rate limiting rather than a filter with no matches.
+		return nil, fmt.Errorf("豆瓣列表返回为空（可能触发限流，请稍后重试）")
+	}
+	return items, nil
+}
+
+func parseNewSearchSubjects(body []byte, mediaType string) ([]Item, error) {
+	var raw struct {
+		Data []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+			Rate  string `json:"rate"`
+			Cover string `json:"cover"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("豆瓣响应解析失败: %w", err)
+	}
+	items := make([]Item, 0, len(raw.Data))
+	for _, s := range raw.Data {
+		it := Item{ID: s.ID, MediaType: mediaType, Title: s.Title, Poster: normalizeCover(s.Cover), Source: "douban"}
+		if f, err := strconv.ParseFloat(s.Rate, 64); err == nil {
+			it.Vote = f
+		}
+		items = append(items, it)
+	}
+	return items, nil
 }
 
 // Search uses the suggest endpoint.
@@ -138,12 +345,12 @@ func (c *Client) Search(ctx context.Context, q string) ([]Item, error) {
 		return nil, err
 	}
 	var raw []struct {
-		Title string `json:"title"`
-		Img   string `json:"img"`
-		Year  string `json:"year"`
-		ID    string `json:"id"`
-		Type  string `json:"type"`
-		Sub   string `json:"sub_title"`
+		Title   string `json:"title"`
+		Img     string `json:"img"`
+		Year    string `json:"year"`
+		ID      string `json:"id"`
+		Type    string `json:"type"`
+		Sub     string `json:"sub_title"`
 		Episode string `json:"episode"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {

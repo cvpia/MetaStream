@@ -44,6 +44,7 @@
         <span class="spacer" style="flex:1"></span>
         <button class="btn sm primary" id="apRun">立即执行</button>
         <button class="btn sm danger" id="apStop">停止</button>
+        <button class="btn sm" id="apClearSeen" title="清空已跳过 / 已转存 / 失败冷却记忆，让这些影片下一轮重新参与扫描">清空跳过缓存</button>
         <button class="btn sm" id="apRefresh">刷新</button>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">
@@ -79,11 +80,11 @@
       source: D.source || 'tmdb',
       mediaType: D.type || 'movie',
       category: D.category || 'all',
-      year: D.source === 'tmdb' ? (D.year || '') : '',
-      genre: D.source === 'tmdb' ? (D.genre || '') : '',
-      region: D.source === 'tmdb' ? (D.region || '') : '',
-      rating: D.source === 'tmdb' ? (D.rating || '') : '',
-      sort: D.source === 'tmdb' ? (D.sort || 'popularity.desc') : '',
+      year: D.year || '',
+      genre: D.genre || '',
+      region: D.region || '',
+      rating: D.rating || '',
+      sort: D.sort || (D.source === 'douban' ? '' : 'popularity.desc'),
       maxItems: 5,
       enabled: true,
     };
@@ -132,7 +133,7 @@
         <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apOnlyMissing" ${c.onlyMissing ? 'checked' : ''}> 跳过影视库已有影片</label>
         <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apDryRun" ${c.dryRun ? 'checked' : ''}> 试运行（不取链接、不转存）</label>
       </div>
-      <div style="color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.7">间隔作用于相邻两次聚影资源访问之间：扫描时先同时取回豆瓣与 TMDB 的发现列表并去重合并，影视库已有的影片在扫描阶段就直接过滤，不进入候选队列、不占每规则扫描上限和每轮转存上限、也不会访问聚影；其余影片按列表顺序逐部访问聚影（每部 1 次 search + 1 次 resources，不取 Access）。查找、取链接或转存任一步失败后都会从失败时刻起重新等满间隔再处理下一部。Access 只在实际转存 / 云下载时按单条触发；试运行同样只查找、不取 Access。</div>`;
+      <div style="color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.7">间隔作用于相邻两次聚影资源访问之间：扫描时先取回豆瓣与 TMDB 的发现列表并去重合并，影视库已有、已转存、刚跳过（7 天内）或失败冷却中（1 小时后逐步增加到 72 小时）的影片会在扫描阶段直接过滤，不进入候选队列、不占每规则扫描上限和每轮转存上限、也不会访问聚影；其余影片按列表顺序逐部访问聚影（每部 1 次 search + 1 次 resources，不取 Access）。查找、取链接或转存任一步失败后都会从失败时刻起重新等满间隔再处理下一部。Access 只在实际转存 / 云下载时按单条触发；试运行同样只查找、不取 Access，也不写入跳过缓存。</div>`;
     }
 
     function renderPriority(p) {
@@ -152,18 +153,25 @@
 
     let editingIndex = -1;
 
+    const sourceCats = (source, typ) => {
+      if (source === 'douban') {
+        const rows = [['all', '全部（综合）']].concat(((M.douban && M.douban[typ]) || []).map((x) => [x.key, x.label]));
+        return rows;
+      }
+      return ((M.tmdb && M.tmdb[typ]) || []).map((x) => [x.key, x.label]);
+    };
+
     function renderRuleForm(rule) {
       const r = rule || null;
-      const cats = (M.tmdb && M.tmdb.movie) || [];
-      const catsTV = (M.tmdb && M.tmdb.tv) || [];
-      const form = $('#apNewRule');
       const src = r ? (r.source || 'tmdb') : 'tmdb';
       const typ = r ? (r.mediaType || 'movie') : 'movie';
-      const cl = typ === 'tv' ? catsTV : cats;
+      const cl = sourceCats(src, typ);
+      const curCat = r && cl.some((x) => x[0] === r.category) ? r.category : (src === 'douban' ? (cl.some((x) => x[0] === r?.category) ? r.category : 'all') : (r ? r.category : 'all'));
+      const form = $('#apNewRule');
       form.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
         ${sel('apNSource', '数据来源', [['tmdb', 'TMDB'], ['douban', '豆瓣']], src)}
         ${sel('apNType', '媒体类型', [['movie', '电影'], ['tv', '电视剧']], typ)}
-        ${sel('apNCat', '分类', cl.map((x) => [x.key, x.label]), r ? r.category : 'all')}
+        ${sel('apNCat', '分类', cl, curCat)}
         ${sel('apNYear', '年度', M.years || [['', '全部年度']], r ? r.year : '')}
         ${sel('apNGenre', '类型', [['', '全部类型']].concat((M.genres && M.genres[typ]) || []), r ? r.genre : '')}
         ${sel('apNRegion', '地区', M.regions || [['', '全部地区']], r ? r.region : '')}
@@ -177,15 +185,19 @@
         <button class="btn sm primary" id="apNCreate">${r ? '保存修改' : '添加规则'}</button>
         <button class="btn sm" id="apNCancel">取消</button>
       </div>`;
-      const syncType = (preset) => {
+      const syncCats = (preset) => {
+        const source = $('#apNSource').value;
         const t = $('#apNType').value;
         const c = $('#apNCat'), g = $('#apNGenre'), s = $('#apNSort');
         const p = preset || {};
-        c.innerHTML = opts(t === 'tv' ? catsTV : cats, p.category || '');
+        const nc = sourceCats(source, t);
+        const wantCat = p.category && nc.some((x) => x[0] === p.category) ? p.category : 'all';
+        c.innerHTML = opts(nc, wantCat);
         g.innerHTML = opts([['', '全部类型']].concat((M.genres && M.genres[t]) || []), p.genre || '');
-        s.innerHTML = opts((M.sorts && M.sorts[t]) || [['popularity.desc', '热度降序']], p.sort || 'popularity.desc');
+        s.innerHTML = opts((M.sorts && M.sorts[t]) || [['popularity.desc', '热度降序']], p.sort || (source === 'douban' ? '' : 'popularity.desc'));
       };
-      $('#apNType').onchange = () => syncType(null);
+      $('#apNType').onchange = () => syncCats(null);
+      $('#apNSource').onchange = () => syncCats(null);
       $('#apNCancel').onclick = () => { form.style.display = 'none'; editingIndex = -1; };
       $('#apNCreate').onclick = async () => {
         const rule = {
@@ -265,14 +277,15 @@
       });
     }
 
-    function renderStatus(st) {
+    function renderStatus(st, seenCount) {
       const cell = (k, v, color) => `<div style="padding:10px 12px;background:var(--panel-2);border:1px solid var(--border);border-radius:10px"><div style="color:var(--muted);font-size:11px">${esc(k)}</div><div style="font-size:16px;font-weight:700;margin-top:2px;${color ? 'color:' + color : ''}">${esc(v)}</div></div>`;
       $('#apStatus').innerHTML = [
         cell('运行状态', st.running ? '执行中' : '空闲', st.running ? '#00c8a0' : ''),
         cell('上次执行', fmtTime(st.lastRunAt)),
         cell('下次扫描', st.nextRunAt ? fmtTime(st.nextRunAt) : '随启用生效'),
         cell('本轮结果', st.lastResult || '尚未执行'),
-        cell('本轮计数', `扫描 ${st.scanned || 0} · 转存 ${st.transferred || 0} · 跳过 ${st.skipped || 0} · 失败 ${st.failed || 0}`),
+        cell('本轮计数', `扫描 ${st.scanned || 0} · 转存 ${st.transferred || 0} · 跳过 ${st.skipped || 0}${st.cachedSkip ? `（缓存 ${st.cachedSkip}）` : ''} · 失败 ${st.failed || 0}`),
+        cell('跳过缓存', (seenCount != null ? seenCount : 0) + ' 条'),
       ].join('');
       const hist = st.history || [];
       $('#apHistory').innerHTML = hist.length ? hist.map((h) => {
@@ -321,7 +334,7 @@
             renderPriority(cfg.priority || {});
           }
         }
-        renderStatus(data.status || {});
+        renderStatus(data.status || {}, data.seenCount || 0);
       } catch (e) { toast && toast(e.message || '加载自动计划失败', 'err'); }
     }
 
@@ -361,6 +374,13 @@
     $('#apStop').onclick = async () => {
       try { await api('/api/autoplan/stop', { method: 'POST', body: {} }); toast && toast('已发送停止指令', 'ok'); await load(false); }
       catch (e) { toast && toast(e.message || '停止失败', 'err'); }
+    };
+    $('#apClearSeen').onclick = async () => {
+      try {
+        const r = await api('/api/autoplan/seen/clear', { method: 'POST', body: {} });
+        toast && toast(`已清空 ${r.cleared || 0} 条跳过缓存，下一轮会重新检查`, 'ok');
+        await load(true);
+      } catch (e) { toast && toast(e.message || '清空失败', 'err'); }
     };
     $('#apRefresh').onclick = () => load(true);
     $('#apToggleNew').onclick = () => {

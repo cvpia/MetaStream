@@ -154,6 +154,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/autoplan/rules", s.handleAutoPlanAddRule)
 	s.mux.HandleFunc("POST /api/autoplan/run", s.handleAutoPlanRun)
 	s.mux.HandleFunc("POST /api/autoplan/stop", s.handleAutoPlanStop)
+	s.mux.HandleFunc("POST /api/autoplan/seen/clear", s.handleAutoPlanClearSeen)
 	s.mux.HandleFunc("GET /api/logs", s.handleLogsQuery)
 	s.mux.HandleFunc("GET /api/logs/stats", s.handleLogsStats)
 	s.mux.HandleFunc("GET /api/logs/config", s.handleLogsConfig)

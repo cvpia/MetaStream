@@ -36,6 +36,7 @@ type AutoPlanStatus struct {
 	Transferred int                   `json:"transferred"`
 	Skipped     int                   `json:"skipped"`
 	Failed      int                   `json:"failed"`
+	CachedSkip  int                   `json:"cachedSkip,omitempty"`
 	History     []AutoPlanHistoryItem `json:"history,omitempty"`
 }
 
@@ -44,6 +45,7 @@ func (s *Server) resetAutoStatusLocked() {
 	s.autoStatus.Transferred = 0
 	s.autoStatus.Skipped = 0
 	s.autoStatus.Failed = 0
+	s.autoStatus.CachedSkip = 0
 	s.autoStatus.History = []AutoPlanHistoryItem{}
 }
 
@@ -211,13 +213,25 @@ func autoCandidateKey(it unifiedItem) string {
 }
 
 // autoPlanQueue builds the scan-stage candidate queue: duplicate titles across
-// 豆瓣 / TMDB are merged (TMDB metadata wins), and when OnlyMissing is on,
-// films already present in the library are dropped right at scan time so they
-// never enter the processing queue again on later runs.
+// 豆瓣 / TMDB are merged (TMDB metadata wins), decisions remembered from earlier
+// rounds (transferred / skipped / failed) are filtered before any 聚影 lookup,
+// and when OnlyMissing is on, films already present in the library are dropped
+// right at scan time.
 type autoPlanQueue struct {
 	items           []autoPlanCandidate
-	seen            map[string]int // candidate key -> queue index; -1 means already skipped as existing
+	seen            map[string]int // candidate key -> queue index; -1 means filtered out
+	byTitle         map[string][]int
 	skippedExisting int
+	skippedCached   int
+	seenCache       *autoSeenCache
+}
+
+func newAutoPlanQueue(memo map[string]store.AutoPlanSeen) *autoPlanQueue {
+	return &autoPlanQueue{
+		seen:      map[string]int{},
+		byTitle:   map[string][]int{},
+		seenCache: newAutoSeenCache(memo, time.Now()),
+	}
 }
 
 func (q *autoPlanQueue) add(it unifiedItem, rule store.AutoPlanRule, ri int, idx *libraryIndex, onlyMissing bool) {
@@ -232,13 +246,178 @@ func (q *autoPlanQueue) add(it unifiedItem, rule store.AutoPlanRule, ri int, idx
 		}
 		return
 	}
+	nt := normLibTitle(it.Title)
+	base := it.MediaType + "|" + nt
+	if nt != "" {
+		for _, pos := range q.byTitle[base] {
+			if pos < 0 || pos >= len(q.items) {
+				continue
+			}
+			cur := q.items[pos].item
+			// 豆瓣列表没有年份，用标题+类型把同一部片的 TMDB/豆瓣条目合并。
+			if cur.Year != "" && it.Year != "" && cur.Year != it.Year {
+				continue
+			}
+			oldKey := autoCandidateKey(cur)
+			if cur.Source != "tmdb" && it.Source == "tmdb" {
+				q.items[pos].item = it
+				delete(q.seen, oldKey)
+				q.seen[key] = pos
+			} else {
+				q.seen[key] = pos
+			}
+			return
+		}
+	}
+	if q.seenCache != nil {
+		if e, ok := q.seenCache.active(it); ok {
+			q.seen[key] = -1
+			q.posSeen(key, base, nt)
+			q.skippedCached++
+			_ = e
+			return
+		}
+	}
 	if onlyMissing && idx != nil && idx.matchUnified(it) {
 		q.seen[key] = -1
+		q.posSeen(key, base, nt)
 		q.skippedExisting++
 		return
 	}
-	q.seen[key] = len(q.items)
+	pos := len(q.items)
+	q.seen[key] = pos
+	q.posSeen(key, base, nt)
 	q.items = append(q.items, autoPlanCandidate{item: it, rule: rule, ruleIndex: ri})
+}
+
+func (q *autoPlanQueue) posSeen(key, base, nt string) {
+	if nt != "" {
+		if q.byTitle == nil {
+			q.byTitle = map[string][]int{}
+		}
+		q.byTitle[base] = append(q.byTitle[base], q.seen[key])
+	}
+}
+
+// autoSeenCache indexes remembered decisions for O(1) lookups during scans.
+type autoSeenCache struct {
+	byKey   map[string]store.AutoPlanSeen
+	byTitle map[string][]store.AutoPlanSeen
+	now     time.Time
+}
+
+func newAutoSeenCache(memo map[string]store.AutoPlanSeen, now time.Time) *autoSeenCache {
+	c := &autoSeenCache{byKey: map[string]store.AutoPlanSeen{}, byTitle: map[string][]store.AutoPlanSeen{}, now: now}
+	for k, e := range memo {
+		c.byKey[k] = e
+		if parts := strings.Split(k, "|"); len(parts) >= 2 && parts[1] != "" {
+			base := parts[0] + "|" + parts[1]
+			c.byTitle[base] = append(c.byTitle[base], e)
+		}
+	}
+	return c
+}
+
+// active returns an active remembered decision that should suppress this title.
+func (c *autoSeenCache) active(it unifiedItem) (store.AutoPlanSeen, bool) {
+	if c == nil {
+		return store.AutoPlanSeen{}, false
+	}
+	key := autoCandidateKey(it)
+	if e, ok := c.byKey[key]; ok {
+		if e.Active(c.now) {
+			return e, true
+		}
+		// 同一标题下已有明确年份被跳过时，年份不同的新片不受影响。
+		return store.AutoPlanSeen{}, false
+	}
+	nt := normLibTitle(it.Title)
+	if nt == "" {
+		return store.AutoPlanSeen{}, false
+	}
+	// 豆瓣条目 / 合并前的旧记录可能没有年份，按 类型+标题 兜底匹配。
+	if strings.TrimSpace(it.Year) == "" {
+		for _, e := range c.byTitle[it.MediaType+"|"+nt] {
+			if e.Active(c.now) {
+				return e, true
+			}
+		}
+	} else {
+		for _, e := range c.byTitle[it.MediaType+"|"+nt] {
+			if strings.HasSuffix(e.Key, "|") && e.Active(c.now) {
+				return e, true
+			}
+		}
+	}
+	return store.AutoPlanSeen{}, false
+}
+
+// failBackoff returns how long to wait before retrying a failed title:
+// 1h -> 6h -> 24h -> 72h.
+func failBackoff(attempts int) time.Duration {
+	switch {
+	case attempts <= 1:
+		return time.Hour
+	case attempts == 2:
+		return 6 * time.Hour
+	case attempts == 3:
+		return 24 * time.Hour
+	default:
+		return 72 * time.Hour
+	}
+}
+
+const (
+	autoSkipTTL  = 7 * 24 * time.Hour
+	autoExistTTL = 7 * 24 * time.Hour
+)
+
+// noteAutoSeen records a candidate outcome for the next scan round unless the
+// run is a dry run: dry runs are probes and must never poison the skip memory.
+func (s *Server) noteAutoSeen(dryRun bool, it unifiedItem, ruleName, status, reason string, next time.Time) {
+	if dryRun {
+		return
+	}
+	s.markAutoSeen(it, ruleName, status, reason, next)
+}
+
+// markAutoSeen persists the outcome of a candidate so later scan rounds do not
+// put the same title back in front of 聚影 again.
+func (s *Server) markAutoSeen(it unifiedItem, ruleName, status, reason string, next time.Time) {
+	key := autoCandidateKey(it)
+	if key == "" {
+		return
+	}
+	var err error
+	switch status {
+	case "failed":
+		attempts := s.seenAttempts(key, it)
+		next = time.Now().Add(failBackoff(attempts))
+		err = s.st.MarkAutoPlanSeen(key, it.Title, ruleName, status, reason, next)
+	default:
+		err = s.st.MarkAutoPlanSeen(key, it.Title, ruleName, status, reason, next)
+	}
+	if err != nil {
+		s.log().Warn("autoplan", "记录自动计划状态失败", map[string]any{"title": it.Title, "error": err.Error()})
+	}
+}
+
+func (s *Server) seenAttempts(key string, it unifiedItem) int {
+	memo := s.st.AutoPlanSeenMap()
+	if e, ok := memo[key]; ok {
+		return e.Attempts + 1
+	}
+	// 豆瓣无年份条目可能和带年份记录共享标题，按标题兜底累计次数。
+	nt := normLibTitle(it.Title)
+	total := 0
+	for k, e := range memo {
+		if strings.HasPrefix(k, it.MediaType+"|"+nt+"|") {
+			if e.Attempts > total {
+				total = e.Attempts
+			}
+		}
+	}
+	return total + 1
 }
 
 // autoMarkAction records when the last 聚影 access completed. The next
@@ -254,24 +433,55 @@ func ruleName(r store.AutoPlanRule) string {
 	if strings.TrimSpace(r.Name) != "" {
 		return r.Name
 	}
+	mt := r.MediaType
+	if mt != "tv" {
+		mt = "movie"
+	}
+	catLabel := func() string {
+		if r.Source == "douban" {
+			for _, c := range doubanCategories[mt] {
+				if c.Key == r.Category {
+					return c.Label
+				}
+			}
+			return r.Category
+		}
+		for _, c := range tmdbCategories[mt] {
+			if c.Key == r.Category {
+				return c.Label
+			}
+		}
+		return r.Category
+	}
 	bits := []string{}
 	if r.Category != "" && r.Category != "all" {
-		bits = append(bits, r.Category)
+		bits = append(bits, catLabel())
 	}
 	if r.Year != "" {
-		bits = append(bits, r.Year)
+		bits = append(bits, r.Year+" 年")
 	}
 	if r.Genre != "" {
-		bits = append(bits, r.Genre)
+		if l := dbGenreTag(mt, r.Genre); l != "" {
+			bits = append(bits, l)
+		} else {
+			bits = append(bits, r.Genre)
+		}
 	}
 	if r.Region != "" {
-		bits = append(bits, r.Region)
+		if l := doubanRegionTags[strings.ToUpper(strings.TrimSpace(r.Region))]; l != "" {
+			bits = append(bits, l)
+		} else {
+			bits = append(bits, r.Region)
+		}
 	}
 	if r.Rating != "" {
 		bits = append(bits, r.Rating+"分以上")
 	}
 	if len(bits) == 0 {
 		return "默认规则"
+	}
+	if r.Source == "douban" {
+		return "豆瓣 " + strings.Join(bits, " / ")
 	}
 	return strings.Join(bits, " / ")
 }
@@ -294,17 +504,17 @@ func (s *Server) ruleQuery(r store.AutoPlanRule) url.Values {
 	q.Set("type", mt)
 	q.Set("category", cat)
 	q.Set("page", "1")
-	if src == "tmdb" {
-		for k, v := range map[string]string{"year": r.Year, "genre": r.Genre, "region": r.Region, "rating": r.Rating} {
-			if v != "" {
-				q.Set(k, v)
-			}
+	// 年度/类型/地区/评分/排序对豆瓣与 TMDB 都要传入：TMDB 直接映射为
+	// discover 参数；豆瓣会翻译成中文标签、评分区间与排序代码。
+	for k, v := range map[string]string{"year": r.Year, "genre": r.Genre, "region": r.Region, "rating": r.Rating} {
+		if strings.TrimSpace(v) != "" {
+			q.Set(k, strings.TrimSpace(v))
 		}
-		if r.Sort != "" {
-			q.Set("sort", r.Sort)
-		} else {
-			q.Set("sort", "popularity.desc") // 热度降序
-		}
+	}
+	if strings.TrimSpace(r.Sort) != "" {
+		q.Set("sort", strings.TrimSpace(r.Sort))
+	} else if src == "tmdb" {
+		q.Set("sort", "popularity.desc") // 热度降序
 	}
 	return q
 }
@@ -360,13 +570,14 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		maxPerRun = 3
 	}
 	idx := buildLibraryIndex(s.st)
+	seenMemo := s.st.AutoPlanSeenMap()
 
 	// 1) 扫描阶段：先把所有启用规则（豆瓣与 TMDB）的发现列表都取回来，
 	//    合成一个候选队列。相同影片只保留一条（优先用 TMDB 条目补全），
-	//    影视库已有影片在扫描阶段就直接丢弃（不进队列、不占扫描名额、
-	//    不访问聚影，也不会被每轮重复扫描），后续按列表顺序访问聚影。
+	//    之前已转存 / 已跳过 / 失败冷却中的影片直接过滤（不访问聚影、不占
+	//    配额），影视库已有影片在扫描阶段同样丢弃，后续按列表顺序访问聚影。
 	ruleNames := make([]string, len(cfg.Rules))
-	q := &autoPlanQueue{seen: map[string]int{}}
+	q := newAutoPlanQueue(seenMemo)
 	for ri, rule := range cfg.Rules {
 		ruleNames[ri] = ruleName(rule)
 		if !rule.Enabled || ctx.Err() != nil {
@@ -393,6 +604,13 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		s.autoStatus.Skipped += q.skippedExisting
 		s.autoMu.Unlock()
 		s.log().Info("autoplan", "扫描阶段跳过影视库已有影片", map[string]any{"count": q.skippedExisting})
+	}
+	if q.skippedCached > 0 {
+		s.autoMu.Lock()
+		s.autoStatus.Skipped += q.skippedCached
+		s.autoStatus.CachedSkip = q.skippedCached
+		s.autoMu.Unlock()
+		s.log().Info("autoplan", "扫描阶段命中已跳过缓存", map[string]any{"count": q.skippedCached})
 	}
 
 	// 2) 访问阶段：严格按合并后的列表顺序访问聚影。已被扫描阶段过滤掉的
@@ -422,6 +640,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		// 已被扫描阶段过滤的已入库影片不会走到这里；这里只兜底处理本轮
 		// 刚转存入库后剩余的重复条目——同样不消耗任何配额，也不访问聚影。
 		if cfg.OnlyMissing && idx.matchUnified(it) {
+			s.noteAutoSeen(cfg.DryRun, it, rn, "existing", "影视库已有该片", time.Now().Add(autoExistTTL))
 			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "skipped", Reason: "影视库已有该片"})
 			continue
 		}
@@ -440,6 +659,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		fcancel()
 		if ferr != nil {
 			s.autoMarkAction()
+			s.noteAutoSeen(cfg.DryRun, it, rn, "failed", "聚影查找失败："+ferr.Error(), time.Time{})
 			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: "聚影查找失败：" + ferr.Error()})
 			s.log().Warn("autoplan", "聚影查找失败", map[string]any{"title": it.Title, "rule": rn, "error": ferr.Error()})
 			continue
@@ -466,6 +686,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		}
 		if best == nil || bestScore < 0 {
 			s.autoMarkAction()
+			s.noteAutoSeen(cfg.DryRun, it, rn, "skipped", "无符合优先条件的资源", time.Now().Add(autoSkipTTL))
 			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "skipped", Reason: "无符合优先条件的资源"})
 			continue
 		}
@@ -487,6 +708,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		lcancel()
 		if lerr != nil {
 			s.autoMarkAction()
+			s.noteAutoSeen(cfg.DryRun, it, rn, "failed", "取链接失败："+lerr.Error(), time.Time{})
 			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: "取链接失败：" + lerr.Error(), ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
 			s.log().Warn("autoplan", "自动转存取链接失败", map[string]any{"title": it.Title, "resourceId": best.ID, "error": lerr.Error()})
 			continue
@@ -507,11 +729,13 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		}
 		s.autoMarkAction()
 		if terr != nil {
+			s.noteAutoSeen(cfg.DryRun, it, rn, "failed", terr.Error(), time.Time{})
 			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: terr.Error(), ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
 			s.log().Warn("autoplan", "自动转存失败", map[string]any{"title": it.Title, "resourceId": best.ID, "error": terr.Error()})
 			continue
 		}
 		acted++
+		s.noteAutoSeen(cfg.DryRun, it, rn, "transferred", "已转存并生成 STRM", time.Time{})
 		s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "transferred", Reason: "已转存并生成 STRM", ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
 		s.log().Info("autoplan", "自动转存成功", map[string]any{
 			"title": it.Title, "rule": rn, "resourceId": best.ID,
@@ -526,9 +750,22 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 
 func (s *Server) handleAutoPlanGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
-		"config": s.cfg().AutoPlan,
-		"status": s.autoStatusSnapshot(),
+		"config":    s.cfg().AutoPlan,
+		"status":    s.autoStatusSnapshot(),
+		"seenCount": len(s.st.AutoPlanSeenMap()),
 	})
+}
+
+// handleAutoPlanClearSeen clears the persisted skip/failure memory so all
+// previously skipped titles become eligible again on the next scan.
+func (s *Server) handleAutoPlanClearSeen(w http.ResponseWriter, r *http.Request) {
+	before := len(s.st.AutoPlanSeenMap())
+	if err := s.st.ClearAutoPlanSeen(); err != nil {
+		writeErr(w, 500, "清空跳过缓存失败："+err.Error())
+		return
+	}
+	s.log().Info("audit", "已清空自动计划跳过缓存", map[string]any{"cleared": before})
+	writeJSON(w, 200, map[string]any{"ok": true, "cleared": before})
 }
 
 func (s *Server) handleAutoPlanSave(w http.ResponseWriter, r *http.Request) {

@@ -281,6 +281,20 @@ func buildTMDBQuery(mediaType, category string, q url.Values) url.Values {
 	if sortBy == "vote_average.desc" && p.Get("vote_count.gte") == "" {
 		p.Set("vote_count.gte", "200")
 	}
+	if df := q.Get("dateFrom"); df != "" {
+		if mediaType == "movie" {
+			p.Set("primary_release_date.gte", df)
+		} else {
+			p.Set("first_air_date.gte", df)
+		}
+	}
+	if dt := q.Get("dateTo"); dt != "" {
+		if mediaType == "movie" {
+			p.Set("primary_release_date.lte", dt)
+		} else {
+			p.Set("first_air_date.lte", dt)
+		}
+	}
 	return p
 }
 
@@ -300,45 +314,53 @@ func (s *Server) fetchDiscover(ctx context.Context, q url.Values) (items []unifi
 		page = 1
 	}
 	if source == "douban" {
-		key := q.Get("category")
-		var cat *doubanCategory
-		for i := range doubanCategories[mediaType] {
-			if doubanCategories[mediaType][i].Key == key {
-				cat = &doubanCategories[mediaType][i]
-				break
-			}
+		catKey := q.Get("category")
+		if catKey == "" {
+			catKey = "all"
 		}
-		if cat == nil {
-			cat = &doubanCategories[mediaType][0]
-		}
-		tag, sortBy := cat.Tag, cat.Sort
-		// Douban's search_subjects only accepts a limited set of TV tags.
-		if mediaType == "tv" && (tag == "最新" || tag == "豆瓣高分") {
-			tag = "热门"
-			if cat.Key == "new" {
-				sortBy = "time"
-			} else {
-				sortBy = "rank"
-			}
-		}
+		plan := planDoubanDiscover(mediaType, catKey, q.Get("year"), q.Get("genre"), q.Get("region"), q.Get("rating"), q.Get("sort"))
 		dc := douban.New()
-		p, err := dc.List(ctx, mediaType, tag, sortBy, page, 20)
-		if err == nil && len(p.Items) == 0 && page == 1 && tag != "热门" {
-			p, err = dc.List(ctx, mediaType, "热门", sortBy, 1, 20)
+		var pitems []douban.Item
+		var totalPages, total int
+		if plan.advanced {
+			adv, aerr := dc.SearchAdvanced(ctx, douban.AdvancedQuery{
+				MediaType: mediaType, Tags: plan.tags, Sort: plan.sortCode,
+				MinRating: plan.minRating, Limit: 20,
+			})
+			if aerr == nil {
+				pitems, totalPages, total = adv, 1, len(adv)
+			} else if plan.legacyTag != "" && !strings.Contains(aerr.Error(), "限流") {
+				// Advanced endpoint failed for a non rate-limit reason: fall back
+				// to the legacy category list so the rule still returns data.
+				lp, lerr := dc.List(ctx, mediaType, plan.legacyTag, plan.legacySrt, page, 20)
+				if lerr != nil {
+					return nil, 0, 0, 0, aerr
+				}
+				pitems, totalPages, total = lp.Items, lp.TotalPages, lp.Total
+			} else {
+				return nil, 0, 0, 0, aerr
+			}
+		} else {
+			lp, lerr := dc.List(ctx, mediaType, plan.legacyTag, plan.legacySrt, page, 20)
+			if lerr != nil {
+				return nil, 0, 0, 0, lerr
+			}
+			pitems, totalPages, total = lp.Items, lp.TotalPages, lp.Total
 		}
-		if err != nil {
-			return nil, 0, 0, 0, err
-		}
-		items = make([]unifiedItem, 0, len(p.Items))
-		for _, it := range p.Items {
+		items = make([]unifiedItem, 0, len(pitems))
+		for _, it := range pitems {
 			items = append(items, unifiedItem{
 				ID: atoiSafe(it.ID), Source: "douban", MediaType: it.MediaType, Title: it.Title,
 				Poster: s.proxyImg(it.Poster), Vote: it.Vote, Episodes: it.Episodes, Overview: it.Overview, Year: it.Year,
 			})
 		}
+		items = filterUnifiedByRule(items, mediaType, map[string]string{
+			"year": q.Get("year"), "genre": q.Get("genre"), "region": q.Get("region"),
+			"rating": q.Get("rating"), "sort": q.Get("sort"),
+		})
 		s.fillMissingDoubanPosters(ctx, items)
 		s.annotateUnifiedInLibrary(items)
-		return items, p.Page, p.TotalPages, p.Total, nil
+		return items, page, totalPages, total, nil
 	}
 	c, err := s.tmdbClient()
 	if err != nil {
@@ -348,15 +370,87 @@ func (s *Server) fetchDiscover(ctx context.Context, q url.Values) (items []unifi
 	if category == "" {
 		category = "all"
 	}
-	params := buildTMDBQuery(mediaType, category, q)
+	qmap := map[string]string{}
+	for _, k := range []string{"year", "genre", "region", "rating", "sort"} {
+		if v := q.Get(k); v != "" {
+			qmap[k] = v
+		}
+	}
+	effectiveCategory := category
+	qUse := q
+	if tmdbCategoryIsPreset(category) && tmdbQueryHasFilters(qmap) {
+		// 热门 / 高分 / 正在热映 等专用端点会忽略筛选参数，改走 /discover 等价查询。
+		effectiveCategory = "all"
+		qUse = url.Values{}
+		for k, vs := range q {
+			qUse[k] = append([]string(nil), vs...)
+		}
+		merged := applyTMDBPresetFilters(mediaType, category, qmap)
+		for k, v := range merged {
+			if v != "" {
+				qUse.Set(k, v)
+			}
+		}
+	}
+	params := buildTMDBQuery(mediaType, effectiveCategory, qUse)
 	params.Set("page", strconv.Itoa(page))
-	p, err := c.Discover(ctx, mediaType, category, params)
+	p, err := c.Discover(ctx, mediaType, effectiveCategory, params)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
 	items = s.mapTMDBItems(p.Items)
+	items = filterUnifiedByRule(items, mediaType, qmap)
 	s.annotateUnifiedInLibrary(items)
 	return items, p.Page, p.TotalPages, p.Total, nil
+}
+
+// filterUnifiedByRule applies year / rating / genre filters locally as a
+// safety net, so a rule can never return titles outside the selected filters
+// even if the upstream endpoint silently ignores a parameter.
+func filterUnifiedByRule(items []unifiedItem, mediaType string, q map[string]string) []unifiedItem {
+	if len(items) == 0 {
+		return items
+	}
+	year := strings.TrimSpace(q["year"])
+	rating := strings.TrimSpace(q["rating"])
+	genre := strings.TrimSpace(q["genre"])
+	minVote := 0.0
+	if rating != "" {
+		if f, err := strconv.ParseFloat(rating, 64); err == nil {
+			minVote = f
+		}
+	}
+	out := items[:0]
+	for _, it := range items {
+		if year != "" {
+			if year == "older" {
+				cutoff := strconv.Itoa(time.Now().Year() - 11)
+				if it.Year != "" && it.Year >= cutoff {
+					continue
+				}
+			} else if it.Year != "" && it.Year != year {
+				continue
+			}
+		}
+		if minVote > 0 && it.Source == "tmdb" && it.Vote < minVote {
+			continue
+		}
+		if genre != "" && it.Source == "tmdb" && len(it.GenreIDs) > 0 {
+			want, _ := strconv.Atoi(genre)
+			ok := false
+			for _, g := range it.GenreIDs {
+				if g == want {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+		out = append(out, it)
+	}
+	return out
 }
 
 func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
