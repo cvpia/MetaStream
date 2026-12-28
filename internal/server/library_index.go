@@ -87,6 +87,9 @@ func buildLibraryIndex(st *store.Store) *libraryIndex {
 		if h := magnetInfoHash(it.ShareLink); h != "" {
 			idx.hashes[h] = "已入库：" + label
 		}
+		if h := ed2kHash(it.ShareLink); h != "" {
+			idx.hashes["ed2k:"+h] = "已入库：" + label
+		}
 	}
 	// Also flag magnets pushed into 115 cloud download that are still
 	// downloading, so the user does not push the exact same magnet twice.
@@ -252,6 +255,12 @@ func (s *Server) annotateFindResultInLibrary(res *jying.FindResult, reqTMDBID in
 							break
 						}
 					}
+					if h := ed2kHash(lk); h != "" {
+						if n, ok := idx.hashes["ed2k:"+h]; ok {
+							note = n
+							break
+						}
+					}
 				}
 			}
 			if note != "" {
@@ -261,7 +270,7 @@ func (s *Server) annotateFindResultInLibrary(res *jying.FindResult, reqTMDBID in
 			} else if candHitLabel != "" {
 				r.InLibrary = true
 				r.InLibraryExact = false
-				r.InLibraryNote = "本片已有版本在影视库（" + candHitLabel + "）。如只是想要不同版本请确认后再继续。"
+				r.InLibraryNote = "本片已有版本在影视库（" + candHitLabel + "）。多版本会自动合并为一张卡片，转存后可在播放页切换版本。"
 			}
 		}
 	}

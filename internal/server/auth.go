@@ -221,12 +221,14 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		d.Config.Auth.PasswordHash = hash
 	})
 	s.setSessionCookie(w, secret)
+	s.log().Info("audit", "首次设置访问密码", map[string]any{"ip": clientIP(r), "requestId": requestIDFrom(r)})
 	writeJSON(w, 200, map[string]any{"ok": true, "authenticated": true})
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	if secs := loginBlocked(ip); secs > 0 {
+		s.log().Warn("audit", "登录被限流锁定", map[string]any{"ip": ip, "retryAfterSec": secs, "requestId": requestIDFrom(r)})
 		writeErr(w, 429, "尝试次数过多，请 "+strconv.Itoa(secs)+" 秒后再试")
 		return
 	}
@@ -240,16 +242,19 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	a := s.cfg().Auth
 	if a.PasswordHash == "" || subtle.ConstantTimeCompare([]byte(hashPassword(in.Password, a.Salt)), []byte(a.PasswordHash)) != 1 {
 		recordLoginFail(ip)
+		s.log().Warn("audit", "登录密码错误", map[string]any{"ip": ip, "requestId": requestIDFrom(r)})
 		writeErr(w, 401, "密码错误")
 		return
 	}
 	clearLoginFails(ip)
 	s.setSessionCookie(w, a.Secret)
+	s.log().Info("audit", "用户登录成功", map[string]any{"ip": ip, "requestId": requestIDFrom(r)})
 	writeJSON(w, 200, map[string]any{"ok": true, "authenticated": true})
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	clearSessionCookie(w)
+	s.log().Info("audit", "用户退出登录", map[string]any{"ip": clientIP(r), "requestId": requestIDFrom(r)})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -281,5 +286,6 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		d.Config.Auth.PasswordHash = hash
 	})
 	s.setSessionCookie(w, secret)
+	s.log().Info("audit", "访问密码已修改", map[string]any{"ip": clientIP(r), "requestId": requestIDFrom(r)})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

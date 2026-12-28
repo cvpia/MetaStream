@@ -350,6 +350,12 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 		"directUrl": directPath, "externalDirectUrl": externalDirectURL, "streamUrl": "/api/play/" + id + "/stream",
 		"proxyUrl": "/api/play/" + id + "/proxy", "strm": item.STRMPath,
 	}
+	if item.MediaType != "tv" {
+		if versions := s.versionsFor(item); len(versions) > 0 {
+			resp["versions"] = versions
+			resp["versionCount"] = len(versions)
+		}
+	}
 	if eps, prevID, nextID, idx := s.seriesFor(item); len(eps) > 0 {
 		resp["episodes"] = eps
 		resp["prevId"] = prevID

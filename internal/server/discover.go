@@ -284,8 +284,9 @@ func buildTMDBQuery(mediaType, category string, q url.Values) url.Values {
 	return p
 }
 
-func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+// fetchDiscover returns one page of unified discover items for either source.
+// Shared by /api/discover and the auto-plan scheduler.
+func (s *Server) fetchDiscover(ctx context.Context, q url.Values) (items []unifiedItem, page, totalPages, total int, err error) {
 	source := q.Get("source")
 	if source == "" {
 		source = "tmdb"
@@ -294,13 +295,10 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	if mediaType != "tv" {
 		mediaType = "movie"
 	}
-	page, _ := strconv.Atoi(q.Get("page"))
+	page, _ = strconv.Atoi(q.Get("page"))
 	if page <= 0 {
 		page = 1
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-	defer cancel()
-
 	if source == "douban" {
 		key := q.Get("category")
 		var cat *doubanCategory
@@ -329,10 +327,9 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 			p, err = dc.List(ctx, mediaType, "热门", sortBy, 1, 20)
 		}
 		if err != nil {
-			writeErr(w, 502, err.Error())
-			return
+			return nil, 0, 0, 0, err
 		}
-		items := make([]unifiedItem, 0, len(p.Items))
+		items = make([]unifiedItem, 0, len(p.Items))
 		for _, it := range p.Items {
 			items = append(items, unifiedItem{
 				ID: atoiSafe(it.ID), Source: "douban", MediaType: it.MediaType, Title: it.Title,
@@ -341,14 +338,11 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		}
 		s.fillMissingDoubanPosters(ctx, items)
 		s.annotateUnifiedInLibrary(items)
-		writeJSON(w, 200, map[string]any{"source": "douban", "type": mediaType, "category": cat.Key, "page": p.Page, "totalPages": p.TotalPages, "total": p.Total, "items": items})
-		return
+		return items, p.Page, p.TotalPages, p.Total, nil
 	}
-
 	c, err := s.tmdbClient()
 	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
+		return nil, 0, 0, 0, err
 	}
 	category := q.Get("category")
 	if category == "" {
@@ -358,12 +352,56 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	params.Set("page", strconv.Itoa(page))
 	p, err := c.Discover(ctx, mediaType, category, params)
 	if err != nil {
-		writeErr(w, 502, err.Error())
+		return nil, 0, 0, 0, err
+	}
+	items = s.mapTMDBItems(p.Items)
+	s.annotateUnifiedInLibrary(items)
+	return items, p.Page, p.TotalPages, p.Total, nil
+}
+
+func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	source := q.Get("source")
+	if source == "" {
+		source = "tmdb"
+	}
+	mediaType := q.Get("type")
+	if mediaType != "tv" {
+		mediaType = "movie"
+	}
+	category := q.Get("category")
+	if category == "" {
+		category = "all"
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	items, page, totalPages, total, err := s.fetchDiscover(ctx, q)
+	if err != nil {
+		status := 502
+		if strings.Contains(err.Error(), "TMDB API Key") || strings.Contains(err.Error(), "访问令牌") {
+			status = 400
+		}
+		writeErr(w, status, err.Error())
 		return
 	}
-	items := s.mapTMDBItems(p.Items)
-	s.annotateUnifiedInLibrary(items)
-	writeJSON(w, 200, map[string]any{"source": "tmdb", "type": mediaType, "category": category, "page": p.Page, "totalPages": p.TotalPages, "total": p.Total, "items": items})
+	if page < 1 {
+		page = firstPositiveInt(q.Get("page"))
+	}
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	writeJSON(w, 200, map[string]any{
+		"source": source, "type": mediaType, "category": category,
+		"page": page, "totalPages": totalPages, "total": total, "items": items,
+	})
+}
+
+func firstPositiveInt(s string) int {
+	n, _ := strconv.Atoi(s)
+	if n < 1 {
+		return 1
+	}
+	return n
 }
 
 func atoiSafe(s string) int {

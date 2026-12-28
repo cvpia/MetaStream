@@ -1,0 +1,698 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"meta/internal/jying"
+	"meta/internal/store"
+)
+
+// AutoPlanHistoryItem is one decision made during an auto-plan scan.
+type AutoPlanHistoryItem struct {
+	Title      string    `json:"title"`
+	RuleName   string    `json:"ruleName"`
+	Action     string    `json:"action"` // transferred | skipped | failed | dryRun
+	Reason     string    `json:"reason,omitempty"`
+	ResourceID int       `json:"resourceId,omitempty"`
+	Kind       string    `json:"kind,omitempty"`
+	Priority   string    `json:"priority,omitempty"`
+	At         time.Time `json:"at"`
+}
+
+// AutoPlanStatus is a runtime snapshot shown in the settings UI.
+type AutoPlanStatus struct {
+	Running     bool                  `json:"running"`
+	LastRunAt   time.Time             `json:"lastRunAt,omitempty"`
+	NextRunAt   time.Time             `json:"nextRunAt,omitempty"`
+	LastResult  string                `json:"lastResult,omitempty"`
+	Scanned     int                   `json:"scanned"`
+	Transferred int                   `json:"transferred"`
+	Skipped     int                   `json:"skipped"`
+	Failed      int                   `json:"failed"`
+	History     []AutoPlanHistoryItem `json:"history,omitempty"`
+}
+
+func (s *Server) resetAutoStatusLocked() {
+	s.autoStatus.Scanned = 0
+	s.autoStatus.Transferred = 0
+	s.autoStatus.Skipped = 0
+	s.autoStatus.Failed = 0
+	s.autoStatus.History = []AutoPlanHistoryItem{}
+}
+
+func (s *Server) autoStatusSnapshot() AutoPlanStatus {
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	cp := s.autoStatus
+	cp.History = append([]AutoPlanHistoryItem(nil), s.autoStatus.History...)
+	return cp
+}
+
+func (s *Server) pushAutoHistory(it AutoPlanHistoryItem) {
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	it.At = time.Now()
+	s.autoStatus.History = append([]AutoPlanHistoryItem{it}, s.autoStatus.History...)
+	if len(s.autoStatus.History) > 80 {
+		s.autoStatus.History = s.autoStatus.History[:80]
+	}
+	switch it.Action {
+	case "transferred":
+		s.autoStatus.Transferred++
+	case "skipped":
+		s.autoStatus.Skipped++
+	case "failed":
+		s.autoStatus.Failed++
+	}
+}
+
+// autoPlanLoop periodically checks whether a new scan is due.
+func (s *Server) autoPlanLoop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		cfg := s.cfg().AutoPlan
+		st := s.autoStatusSnapshot()
+		if !cfg.Enabled || st.Running {
+			continue
+		}
+		if !st.NextRunAt.IsZero() && time.Now().Before(st.NextRunAt) {
+			continue
+		}
+		s.log().Info("autoplan", "定时自动转存扫描开始", map[string]any{"rules": len(cfg.Rules), "intervalSec": cfg.IntervalSec})
+		_, _ = s.RunAutoPlan(context.Background(), false)
+	}
+}
+
+// autoPace enforces the user-configurable interval (seconds) between two
+// resource transfers / Access calls so 聚影 never sees crawler-like bursts.
+func (s *Server) autoPace(ctx context.Context, intervalSec int) {
+	if intervalSec < 1 {
+		intervalSec = 1
+	}
+	s.autoMu.Lock()
+	last := s.autoLastAction
+	s.autoMu.Unlock()
+	wait := time.Duration(intervalSec) * time.Second
+	if !last.IsZero() {
+		wait -= time.Since(last)
+	}
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
+	s.autoMu.Lock()
+	s.autoLastAction = time.Now()
+	s.autoMu.Unlock()
+}
+
+// autoFind115 reserves the shared find cooldown before querying 聚影.
+// Results are reused from the shared 5-minute find cache so the same title
+// (across 豆瓣 / TMDB lists or manual clicks) never touches 聚影 twice, and
+// access tickets are stashed exactly like the manual find handler does.
+func (s *Server) autoFind115(ctx context.Context, it unifiedItem) (*jying.FindResult, error) {
+	year := 0
+	if it.Year != "" {
+		year, _ = strconv.Atoi(it.Year)
+	}
+	tmdbID := 0
+	if it.Source == "tmdb" {
+		tmdbID = it.ID
+	}
+	key := fmt.Sprintf("%d|%d|%s", tmdbID, year, strings.ToLower(strings.TrimSpace(it.Title)))
+
+	s.findMu.Lock()
+	now := time.Now()
+	for k, e := range s.finds {
+		if now.Sub(e.at) >= findCacheTTL {
+			delete(s.finds, k)
+		}
+	}
+	if e := s.finds[key]; e != nil && e.res != nil {
+		out := snapshotFindResult(e.res)
+		s.findMu.Unlock()
+		out.Cached = true
+		return out, nil
+	}
+	if !s.lastFind.IsZero() && now.Sub(s.lastFind) < findCooldown {
+		wait := findCooldown - now.Sub(s.lastFind)
+		s.findMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		s.findMu.Lock()
+	}
+	s.lastFind = time.Now()
+	s.findMu.Unlock()
+
+	res, err := s.jy().Find115(ctx, it.Title, it.Original, year, tmdbID, it.MediaType)
+	if err != nil {
+		return nil, err
+	}
+	// Stash access tickets server-side so resolveResourceLink can resolve the
+	// chosen resource exactly like a manual transfer does.
+	nowMeta := time.Now()
+	s.resMu.Lock()
+	for i := range res.Candidates {
+		for j := range res.Candidates[i].Resources {
+			r := res.Candidates[i].Resources[j]
+			nm := &resCacheMeta{
+				Ticket: r.AccessTicket, IsMagnet: r.IsMagnet() || r.IsED2K(),
+				ShareLink: r.ShareLink, ExtractionCode: r.ExtractionCode,
+				Desc: r.Description, CachedAt: nowMeta,
+			}
+			if old := s.resMeta[r.ID]; old != nil && old.Ticket == r.AccessTicket && old.Link != "" {
+				nm.Link, nm.ResolvedAt = old.Link, old.ResolvedAt
+				if nm.ShareLink == "" {
+					nm.ShareLink = old.Link
+				}
+			}
+			s.resMeta[r.ID] = nm
+		}
+	}
+	s.resMu.Unlock()
+	s.findMu.Lock()
+	s.finds[key] = &findCacheEntry{res: res, at: time.Now()}
+	s.findMu.Unlock()
+	return snapshotFindResult(res), nil
+}
+
+type autoPlanCandidate struct {
+	item      unifiedItem
+	rule      store.AutoPlanRule
+	ruleIndex int
+}
+
+// autoCandidateKey identifies the same title coming from different discovery
+// sources (豆瓣 / TMDB) so 聚影 is queried only once per film.
+func autoCandidateKey(it unifiedItem) string {
+	nt := normLibTitle(it.Title)
+	if nt == "" {
+		nt = strings.ToLower(strings.TrimSpace(it.Title))
+	}
+	y := strings.TrimSpace(it.Year)
+	if y == "" && len(it.Date) >= 4 {
+		y = it.Date[:4]
+	}
+	return it.MediaType + "|" + nt + "|" + y
+}
+
+// autoPlanQueue builds the scan-stage candidate queue: duplicate titles across
+// 豆瓣 / TMDB are merged (TMDB metadata wins), and when OnlyMissing is on,
+// films already present in the library are dropped right at scan time so they
+// never enter the processing queue again on later runs.
+type autoPlanQueue struct {
+	items           []autoPlanCandidate
+	seen            map[string]int // candidate key -> queue index; -1 means already skipped as existing
+	skippedExisting int
+}
+
+func (q *autoPlanQueue) add(it unifiedItem, rule store.AutoPlanRule, ri int, idx *libraryIndex, onlyMissing bool) {
+	key := autoCandidateKey(it)
+	if pos, ok := q.seen[key]; ok {
+		if pos < 0 {
+			return
+		}
+		// 同一部片在豆瓣与 TMDB 列表都出现：只查一次聚影，元数据用 TMDB 补全。
+		if q.items[pos].item.Source != "tmdb" && it.Source == "tmdb" {
+			q.items[pos].item = it
+		}
+		return
+	}
+	if onlyMissing && idx != nil && idx.matchUnified(it) {
+		q.seen[key] = -1
+		q.skippedExisting++
+		return
+	}
+	q.seen[key] = len(q.items)
+	q.items = append(q.items, autoPlanCandidate{item: it, rule: rule, ruleIndex: ri})
+}
+
+// autoMarkAction records when the last 聚影 access completed. The next
+// candidate must wait the full configured interval from this moment — even
+// after a failure — so a failed attempt never immediately triggers the next.
+func (s *Server) autoMarkAction() {
+	s.autoMu.Lock()
+	s.autoLastAction = time.Now()
+	s.autoMu.Unlock()
+}
+
+func ruleName(r store.AutoPlanRule) string {
+	if strings.TrimSpace(r.Name) != "" {
+		return r.Name
+	}
+	bits := []string{}
+	if r.Category != "" && r.Category != "all" {
+		bits = append(bits, r.Category)
+	}
+	if r.Year != "" {
+		bits = append(bits, r.Year)
+	}
+	if r.Genre != "" {
+		bits = append(bits, r.Genre)
+	}
+	if r.Region != "" {
+		bits = append(bits, r.Region)
+	}
+	if r.Rating != "" {
+		bits = append(bits, r.Rating+"分以上")
+	}
+	if len(bits) == 0 {
+		return "默认规则"
+	}
+	return strings.Join(bits, " / ")
+}
+
+func (s *Server) ruleQuery(r store.AutoPlanRule) url.Values {
+	q := url.Values{}
+	src := r.Source
+	if src == "" {
+		src = "tmdb"
+	}
+	mt := r.MediaType
+	if mt == "" {
+		mt = "movie"
+	}
+	cat := r.Category
+	if cat == "" {
+		cat = "all"
+	}
+	q.Set("source", src)
+	q.Set("type", mt)
+	q.Set("category", cat)
+	q.Set("page", "1")
+	if src == "tmdb" {
+		for k, v := range map[string]string{"year": r.Year, "genre": r.Genre, "region": r.Region, "rating": r.Rating} {
+			if v != "" {
+				q.Set(k, v)
+			}
+		}
+		if r.Sort != "" {
+			q.Set("sort", r.Sort)
+		} else {
+			q.Set("sort", "popularity.desc") // 热度降序
+		}
+	}
+	return q
+}
+
+// RunAutoPlan executes one discovery-to-transfer cycle. When manual=true it
+// ignores the Enabled switch and the scan interval, but still honors the
+// user-configured per-resource spacing.
+func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatus, error) {
+	s.autoMu.Lock()
+	if s.autoStatus.Running {
+		s.autoMu.Unlock()
+		return s.autoStatusSnapshot(), errors.New("自动转存任务正在执行中")
+	}
+	s.autoStatus.Running = true
+	s.resetAutoStatusLocked()
+	ctx, cancel := context.WithCancel(parent)
+	s.autoCancel = cancel
+	cfg := s.cfg().AutoPlan
+	s.autoMu.Unlock()
+
+	defer func() {
+		s.autoMu.Lock()
+		s.autoStatus.Running = false
+		s.autoStatus.LastRunAt = time.Now()
+		scanSec := cfg.ScanIntervalSec
+		if scanSec < 30 {
+			scanSec = 600
+		}
+		s.autoStatus.NextRunAt = time.Now().Add(time.Duration(scanSec) * time.Second)
+		s.autoStatus.LastResult = fmt.Sprintf("扫描 %d · 新转存 %d · 跳过 %d · 失败 %d",
+			s.autoStatus.Scanned, s.autoStatus.Transferred, s.autoStatus.Skipped, s.autoStatus.Failed)
+		s.autoCancel = nil
+		s.autoMu.Unlock()
+		s.log().Info("autoplan", "自动转存扫描结束", map[string]any{
+			"result": s.autoStatusSnapshot().LastResult, "manual": manual,
+		})
+	}()
+
+	if !manual && !cfg.Enabled {
+		return s.autoStatusSnapshot(), errors.New("自动计划转存未启用")
+	}
+	if strings.TrimSpace(s.cfg().Pan115.Cookie) == "" {
+		return s.autoStatusSnapshot(), errors.New("请先在「系统设置 → 115 网盘」登录账号")
+	}
+	if strings.TrimSpace(s.cfg().JYing.Username) == "" {
+		return s.autoStatusSnapshot(), errors.New("请先在「系统设置 → 聚影账号」填写账号密码")
+	}
+	if len(cfg.Rules) == 0 {
+		return s.autoStatusSnapshot(), errors.New("还没有自动转存规则，请在发现页添加筛选或在设置中创建规则")
+	}
+	maxPerRun := cfg.MaxPerRun
+	if maxPerRun < 1 {
+		maxPerRun = 3
+	}
+	idx := buildLibraryIndex(s.st)
+
+	// 1) 扫描阶段：先把所有启用规则（豆瓣与 TMDB）的发现列表都取回来，
+	//    合成一个候选队列。相同影片只保留一条（优先用 TMDB 条目补全），
+	//    影视库已有影片在扫描阶段就直接丢弃（不进队列、不占扫描名额、
+	//    不访问聚影，也不会被每轮重复扫描），后续按列表顺序访问聚影。
+	ruleNames := make([]string, len(cfg.Rules))
+	q := &autoPlanQueue{seen: map[string]int{}}
+	for ri, rule := range cfg.Rules {
+		ruleNames[ri] = ruleName(rule)
+		if !rule.Enabled || ctx.Err() != nil {
+			continue
+		}
+		dctx, dcancel := context.WithTimeout(ctx, 35*time.Second)
+		items, _, _, _, err := s.fetchDiscover(dctx, s.ruleQuery(rule))
+		dcancel()
+		if err != nil {
+			s.pushAutoHistory(AutoPlanHistoryItem{RuleName: ruleNames[ri], Action: "failed", Reason: err.Error()})
+			s.log().Warn("autoplan", "发现页扫描失败", map[string]any{"rule": ruleNames[ri], "source": rule.Source, "error": err.Error()})
+			continue
+		}
+		s.log().Info("autoplan", "发现列表已获取", map[string]any{
+			"rule": ruleNames[ri], "source": rule.Source, "mediaType": rule.MediaType, "items": len(items),
+		})
+		for _, it := range items {
+			q.add(it, rule, ri, idx, cfg.OnlyMissing)
+		}
+	}
+	queue := q.items
+	if q.skippedExisting > 0 {
+		s.autoMu.Lock()
+		s.autoStatus.Skipped += q.skippedExisting
+		s.autoMu.Unlock()
+		s.log().Info("autoplan", "扫描阶段跳过影视库已有影片", map[string]any{"count": q.skippedExisting})
+	}
+
+	// 2) 访问阶段：严格按合并后的列表顺序访问聚影。已被扫描阶段过滤掉的
+	//    影视库已有影片不占任何配额；处理过程中因本轮新转存而变成已有的
+	//    重复条目也会再次跳过。任何一次失败后都从失败时刻起重新等满间隔，
+	//    不会失败后立刻访问下一部。
+	ruleLookups := make([]int, len(cfg.Rules))
+	acted := 0
+	for _, cand := range queue {
+		if ctx.Err() != nil || acted >= maxPerRun {
+			break
+		}
+		rule := cand.rule
+		ri := cand.ruleIndex
+		rn := ruleNames[ri]
+		it := cand.item
+		maxItems := rule.MaxItems
+		if maxItems < 1 {
+			maxItems = 5
+		}
+		if maxItems > 30 {
+			maxItems = 30
+		}
+		if ruleLookups[ri] >= maxItems {
+			continue
+		}
+		// 已被扫描阶段过滤的已入库影片不会走到这里；这里只兜底处理本轮
+		// 刚转存入库后剩余的重复条目——同样不消耗任何配额，也不访问聚影。
+		if cfg.OnlyMissing && idx.matchUnified(it) {
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "skipped", Reason: "影视库已有该片"})
+			continue
+		}
+
+		s.autoPace(ctx, cfg.IntervalSec)
+		if ctx.Err() != nil {
+			break
+		}
+		ruleLookups[ri]++
+		s.autoMu.Lock()
+		s.autoStatus.Scanned++
+		s.autoMu.Unlock()
+
+		fctx, fcancel := context.WithTimeout(ctx, 45*time.Second)
+		found, ferr := s.autoFind115(fctx, it)
+		fcancel()
+		if ferr != nil {
+			s.autoMarkAction()
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: "聚影查找失败：" + ferr.Error()})
+			s.log().Warn("autoplan", "聚影查找失败", map[string]any{"title": it.Title, "rule": rn, "error": ferr.Error()})
+			continue
+		}
+
+		// 在所有候选中按「优先转存设置」挑全局最优的一条，而不是只看第一个候选。
+		kind := firstNonEmpty(rule.Kind, cfg.Priority.Kind)
+		var best *jying.Resource
+		bestScore := -1
+		for ci := range found.Candidates {
+			c := &found.Candidates[ci]
+			if !c.Checked {
+				continue
+			}
+			ranked := rankResources(c.Resources, cfg.Priority, kind)
+			if len(ranked) == 0 {
+				continue
+			}
+			sc := scoreResource(ranked[0], cfg.Priority, kind)
+			if sc > bestScore {
+				cp := ranked[0]
+				best, bestScore = &cp, sc
+			}
+		}
+		if best == nil || bestScore < 0 {
+			s.autoMarkAction()
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "skipped", Reason: "无符合优先条件的资源"})
+			continue
+		}
+		prioDesc := ""
+		if best.Priority != nil {
+			prioDesc = strings.Join([]string{best.Priority.Resolution, best.Priority.Disc, best.Priority.Format, best.Priority.Audio}, "/")
+		}
+		// Dry-run must never consume a 聚影 Access (real-link resolution),
+		// which is the most rate-limit-sensitive upstream call.
+		if cfg.DryRun {
+			s.autoMarkAction()
+			acted++
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "dryRun", Reason: "试运行，未取链接也未转存", ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
+			s.log().Info("autoplan", "试运行命中资源", map[string]any{"title": it.Title, "resourceId": best.ID, "priority": prioDesc})
+			continue
+		}
+		lctx, lcancel := context.WithTimeout(ctx, 30*time.Second)
+		link, code, _, lerr := s.resolveResourceLink(lctx, best.ID)
+		lcancel()
+		if lerr != nil {
+			s.autoMarkAction()
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: "取链接失败：" + lerr.Error(), ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
+			s.log().Warn("autoplan", "自动转存取链接失败", map[string]any{"title": it.Title, "resourceId": best.ID, "error": lerr.Error()})
+			continue
+		}
+		in := transferReq{
+			ShareLink: link, ReceiveCode: code, Title: it.Title,
+			Poster: it.Poster, Backdrop: it.Backdrop, MediaType: it.MediaType,
+			TMDBID: it.ID, ResourceID: best.ID, ResourceDesc: best.Description,
+			Original: it.Original, Overview: it.Overview,
+			Year: atoiSafe(it.Year), ReleaseDate: it.Date,
+			Vote: it.Vote, VoteCount: it.VoteCount, GenreIDs: it.GenreIDs,
+		}
+		var terr error
+		if resKind(*best) == "115" {
+			_, terr = s.transferCore(ctx, nil, in)
+		} else {
+			_, terr = s.offlinePushCore(ctx, nil, in, link)
+		}
+		s.autoMarkAction()
+		if terr != nil {
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: terr.Error(), ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
+			s.log().Warn("autoplan", "自动转存失败", map[string]any{"title": it.Title, "resourceId": best.ID, "error": terr.Error()})
+			continue
+		}
+		acted++
+		s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "transferred", Reason: "已转存并生成 STRM", ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
+		s.log().Info("autoplan", "自动转存成功", map[string]any{
+			"title": it.Title, "rule": rn, "resourceId": best.ID,
+			"kind": resKind(*best), "priority": prioDesc,
+		})
+		idx = buildLibraryIndex(s.st)
+	}
+	return s.autoStatusSnapshot(), nil
+}
+
+// ---------- API ----------
+
+func (s *Server) handleAutoPlanGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{
+		"config": s.cfg().AutoPlan,
+		"status": s.autoStatusSnapshot(),
+	})
+}
+
+func (s *Server) handleAutoPlanSave(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Enabled         *bool                 `json:"enabled"`
+		IntervalSec     *int                  `json:"intervalSec"`
+		ScanIntervalSec *int                  `json:"scanIntervalSec"`
+		MaxPerRun       *int                  `json:"maxPerRun"`
+		OnlyMissing     *bool                 `json:"onlyMissing"`
+		DryRun          *bool                 `json:"dryRun"`
+		Rules           *[]store.AutoPlanRule `json:"rules"`
+		Priority        *store.AutoPriority   `json:"priority"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	cur := s.cfg().AutoPlan
+	if in.Enabled != nil {
+		cur.Enabled = *in.Enabled
+	}
+	if in.IntervalSec != nil {
+		if *in.IntervalSec < 1 || *in.IntervalSec > 3600 {
+			writeErr(w, 400, "转存间隔需在 1–3600 秒之间")
+			return
+		}
+		cur.IntervalSec = *in.IntervalSec
+	}
+	if in.ScanIntervalSec != nil {
+		if *in.ScanIntervalSec < 30 || *in.ScanIntervalSec > 86400 {
+			writeErr(w, 400, "扫描间隔需在 30–86400 秒之间")
+			return
+		}
+		cur.ScanIntervalSec = *in.ScanIntervalSec
+	}
+	if in.MaxPerRun != nil {
+		if *in.MaxPerRun < 1 || *in.MaxPerRun > 50 {
+			writeErr(w, 400, "每轮最多转存数需在 1–50 之间")
+			return
+		}
+		cur.MaxPerRun = *in.MaxPerRun
+	}
+	if in.OnlyMissing != nil {
+		cur.OnlyMissing = *in.OnlyMissing
+	}
+	if in.DryRun != nil {
+		cur.DryRun = *in.DryRun
+	}
+	if in.Rules != nil {
+		rules := *in.Rules
+		if len(rules) > 100 {
+			writeErr(w, 400, "规则数量最多 100 条")
+			return
+		}
+		for i := range rules {
+			if rules[i].ID == "" {
+				rules[i].ID = store.RandomHex(6)
+			}
+			if rules[i].Name == "" {
+				rules[i].Name = ruleName(rules[i])
+			}
+			if rules[i].Source == "" {
+				rules[i].Source = "tmdb"
+			}
+			if rules[i].MediaType == "" {
+				rules[i].MediaType = "movie"
+			}
+			if rules[i].Category == "" {
+				rules[i].Category = "all"
+			}
+			if rules[i].MaxItems < 1 {
+				rules[i].MaxItems = 5
+			}
+		}
+		cur.Rules = rules
+	}
+	if in.Priority != nil {
+		cur.Priority = *in.Priority
+	}
+	_ = s.st.Update(func(d *store.Data) { d.Config.AutoPlan = cur })
+	s.autoMu.Lock()
+	sec := cur.ScanIntervalSec
+	if sec < 30 {
+		sec = 600
+	}
+	s.autoStatus.NextRunAt = time.Now().Add(time.Duration(sec) * time.Second)
+	s.autoMu.Unlock()
+	s.log().Info("audit", "自动计划转存配置已保存", map[string]any{
+		"enabled": cur.Enabled, "intervalSec": cur.IntervalSec, "scanIntervalSec": cur.ScanIntervalSec,
+		"rules": len(cur.Rules), "priorityEnabled": cur.Priority.Enabled,
+	})
+	writeJSON(w, 200, map[string]any{"ok": true, "config": cur, "status": s.autoStatusSnapshot()})
+}
+
+// handleAutoPlanAddRule adds or updates one rule submitted from the Discover page.
+func (s *Server) handleAutoPlanAddRule(w http.ResponseWriter, r *http.Request) {
+	var rule store.AutoPlanRule
+	if err := decodeBody(r, &rule); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	if rule.ID == "" {
+		rule.ID = store.RandomHex(6)
+	}
+	if rule.Name == "" {
+		rule.Name = ruleName(rule)
+	}
+	if rule.Source == "" {
+		rule.Source = "tmdb"
+	}
+	if rule.MediaType == "" {
+		rule.MediaType = "movie"
+	}
+	if rule.Category == "" {
+		rule.Category = "all"
+	}
+	if rule.MaxItems < 1 {
+		rule.MaxItems = 5
+	}
+	if rule.Sort == "" && rule.Source == "tmdb" {
+		rule.Sort = "popularity.desc"
+	}
+	cur := s.cfg().AutoPlan
+	replaced := false
+	for i := range cur.Rules {
+		if cur.Rules[i].ID == rule.ID || (cur.Rules[i].Source == rule.Source && cur.Rules[i].MediaType == rule.MediaType &&
+			cur.Rules[i].Category == rule.Category && cur.Rules[i].Year == rule.Year && cur.Rules[i].Genre == rule.Genre &&
+			cur.Rules[i].Region == rule.Region && cur.Rules[i].Rating == rule.Rating && cur.Rules[i].Sort == rule.Sort) {
+			cur.Rules[i] = rule
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		cur.Rules = append(cur.Rules, rule)
+	}
+	_ = s.st.Update(func(d *store.Data) { d.Config.AutoPlan = cur })
+	s.log().Info("autoplan", "发现页筛选已加入自动转存", map[string]any{
+		"rule": rule.Name, "category": rule.Category, "source": rule.Source, "mediaType": rule.MediaType,
+	})
+	writeJSON(w, 200, map[string]any{"ok": true, "rule": rule, "replaced": replaced, "config": cur})
+}
+
+func (s *Server) handleAutoPlanRun(w http.ResponseWriter, r *http.Request) {
+	st := s.autoStatusSnapshot()
+	if st.Running {
+		writeErr(w, 409, "自动转存任务正在执行中")
+		return
+	}
+	go func() {
+		if _, err := s.RunAutoPlan(context.Background(), true); err != nil {
+			s.log().Warn("autoplan", "手动自动转存未能启动", map[string]any{"error": err.Error()})
+		}
+	}()
+	writeJSON(w, 200, map[string]any{"ok": true, "started": true, "message": "自动转存已开始，按设置的安全间隔逐个执行；可在下方实时查看进度"})
+}
+
+func (s *Server) handleAutoPlanStop(w http.ResponseWriter, r *http.Request) {
+	s.autoMu.Lock()
+	cancel := s.autoCancel
+	s.autoMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.log().Warn("autoplan", "已手动中止自动转存任务")
+	writeJSON(w, 200, map[string]any{"ok": true, "status": s.autoStatusSnapshot()})
+}

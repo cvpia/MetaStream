@@ -85,6 +85,26 @@ CREATE TABLE IF NOT EXISTS transfer_records (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_transfer_created ON transfer_records(id DESC);
+CREATE TABLE IF NOT EXISTS logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  time INTEGER NOT NULL,
+  level TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '',
+  message TEXT NOT NULL DEFAULT '',
+  request_id TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  status INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  ip TEXT NOT NULL DEFAULT '',
+  fields TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  trace TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(time DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level, time DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_category ON logs(category, time DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_req ON logs(request_id);
 `
 
 // Open opens (creating if necessary) the SQLite database next to the legacy

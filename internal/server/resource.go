@@ -107,8 +107,10 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowMeta := time.Now()
+	pref := s.cfg().AutoPlan.Priority
 	for i := range res.Candidates {
 		res.Candidates[i].Movie.Cover = s.proxyImg(res.Candidates[i].Movie.Cover)
+		res.Candidates[i].Resources = rankResources(res.Candidates[i].Resources, pref, "")
 		// Stash access tickets / pre-exposed links server-side so later copy /
 		// transfer / cloud-download actions resolve by resourceId without
 		// sending tickets from the client.
@@ -116,7 +118,7 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 		for j := range res.Candidates[i].Resources {
 			r := res.Candidates[i].Resources[j]
 			nm := &resCacheMeta{
-				Ticket: r.AccessTicket, IsMagnet: r.IsMagnet(),
+				Ticket: r.AccessTicket, IsMagnet: r.IsMagnet() || r.IsED2K(),
 				ShareLink: r.ShareLink, ExtractionCode: r.ExtractionCode,
 				Desc: r.Description, CachedAt: nowMeta,
 			}
@@ -136,6 +138,10 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 	out := snapshotFindResult(res)
 	s.findMu.Unlock()
 	s.annotateFindResultInLibrary(out, in.TMDBID, in.MediaType, in.Title)
+	s.log().Info("jying", "查找聚影资源完成", map[string]any{
+		"title": in.Title, "candidates": len(out.Candidates), "requests": out.Requests,
+		"requestId": requestIDFrom(r),
+	})
 	writeJSON(w, 200, out)
 }
 
@@ -223,6 +229,9 @@ func baseURL(r *http.Request, cfg store.Config) string {
 	if v := strings.TrimRight(strings.TrimSpace(cfg.Play.PublicURL), "/"); v != "" {
 		return v
 	}
+	if r == nil {
+		return "http://127.0.0.1:8080"
+	}
 	scheme := "http"
 	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 		scheme = "https"
@@ -282,22 +291,27 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		}
 		in.ShareLink = link
 	}
-	s.runTransfer(w, r, in)
+	res, err := s.transferCore(r.Context(), r, in)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, res)
 }
 
-func (s *Server) runTransfer(w http.ResponseWriter, r *http.Request, in transferReq) {
+// transferCore performs one 115 share transfer without touching HTTP responses,
+// so both manual clicks and the auto-plan scheduler share the exact same path.
+func (s *Server) transferCore(baseCtx context.Context, r *http.Request, in transferReq) (map[string]any, error) {
 	cfg := s.cfg()
 	if strings.TrimSpace(cfg.Pan115.Cookie) == "" {
-		writeErr(w, 400, "请先在「系统设置 → 115 网盘」登录账号")
-		return
+		return nil, errors.New("请先在「系统设置 → 115 网盘」登录账号")
 	}
 	shareCode, pwd := pan115.ParseShareLink(in.ShareLink, in.ReceiveCode)
 	if shareCode == "" {
-		writeErr(w, 400, "无法识别 115 分享链接")
-		return
+		return nil, errors.New("无法识别 115 分享链接")
 	}
 	if in.Poster == "" || in.Backdrop == "" {
-		poster, backdrop := s.lookupTMDBArtwork(r.Context(), in.Title, in.MediaType)
+		poster, backdrop := s.lookupTMDBArtwork(baseCtx, in.Title, in.MediaType)
 		if in.Poster == "" {
 			in.Poster = poster
 		}
@@ -306,13 +320,12 @@ func (s *Server) runTransfer(w http.ResponseWriter, r *http.Request, in transfer
 		}
 	}
 	client := pan115.New(cfg.Pan115.Cookie)
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(baseCtx, 90*time.Second)
 	defer cancel()
 
 	snap, err := client.ShareSnap(ctx, shareCode, pwd)
 	if err != nil {
-		writeErr(w, 502, "读取分享失败（链接失效或访问码错误）："+err.Error())
-		return
+		return nil, fmt.Errorf("读取分享失败（链接失效或访问码错误）：%w", err)
 	}
 	fileIDs := []string{}
 	for _, it := range snap.Items {
@@ -325,15 +338,13 @@ func (s *Server) runTransfer(w http.ResponseWriter, r *http.Request, in transfer
 		}
 	}
 	if len(fileIDs) == 0 {
-		writeErr(w, 422, "分享内容为空或无权转存")
-		return
+		return nil, errors.New("分享内容为空或无权转存")
 	}
 
 	s.enrichTransferForCategory(ctx, &in)
 	tf, err := s.prepareTargetFolder(ctx, client, cfg, in, snap.ShareTitle)
 	if err != nil {
-		writeErr(w, 502, err.Error())
-		return
+		return nil, err
 	}
 	rec := &store.TransferRecord{
 		Kind: "share", Title: tf.Title, MediaType: in.MediaType, TMDBID: in.TMDBID,
@@ -343,29 +354,30 @@ func (s *Server) runTransfer(w http.ResponseWriter, r *http.Request, in transfer
 	_ = s.st.RecordTransfer(rec)
 
 	if err := client.ShareReceive(ctx, shareCode, pwd, fileIDs, tf.TargetCID); err != nil {
-		rec.Status = "failed"
-		rec.Message = err.Error()
+		rec.Status, rec.Message = "failed", err.Error()
 		_ = s.st.RecordTransfer(rec)
-		writeErr(w, 502, "115 转存失败："+err.Error())
-		return
+		s.log().Error("transfer", "115 转存失败", err, map[string]any{"title": tf.Title, "shareCode": shareCode})
+		return nil, fmt.Errorf("115 转存失败：%w", err)
 	}
 
 	items, err := s.importTargetFolder(ctx, client, r, tf, in)
 	if err != nil {
-		rec.Status = "failed"
-		rec.Message = err.Error()
+		rec.Status, rec.Message = "failed", err.Error()
 		_ = s.st.RecordTransfer(rec)
-		writeErr(w, 502, err.Error())
-		return
+		s.log().Error("transfer", "转存后入库失败", err, map[string]any{"title": tf.Title, "panPath": tf.PanPath})
+		return nil, err
 	}
-	rec.Status = "completed"
-	rec.ItemCount = len(items)
+	rec.Status, rec.ItemCount = "completed", len(items)
 	_ = s.st.RecordTransfer(rec)
-	writeJSON(w, 200, map[string]any{
+	s.log().Info("transfer", "115 分享转存完成", map[string]any{
+		"title": tf.Title, "category": tf.Category, "panPath": tf.PanPath,
+		"items": len(items), "resourceId": in.ResourceID,
+	})
+	return map[string]any{
 		"ok": true, "folder": tf.RelDir, "panPath": tf.PanPath, "category": tf.Category,
 		"mount": mountDirName(cfg.Mount), "shareTitle": snap.ShareTitle,
 		"targetCid": tf.TargetCID, "items": items, "count": len(items),
-	})
+	}, nil
 }
 
 // importTargetFolder waits for videos to appear in targetCID, builds library
@@ -419,7 +431,7 @@ func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, 
 			Title: title, MediaType: mediaType, TMDBID: in.TMDBID,
 			Season: in.Season, Episode: in.Episode, Poster: in.Poster, Backdrop: in.Backdrop,
 			ShareLink: in.ShareLink, ResourceID: in.ResourceID, SourceName: in.ResourceDesc,
-			CID: targetCID, AddedAt: now, PanDir: tf.PanPath,
+			CID: firstNonEmpty(v.CID, targetCID), AddedAt: now, PanDir: tf.PanPath,
 			OriginalTitle: in.Original, Overview: in.Overview, ReleaseDate: in.ReleaseDate,
 			Year: in.Year, Runtime: in.Runtime, Genres: uniqueStrings(in.Genres),
 			Countries: uniqueStrings(in.Countries), Vote: in.Vote, VoteCount: in.VoteCount,
@@ -611,6 +623,9 @@ func (s *Server) resolveResourceLink(ctx context.Context, resourceID int) (link,
 	delete(s.accessFlight, resourceID)
 	close(f.done)
 	s.resMu.Unlock()
+	s.log().Info("jying", "聚影 Access 换取真实链接", map[string]any{
+		"resourceId": resourceID, "kind": linkKind(target), "shareLink": target,
+	})
 	return target, ec, 1, nil
 }
 
@@ -660,14 +675,17 @@ func (s *Server) handleResourceLink(w http.ResponseWriter, r *http.Request) {
 
 // ---------- Library ----------
 
-// libCard is one card in the library UI: a movie file, or a whole TV show
-// with all of its episodes folded into a single entry.
+// libCard is one card in the library UI: a movie (with all of its versions
+// folded into a single entry), or a whole TV show with all episodes folded.
 type libCard struct {
 	store.LibItem
-	EpisodeCount int      `json:"episodeCount,omitempty"`
-	EpisodeIDs   []string `json:"episodeIds,omitempty"`
-	WatchedCount int      `json:"watchedCount,omitempty"`
-	SeriesPct    int      `json:"seriesPct,omitempty"`
+	EpisodeCount int          `json:"episodeCount,omitempty"`
+	EpisodeIDs   []string     `json:"episodeIds,omitempty"`
+	WatchedCount int          `json:"watchedCount,omitempty"`
+	SeriesPct    int          `json:"seriesPct,omitempty"`
+	VersionCount int          `json:"versionCount,omitempty"`
+	VersionIDs   []string     `json:"versionIds,omitempty"`
+	Versions     []libVersion `json:"versions,omitempty"`
 	fileNames    []string
 }
 
@@ -690,10 +708,7 @@ func buildLibraryCards(lib []store.LibItem) []libCard {
 	groups := map[string][]store.LibItem{}
 	order := make([]string, 0, len(lib))
 	for _, it := range lib {
-		key := "file:" + it.ID
-		if it.MediaType == "tv" && strings.TrimSpace(it.Title) != "" {
-			key = "tv:" + strings.TrimSpace(it.Title)
-		}
+		key := movieGroupKey(it)
 		if _, ok := groups[key]; !ok {
 			order = append(order, key)
 		}
@@ -703,9 +718,77 @@ func buildLibraryCards(lib []store.LibItem) []libCard {
 	for _, key := range order {
 		eps := groups[key]
 		if len(eps) == 1 {
-			c := libCard{LibItem: eps[0]}
+			c := libCard{LibItem: eps[0], VersionCount: 1}
 			c.fileNames = []string{eps[0].FileName}
+			if eps[0].MediaType != "tv" {
+				c.Versions = []libVersion{versionOf(eps[0])}
+			}
 			cards = append(cards, c)
+			continue
+		}
+		if !strings.HasPrefix(key, "tv:") {
+			// Multiple versions of the same movie: one card, selectable versions.
+			versions := make([]libVersion, 0, len(eps))
+			for _, it := range eps {
+				versions = append(versions, versionOf(it))
+			}
+			sort.SliceStable(versions, func(i, j int) bool { return versionScoreCmp(versions[i], versions[j]) })
+			repIdx := -1
+			for i, v := range versions {
+				if !v.LastPlayed.IsZero() && itemPct(store.LibItem{Duration: v.Duration, PlayPos: v.PlayPos}) < 0.95 {
+					repIdx = i
+					break
+				}
+			}
+			if repIdx < 0 {
+				repIdx = 0
+			}
+			rep := versions[repIdx]
+			card := libCard{
+				LibItem: eps[0], VersionCount: len(versions), Versions: versions,
+				VersionIDs: make([]string, 0, len(versions)),
+			}
+			for _, v := range versions {
+				card.VersionIDs = append(card.VersionIDs, v.ID)
+				it := findLibByID(eps, v.ID)
+				if it == nil {
+					continue
+				}
+				if card.Poster == "" && it.Poster != "" {
+					card.Poster = it.Poster
+				}
+				if card.Backdrop == "" && it.Backdrop != "" {
+					card.Backdrop = it.Backdrop
+				}
+				if card.Year == 0 && it.Year > 0 {
+					card.Year = it.Year
+				}
+				if card.TMDBID == 0 && it.TMDBID > 0 {
+					card.TMDBID = it.TMDBID
+				}
+				if card.Vote == 0 && it.Vote > 0 {
+					card.Vote = it.Vote
+				}
+				if len(card.Genres) == 0 && len(it.Genres) > 0 {
+					card.Genres = it.Genres
+				}
+				if len(card.Countries) == 0 && len(it.Countries) > 0 {
+					card.Countries = it.Countries
+				}
+				if it.AddedAt.After(card.AddedAt) {
+					card.AddedAt = it.AddedAt
+				}
+			}
+			// Represent the card with the chosen version's playback state and file.
+			card.ID = rep.ID
+			card.FileName = rep.FileName
+			card.Size = rep.Size
+			card.PlayPos = rep.PlayPos
+			card.Duration = rep.Duration
+			card.LastPlayed = rep.LastPlayed
+			card.STRMPath = rep.STRMPath
+			card.fileNames = []string{rep.FileName}
+			cards = append(cards, card)
 			continue
 		}
 		sort.SliceStable(eps, func(i, j int) bool {
@@ -717,7 +800,7 @@ func buildLibraryCards(lib []store.LibItem) []libCard {
 			}
 			return eps[i].FileName < eps[j].FileName
 		})
-		card := libCard{EpisodeCount: len(eps)}
+		card := libCard{EpisodeCount: len(eps), VersionCount: 1}
 		card.EpisodeIDs = make([]string, 0, len(eps))
 		card.fileNames = make([]string, 0, len(eps))
 		var totalSize int64
@@ -897,9 +980,15 @@ func (s *Server) handleLibraryDeleteBatch(w http.ResponseWriter, r *http.Request
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
+	s.deleteLibrary(w, r, in.IDs, in.DeletePan)
+}
+
+// deleteLibrary removes library records + STRM files and, when deletePan is
+// true, moves the matching 115 files to the recycle bin first.
+func (s *Server) deleteLibrary(w http.ResponseWriter, r *http.Request, rawIDs []string, deletePan bool) {
 	ids := map[string]bool{}
-	for _, id := range in.IDs {
-		if id != "" {
+	for _, id := range rawIDs {
+		if id = strings.TrimSpace(id); id != "" {
 			ids[id] = true
 		}
 	}
@@ -923,28 +1012,50 @@ func (s *Server) handleLibraryDeleteBatch(w http.ResponseWriter, r *http.Request
 		writeErr(w, 404, "未找到对应的影视库条目")
 		return
 	}
-	if in.DeletePan {
+	panFolders := 0
+	panFiles := 0
+	if deletePan {
 		if strings.TrimSpace(snap.Config.Pan115.Cookie) == "" {
 			writeErr(w, 400, "尚未登录 115 网盘，无法同步删除网盘文件（可关闭联动删除仅移除本地记录）")
 			return
 		}
-		// Group by parent CID so 115 rb/delete receives the correct pid.
-		byCID := map[string][]string{}
-		for _, it := range targets {
-			cid := it.CID
-			if cid == "" {
-				cid = "0"
-			}
-			byCID[cid] = append(byCID[cid], it.ID)
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
 		defer cancel()
 		client := pan115.New(snap.Config.Pan115.Cookie)
-		for cid, fids := range byCID {
-			if err := client.DeleteFiles(ctx, cid, fids); err != nil {
+		plan := s.planPanDeletion(ctx, snap.Config, snap.Library, targets, client)
+		// Delete whole per-title folders first (grouped by parent CID), then
+		// any individually selected files that keep their folder.
+		folderParents := make([]string, 0, len(plan.FoldersByParent))
+		for parent := range plan.FoldersByParent {
+			folderParents = append(folderParents, parent)
+		}
+		sort.Strings(folderParents)
+		for _, parent := range folderParents {
+			ids := plan.FoldersByParent[parent]
+			if err := client.DeleteFiles(ctx, parent, ids); err != nil {
+				s.log().Error("library", "联动删除 115 网盘文件夹失败", err, map[string]any{
+					"cid": parent, "count": len(ids), "requestId": requestIDFrom(r),
+				})
+				writeErr(w, 502, "删除 115 网盘文件夹失败："+err.Error()+"（本地记录未删除，可重试或仅移除本地）")
+				return
+			}
+			panFolders += len(ids)
+		}
+		fileParents := make([]string, 0, len(plan.FilesByParent))
+		for parent := range plan.FilesByParent {
+			fileParents = append(fileParents, parent)
+		}
+		sort.Strings(fileParents)
+		for _, parent := range fileParents {
+			ids := plan.FilesByParent[parent]
+			if err := client.DeleteFiles(ctx, parent, ids); err != nil {
+				s.log().Error("library", "联动删除 115 网盘文件失败", err, map[string]any{
+					"cid": parent, "count": len(ids), "requestId": requestIDFrom(r),
+				})
 				writeErr(w, 502, "删除 115 网盘文件失败："+err.Error()+"（本地记录未删除，可重试或仅移除本地）")
 				return
 			}
+			panFiles += len(ids)
 		}
 	}
 	for _, it := range targets {
@@ -955,29 +1066,23 @@ func (s *Server) handleLibraryDeleteBatch(w http.ResponseWriter, r *http.Request
 		_ = s.st.RemoveItem(it.ID)
 		s.purgeItemCaches(it.ID)
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "deleted": len(targets), "panDeleted": in.DeletePan, "fileIds": fileIDs})
+	if deletePan {
+		s.log().Info("library", "影视库条目已删除（含联动删除 115 网盘文件夹/文件）", map[string]any{
+			"count": len(targets), "panFolders": panFolders, "panFiles": panFiles, "requestId": requestIDFrom(r),
+		})
+	} else {
+		s.log().Info("library", "影视库条目已删除", map[string]any{"count": len(targets), "requestId": requestIDFrom(r)})
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "deleted": len(targets), "panDeleted": deletePan,
+		"panFolders": panFolders, "fileIds": fileIDs,
+	})
 }
 
 func (s *Server) handleLibraryDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	deletePan := r.URL.Query().Get("pan") == "1" || r.URL.Query().Get("deletePan") == "true"
-	if deletePan {
-		s.handleLibraryDeleteBatch(w, r)
-		return
-	}
-	snap := s.st.Snapshot()
-	for _, it := range snap.Library {
-		if it.ID == id && it.STRMPath != "" {
-			_ = os.Remove(it.STRMPath)
-			pruneEmptySTRMDirs(snap.Config.Play.STRMDir, filepath.Dir(it.STRMPath))
-		}
-	}
-	if err := s.st.RemoveItem(id); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	s.purgeItemCaches(id)
-	writeJSON(w, 200, map[string]any{"ok": true})
+	s.deleteLibrary(w, r, []string{id}, deletePan)
 }
 
 func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {

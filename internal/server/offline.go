@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base32"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -100,34 +101,51 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		transferReq
 		Magnet string `json:"magnet"`
+		Link   string `json:"link"`
 	}
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
+	res, err := s.offlinePushCore(r.Context(), r, in.transferReq, firstNonEmpty(in.Magnet, in.Link))
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+// offlinePushCore pushes a magnet or eD2k (电驴) link to 115 cloud download.
+// Returns a result map usable by both HTTP handlers and the auto-plan engine.
+func (s *Server) offlinePushCore(baseCtx context.Context, r *http.Request, in transferReq, rawLink string) (map[string]any, error) {
 	cfg := s.cfg()
 	if strings.TrimSpace(cfg.Pan115.Cookie) == "" {
-		writeErr(w, 400, "请先在「系统设置 → 115 网盘」登录账号")
-		return
+		return nil, errors.New("请先在「系统设置 → 115 网盘」登录账号")
 	}
-	magnet := strings.TrimSpace(in.Magnet)
-	if magnet == "" && in.ResourceID != 0 {
-		ctx0, cancel0 := context.WithTimeout(r.Context(), 30*time.Second)
-		link, _, _, err := s.resolveResourceLink(ctx0, in.ResourceID)
+	link := strings.TrimSpace(rawLink)
+	if link == "" && in.ResourceID != 0 {
+		ctx0, cancel0 := context.WithTimeout(baseCtx, 30*time.Second)
+		resolved, _, _, err := s.resolveResourceLink(ctx0, in.ResourceID)
 		cancel0()
 		if err != nil {
-			writeErr(w, 502, "获取磁力链接失败："+err.Error())
-			return
+			return nil, fmt.Errorf("获取云下载链接失败：%w", err)
 		}
-		magnet = strings.TrimSpace(link)
+		link = strings.TrimSpace(resolved)
 	}
-	if !strings.HasPrefix(strings.ToLower(magnet), "magnet:") {
-		writeErr(w, 400, "不是有效的磁力链接（magnet:?xt=…）")
-		return
+	lowerLink := strings.ToLower(link)
+	isMagnet := strings.HasPrefix(lowerLink, "magnet:")
+	isED2K := strings.HasPrefix(lowerLink, "ed2k://")
+	if !isMagnet && !isED2K {
+		return nil, errors.New("不是有效的磁力或电驴链接（magnet:?xt=… / ed2k://…）")
 	}
-	infoHash := magnetInfoHash(magnet)
+	infoHash := ""
+	if isMagnet {
+		infoHash = magnetInfoHash(link)
+	} else {
+		infoHash = ed2kHash(link)
+	}
 	if in.Poster == "" || in.Backdrop == "" {
-		pctx, pcancel := context.WithTimeout(r.Context(), 15*time.Second)
+		pctx, pcancel := context.WithTimeout(baseCtx, 15*time.Second)
 		poster, backdrop := s.lookupTMDBArtwork(pctx, in.Title, in.MediaType)
 		pcancel()
 		if in.Poster == "" {
@@ -143,20 +161,19 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := pan115.New(cfg.Pan115.Cookie)
-	ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
+	ctx, cancel := context.WithTimeout(baseCtx, 50*time.Second)
 	defer cancel()
 
-	s.enrichTransferForCategory(ctx, &in.transferReq)
-	tf, err := s.prepareTargetFolder(ctx, client, cfg, in.transferReq, "")
+	s.enrichTransferForCategory(ctx, &in)
+	tf, err := s.prepareTargetFolder(ctx, client, cfg, in, "")
 	if err != nil {
-		writeErr(w, 502, err.Error())
-		return
+		return nil, err
 	}
 	targetCID, title := tf.TargetCID, tf.Title
-	retHash, err := client.AddOfflineURL(ctx, magnet, targetCID)
+	retHash, err := client.AddOfflineURL(ctx, link, targetCID)
 	if err != nil {
-		writeErr(w, 502, err.Error())
-		return
+		s.log().Error("offline", "推送 115 云下载失败", err, map[string]any{"title": title, "kind": linkKind(link)})
+		return nil, err
 	}
 	if h := strings.ToLower(strings.TrimSpace(retHash)); reHex40.MatchString(h) {
 		infoHash = h
@@ -164,12 +181,19 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 		infoHash = h
 	}
 
+	sourceKey := infoHash
+	if isED2K {
+		sourceKey = "ed2k:" + firstNonEmpty(ed2kHash(link), infoHash)
+	}
 	rec := &store.TransferRecord{
 		Kind: "offline", Title: title, MediaType: in.MediaType, TMDBID: in.TMDBID,
 		Category: tf.Category, PanPath: tf.PanPath, StrmDir: cfg.Play.STRMDir,
-		Source: infoHash, ResourceID: in.ResourceID, Status: "downloading",
+		Source: sourceKey, ResourceID: in.ResourceID, Status: "downloading",
 	}
 	_ = s.st.RecordTransfer(rec)
+	s.log().Info("offline", "已推送 115 云下载", map[string]any{
+		"title": title, "kind": linkKind(link), "panPath": tf.PanPath, "resourceId": in.ResourceID,
+	})
 
 	// Poll briefly for popular magnets that 115 caches instantly ("秒下").
 	// Never import while the cloud-download task is still transferring.
@@ -187,22 +211,22 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if taskFailed {
-			rec.Status, rec.Message = "failed", "115 云下载任务失败（下载失败/磁力被屏蔽或失效）"
+			rec.Status, rec.Message = "failed", "115 云下载任务失败（下载失败/链接被屏蔽或失效）"
 			_ = s.st.RecordTransfer(rec)
-			writeErr(w, 502, rec.Message)
-			return
+			s.log().Warn("offline", "115 云下载任务失败", map[string]any{"title": title, "hash": infoHash})
+			return nil, errors.New(rec.Message)
 		}
 		videos, verr := s.recursiveVideos(ctx, client, targetCID, 4)
 		if taskDone && verr == nil && len(videos) > 0 {
-			items, ierr := s.importTargetFolder(ctx, client, r, tf, in.transferReq)
+			items, ierr := s.importTargetFolder(ctx, client, r, tf, in)
 			if ierr == nil {
 				rec.Status, rec.ItemCount, rec.Message = "completed", len(items), ""
 				_ = s.st.RecordTransfer(rec)
-				writeJSON(w, 200, map[string]any{
+				s.log().Info("offline", "115 云下载秒下入库完成", map[string]any{"title": title, "items": len(items), "panPath": tf.PanPath})
+				return map[string]any{
 					"ok": true, "completed": true, "folder": tf.RelDir, "panPath": tf.PanPath, "category": tf.Category,
 					"mount": mountDirName(cfg.Mount), "targetCid": targetCID, "items": items, "count": len(items),
-				})
-				return
+				}, nil
 			}
 		}
 		if !time.Now().Before(deadline) {
@@ -214,13 +238,13 @@ func (s *Server) handleOfflinePush(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, 200, map[string]any{
+	return map[string]any{
 		"ok": true, "completed": false, "folder": tf.RelDir, "panPath": tf.PanPath, "category": tf.Category,
 		"mount": mountDirName(cfg.Mount), "targetCid": targetCID,
 		"infoHash": infoHash, "watching": true,
 		"message":   "已推送到 115 云下载，正在离线下载；下载完成后会自动同步到影视库（可在 115 云下载查看进度）",
 		"startedAt": time.Now(),
-	})
+	}, nil
 }
 
 // offlineReconcilerLoop reconciles all pending offline downloads from SQLite

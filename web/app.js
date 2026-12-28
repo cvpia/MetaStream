@@ -134,17 +134,149 @@
     return lum > 0.5 ? '#05130f' : '#ffffff';
   }
 
+  const hexColorRe = /^#[0-9a-fA-F]{6}$/;
+  function mixHex(a, b, t) {
+    if (!hexColorRe.test(String(a || '')) || !hexColorRe.test(String(b || ''))) return a;
+    const A = [1, 3, 5].map((i) => parseInt(String(a).slice(i, i + 2), 16));
+    const B = [1, 3, 5].map((i) => parseInt(String(b).slice(i, i + 2), 16));
+    const f = (i) => Math.round(A[i] * (1 - t) + B[i] * t);
+    return '#' + [0, 1, 2].map((i) => f(i).toString(16).padStart(2, '0')).join('');
+  }
+  function rgbaOfHex(hex, alpha) {
+    if (!hexColorRe.test(String(hex || ''))) return hex;
+    const v = [1, 3, 5].map((i) => parseInt(String(hex).slice(i, i + 2), 16));
+    return `rgba(${v[0]}, ${v[1]}, ${v[2]}, ${alpha})`;
+  }
+
+  const UI_TINT_KEYS = [
+    '--bg', '--panel', '--panel-2', '--panel-3', '--input-bg', '--topbar-bg',
+    '--text', '--text-2', '--muted', '--border', '--border-strong', '--poster-bg', '--shadow', '--shadow-sm',
+  ];
+  // Background color presets shared by desktop and device settings UIs.
+  const BG_PRESETS = [
+    ['', '默认'],
+    ['#0b0d12', '午夜黑'],
+    ['#0a1626', '深海蓝'],
+    ['#071a16', '墨绿'],
+    ['#160f26', '紫夜'],
+    ['#1d1410', '暖棕'],
+    ['#171a12', '森野'],
+    ['#12161c', '石墨'],
+    ['#f5f1e8', '米白'],
+    ['#e9f2f0', '雾青'],
+    ['#f4ecf1', '浅樱'],
+  ];
+
   function applyUI(ui) {
-    ui = ui || { theme: 'dark', accent: '#00c8a0' };
-    const pref = ['dark', 'light', 'system'].includes(ui.theme) ? ui.theme : 'dark';
+    const cur = S.ui || {};
+    const src = ui || {};
+    const has = (k) => Object.prototype.hasOwnProperty.call(src, k) && src[k] !== undefined && src[k] !== null;
+    const pick = (k, def) => (has(k) ? src[k] : (cur[k] !== undefined && cur[k] !== null ? cur[k] : def));
+    const rawPref = String(pick('theme', 'dark') || 'dark');
+    const pref = ['dark', 'light', 'system'].includes(rawPref) ? rawPref : 'dark';
     const resolved = pref === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : pref;
+    const accent = String(pick('accent', '#00c8a0') || '#00c8a0');
+    let bgColor = String(pick('bgColor', '') || '').trim().toLowerCase();
+    if (!hexColorRe.test(bgColor)) bgColor = '';
+    const bgImage = String(pick('bgImage', '') || '').trim();
     const rootEl = document.documentElement;
     rootEl.dataset.theme = resolved;
-    rootEl.style.setProperty('--accent', ui.accent);
-    rootEl.style.setProperty('--accent-ink', inkFor(ui.accent));
-    try { localStorage.setItem('ms-ui', JSON.stringify({ theme: pref, accent: ui.accent, ink: inkFor(ui.accent) })); } catch (e) {}
-    S.ui = { theme: pref, accent: ui.accent };
+    rootEl.style.setProperty('--accent', accent);
+    rootEl.style.setProperty('--accent-ink', inkFor(accent));
+    UI_TINT_KEYS.forEach((k) => rootEl.style.removeProperty(k));
+    if (bgImage) {
+      // Custom background image → full-site liquid glass skin.
+      delete rootEl.dataset.bg;
+      rootEl.dataset.skin = 'glass';
+      rootEl.style.setProperty('--bg-photo', `url("/api/ui/background?v=${encodeURIComponent(bgImage)}")`);
+      rootEl.style.setProperty('--bg-user', bgColor || (resolved === 'dark' ? '#07090e' : '#e6ebf4'));
+    } else {
+      delete rootEl.dataset.skin;
+      rootEl.style.removeProperty('--bg-photo');
+      rootEl.style.removeProperty('--bg-user');
+      if (bgColor) {
+        rootEl.dataset.bg = 'custom';
+        rootEl.style.setProperty('--bg', bgColor);
+        const r = parseInt(bgColor.slice(1, 3), 16), g = parseInt(bgColor.slice(3, 5), 16), b = parseInt(bgColor.slice(5, 7), 16);
+        const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        const put = (vars) => Object.keys(vars).forEach((k) => rootEl.style.setProperty(k, vars[k]));
+        if (lum > 0.52) {
+          // Bright page background → light surface palette so free-standing text stays readable.
+          put({
+            '--panel': mixHex(bgColor, '#ffffff', 0.72),
+            '--panel-2': mixHex(bgColor, '#f1f4f9', 0.55),
+            '--panel-3': mixHex(bgColor, '#e7ecf4', 0.42),
+            '--input-bg': mixHex(bgColor, '#ffffff', 0.82),
+            '--topbar-bg': rgbaOfHex(mixHex(bgColor, '#f4f6fb', 0.35), 0.82),
+            '--text': '#131a26', '--text-2': '#3d4a5f', '--muted': '#64718a',
+            '--border': 'rgba(15, 23, 42, .09)', '--border-strong': 'rgba(15, 23, 42, .18)',
+            '--poster-bg': 'linear-gradient(150deg, #dde3ef, #eef1f8)',
+            '--shadow': '0 18px 48px rgba(15, 23, 42, .16)', '--shadow-sm': '0 6px 18px rgba(15, 23, 42, .10)',
+          });
+        } else {
+          // Dark page background → dark surface palette with light text.
+          put({
+            '--panel': mixHex(bgColor, '#141821', 0.55),
+            '--panel-2': mixHex(bgColor, '#1b2130', 0.55),
+            '--panel-3': mixHex(bgColor, '#232a3c', 0.5),
+            '--input-bg': mixHex(bgColor, '#0f131b', 0.45),
+            '--topbar-bg': rgbaOfHex(mixHex(bgColor, '#0c0e13', 0.45), 0.84),
+            '--text': '#eef2f9', '--text-2': '#b3bccd', '--muted': '#8390a5',
+            '--border': 'rgba(255, 255, 255, .085)', '--border-strong': 'rgba(255, 255, 255, .16)',
+            '--poster-bg': 'linear-gradient(150deg, #202739, #161b27)',
+            '--shadow': '0 18px 48px rgba(0, 0, 0, .5)', '--shadow-sm': '0 6px 18px rgba(0, 0, 0, .35)',
+          });
+        }
+      } else {
+        delete rootEl.dataset.bg;
+      }
+    }
+    try { localStorage.setItem('ms-ui', JSON.stringify({ theme: pref, accent, ink: inkFor(accent), bgColor, bgImage })); } catch (e) {}
+    S.ui = { theme: pref, accent, bgColor, bgImage };
     scheduleSyncSystemBars();
+  }
+
+  // Persist appearance prefs via /api/settings/ui, then re-apply the server result.
+  async function applyAndSaveUI(ui) {
+    applyUI(ui);
+    const cur = S.ui || {};
+    const res = await api('/api/settings/ui', {
+      method: 'POST',
+      body: { theme: cur.theme || 'dark', accent: cur.accent || '#00c8a0', bgColor: cur.bgColor || '' },
+    });
+    if (res && res.ui) {
+      if (S.boot) S.boot.ui = res.ui;
+      applyUI(res.ui);
+    }
+    return res;
+  }
+
+  async function uploadBgImage(file) {
+    if (!file) throw new Error('请选择背景图文件');
+    if (!/^image\/(jpeg|png|webp|gif)$/i.test(file.type || '')) throw new Error('仅支持 JPG / PNG / WebP / GIF 图片');
+    if (file.size > 12 * 1024 * 1024) throw new Error('背景图不能超过 12MB');
+    const fd = new FormData();
+    fd.append('file', file);
+    let res;
+    try { res = await fetch('/api/settings/ui/background', { method: 'POST', body: fd, credentials: 'same-origin' }); }
+    catch (e) { throw new Error('上传失败：' + e.message); }
+    let data = {};
+    try { data = await res.json(); } catch (e) {}
+    if (!res.ok) throw new Error(data.error || `上传失败（HTTP ${res.status}）`);
+    if (data.ui) {
+      if (S.boot) S.boot.ui = data.ui;
+      applyUI(data.ui);
+    }
+    return data;
+  }
+
+  async function removeBgImage() {
+    const data = await api('/api/settings/ui/background', { method: 'DELETE' });
+    if (data && data.ui) {
+      if (S.boot) S.boot.ui = data.ui;
+      applyUI(data.ui);
+    }
+    return data;
   }
 
   /* Android 壳：状态栏 / 导航栏颜色跟随当前主题背景（无 window.MSApp 时为空操作） */
@@ -285,10 +417,8 @@
     $('#themeToggle').addEventListener('click', async () => {
       const cur = document.documentElement.dataset.theme;
       const next = cur === 'dark' ? 'light' : 'dark';
-      applyUI({ theme: next, accent: (S.boot.ui && S.boot.ui.accent) || '#00c8a0' });
       try {
-        const r = await api('/api/settings/ui', { method: 'POST', body: { theme: next, accent: (S.boot.ui && S.boot.ui.accent) || '#00c8a0' } });
-        if (S.boot) S.boot.ui = r.ui;
+        await applyAndSaveUI({ theme: next, accent: (S.ui && S.ui.accent) || (S.boot.ui && S.boot.ui.accent) || '#00c8a0' });
         if (S.view === 'settings') route();
       } catch (e) { toast(e.message, 'err'); }
     });
@@ -518,7 +648,13 @@
         <span class="sub">${esc(subParts.join(' / '))}</span>
         <span class="spacer"></span>
         <span class="badge ${D.source === 'douban' ? 'warn' : 'blue'}">${D.source === 'douban' ? '豆瓣直连' : 'TMDB 代理'}</span>
+        <button class="btn sm" id="btnAddAutoPlan" title="把当前分类、年度、类型、地区、评分、排序作为自动转存规则">${ICON.download} 加入自动转存</button>
       </div>`;
+      const apBtn = $('#btnAddAutoPlan');
+      if (apBtn) apBtn.onclick = () => {
+        if (!window.MSAutoPlan) return;
+        window.MSAutoPlan.addFromDiscover(api, toast, D, S.meta || {}).catch(() => {});
+      };
       if (D.loading && D.items.length === 0) {
         gridHost.innerHTML = skeletonCards(12);
         loadMore.innerHTML = '';
@@ -724,32 +860,49 @@
     const t = String((r.resource_type || '') + ' ' + (r.resource_type_display || '')).toLowerCase();
     return t.includes('magnet') || t.includes('磁力');
   }
+  function isED2KRes(r) {
+    const sl = String(r.share_link || '').trim().toLowerCase();
+    if (sl.startsWith('ed2k://')) return true;
+    const t = String((r.resource_type || '') + ' ' + (r.resource_type_display || '')).toLowerCase();
+    return t.includes('ed2k') || t.includes('电驴') || t.includes('emule');
+  }
+  function resKindOf(r) { return isMagnetRes(r) ? 'magnet' : isED2KRes(r) ? 'ed2k' : '115'; }
+  function priorityBadgesHTML(r) {
+    const p = r.priority;
+    if (!p) return '';
+    const bits = [p.resolution, p.disc, p.format, p.audio].filter(Boolean);
+    if (!bits.length && !(p.tags || []).length) return '';
+    return `<span class="badge blue" title="自动检测画质与音轨">${ICON.chip} ${esc(bits.concat((p.tags || []).slice(0, 2)).join(' · '))}</span>`;
+  }
 
   function resourceItemHTML(r, c) {
-    const mg = isMagnetRes(r);
+    const kind = resKindOf(r);
+    const cloud = kind !== '115';
     const link = String(r.share_link || '');
     const inlib = !!r.in_library;
-    const inlibNote = r.in_library_note || '该影片已在影视库中，请确认是否需要重复转存';
+    const inlibNote = r.in_library_note || '该影片已在影视库中，多版本会自动合并，可在播放页切换';
     const inlibAttrs = inlib ? `data-inlib="1" data-inlib-note="${esc(inlibNote)}"` : '';
     const metaBits = [];
     if (r.added_at) metaBits.push(`<span>收录 ${esc(fmtDate(r.added_at))}</span>`);
     if (r.added_by) metaBits.push(`<span>by ${esc(r.added_by)}</span>`);
     if (r.extraction_code) metaBits.push(`<span>提取码 ${esc(r.extraction_code)}</span>`);
-    return `<div class="res-item${inlib ? ' in-library' : ''}" data-kind="${mg ? 'magnet' : '115'}">
+    const kindLabel = kind === 'magnet' ? '磁力链接' : kind === 'ed2k' ? '电驴链接' : '115 网盘';
+    return `<div class="res-item${inlib ? ' in-library' : ''}" data-kind="${kind}">
       <div class="rt">
-        <span class="badge ${mg ? 'warn' : 'accent'}">${mg ? ICON.link : ICON.cloud} ${mg ? '磁力链接' : '115 网盘'}</span>
+        <span class="badge ${cloud ? 'warn' : 'accent'}">${cloud ? ICON.link : ICON.cloud} ${kindLabel}</span>
+        ${priorityBadgesHTML(r)}
         ${r.resource_type_display ? `<span class="badge">${esc(r.resource_type_display)}</span>` : ''}
         ${r.file_size ? `<span class="badge">${esc(r.file_size)}</span>` : ''}
         <span class="badge blue">匹配度 ${Math.round(c.score)}</span>
         ${inlib ? `<span class="badge ok inlib-badge">${ICON.check} ${r.in_library_exact ? '已入库' : '本片已入库'}</span>` : ''}
       </div>
-      <div class="desc">${esc(r.description || (mg ? '磁力资源' : '115 分享资源'))}</div>
+      <div class="desc">${esc(r.description || (kind === 'ed2k' ? '电驴 eD2k 资源，可推送 115 云下载' : cloud ? '磁力资源' : '115 分享资源'))}</div>
       <div class="meta">${metaBits.join('')}</div>
       ${inlib ? `<div class="inlib-hover-tip">${ICON.check}<span>${esc(inlibNote)}</span></div>` : ''}
       <div class="actions">
-        <span class="link" data-ltext="${esc(r.id)}">${esc(link || '链接待解析 · 仅在点击复制 / ' + (mg ? '云下载' : '转存') + ' 时获取')}</span>
-        <button class="btn sm ghost" data-res-copy="1" data-mag="${mg ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ICON.copy} ${mg ? '复制磁力' : '复制'}</button>
-        ${mg
+        <span class="link" data-ltext="${esc(r.id)}">${esc(link || '链接待解析 · 仅在点击复制 / ' + (cloud ? '云下载' : '转存') + ' 时获取')}</span>
+        <button class="btn sm ghost" data-res-copy="1" data-cloud="${cloud ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ICON.copy} ${kind === 'magnet' ? '复制磁力' : kind === 'ed2k' ? '复制电驴' : '复制'}</button>
+        ${cloud
           ? `<button class="btn sm primary" data-offline="1" data-link="${esc(link)}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ICON.cloud} 115云下载</button>`
           : `<button class="btn sm primary" data-transfer="1" data-link="${esc(link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ICON.play} 转存并播放</button>`}
       </div>
@@ -758,7 +911,9 @@
 
   function applyResFilter(layers, kind) {
     layers.querySelectorAll('.res-item[data-kind]').forEach((el) => {
-      el.style.display = (kind === 'all' || el.dataset.kind === kind) ? '' : 'none';
+      const k = el.dataset.kind;
+      const ok = kind === 'all' || k === kind || (kind === 'cloud' && (k === 'magnet' || k === 'ed2k'));
+      el.style.display = ok ? '' : 'none';
     });
     layers.querySelectorAll('[data-res-filter]').forEach((b) => {
       b.classList.toggle('active', b.dataset.resFilter === kind);
@@ -781,7 +936,7 @@
 
   async function ensureCopyLink(btn) {
     let link = String(btn.dataset.link || '').trim();
-    if (btn.dataset.mag === '1' && !link.toLowerCase().startsWith('magnet:')) link = '';
+    if (btn.dataset.cloud === '1' && !link.toLowerCase().startsWith('magnet:') && !link.toLowerCase().startsWith('ed2k://')) link = '';
     if (link) return { link, used: 0 };
     const res = await api('/api/resources/link', {
       method: 'POST',
@@ -799,7 +954,7 @@
       <aside class="drawer" role="dialog" aria-label="115 与磁力资源">
         <div class="drawer-head">
           <div style="flex:1;min-width:0"><h3 style="margin:0">115 与磁力资源 · ${esc(d.title)}</h3>
-          <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(d.year || '')} · 聚影（jying.top）列出 115 分享与磁力；仅点击复制 / 转存 / 115云下载 时才取链接</div></div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(d.year || '')} · 聚影（jying.top）列出 115 分享、磁力与电驴链接；仅点击复制 / 转存 / 115云下载 时才取链接</div></div>
           <button class="icon-btn" data-close="1" title="关闭">${ICON.x}</button>
         </div>
         <div class="drawer-body" id="drawerBody">
@@ -815,7 +970,7 @@
         cp.disabled = true; const old = cp.innerHTML; cp.innerHTML = '获取中…';
         try {
           const { link, used } = await ensureCopyLink(cp);
-          copyText(link, (cp.dataset.mag === '1' ? '磁力链接已复制' : '分享链接已复制') + (used > 0 ? '（本次取链接 1 次）' : '（复用已解析链接）'));
+          copyText(link, (cp.dataset.cloud === '1' ? '云下载链接已复制' : '分享链接已复制') + (used > 0 ? '（本次取链接 1 次）' : '（复用已解析链接）'));
         } catch (err) { toast(err.message || '获取链接失败', 'err', 4500); }
         finally { cp.disabled = false; cp.innerHTML = old; }
         return;
@@ -853,6 +1008,7 @@
       }
       const sum115 = res.candidates.reduce((a, c) => a + (c.total115 || 0), 0);
       const sumMag = res.candidates.reduce((a, c) => a + (c.totalMagnet || 0), 0);
+      const sumEd2k = res.candidates.reduce((a, c) => a + (c.totalEd2k || 0), 0);
       const rq = res.requests || {};
       const used = (rq.search || 0) + (rq.resources || 0) + (rq.access || 0) + (rq.login || 0);
       const quotaText = res.cached
@@ -862,12 +1018,15 @@
         <span class="badge accent">${ICON.cloud} 命中 ${res.candidates.length} 个条目</span>
         <span class="badge ${sum115 ? 'ok' : ''}">115 分享 ${sum115} 条</span>
         <span class="badge ${sumMag ? 'warn' : ''}">磁力 ${sumMag} 条</span>
+        <span class="badge ${sumEd2k ? 'warn' : ''}">电驴 ${sumEd2k} 条</span>
         <span class="badge ${res.cached ? 'ok' : 'blue'}" title="复制后再转存 / 云下载不会重复取链接">${ICON.shield} 查找取链接 0 次 · 已取链接缓存 30 分钟</span>
       </div>
       <div class="kv-line" style="flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px">
-        <button class="btn sm primary" data-res-filter="all">全部 (${sum115 + sumMag})</button>
+        <button class="btn sm primary" data-res-filter="all">全部 (${sum115 + sumMag + sumEd2k})</button>
         <button class="btn sm" data-res-filter="115">仅 115 (${sum115})</button>
         <button class="btn sm" data-res-filter="magnet">仅磁力 (${sumMag})</button>
+        <button class="btn sm" data-res-filter="ed2k">仅电驴 (${sumEd2k})</button>
+        <button class="btn sm" data-res-filter="cloud">云下载 (${sumMag + sumEd2k})</button>
         <span style="font-size:11.5px;color:var(--muted);margin-left:auto">搜索词：<code>${esc(res.query || d.title)}</code></span>
       </div>
       <div style="font-size:12px;color:var(--muted);margin:-6px 0 12px">${esc(quotaText)}</div>`;
@@ -889,7 +1048,7 @@
               <div class="ct">${esc(m.title)} ${m.release_year ? `<span style="color:var(--muted);font-weight:500">(${m.release_year})</span>` : ''}</div>
               <div style="font-size:11.5px;color:var(--muted)">聚影 #${m.id} · ${candTypeLabel(m.movie_type)}${m.region ? ' · ' + esc(m.region) : ''} · 匹配度 ${Math.round(c.score)}</div>
             </div>
-            <span class="badge ${total ? 'accent' : ''}">${total ? `${c.total115 || 0} 个115 · ${c.totalMagnet || 0} 磁力` : (c.checked ? '无 115/磁力' : '未查询')}</span>
+            <span class="badge ${total ? 'accent' : ''}">${total ? `${c.total115 || 0} 个115 · ${c.totalMagnet || 0} 磁力 · ${c.totalEd2k || 0} 电驴` : (c.checked ? '无可用资源' : '未查询')}</span>
           </div>
           ${resHtml}
         </div>`;
@@ -951,7 +1110,9 @@
     btn.innerHTML = '推送 115 云下载…';
     try {
       const body = transferBodyFromBtn(btn, d);
-      body.magnet = (btn.dataset.link || '').toLowerCase().startsWith('magnet:') ? btn.dataset.link : '';
+      const lk = btn.dataset.link || '';
+      body.magnet = lk.toLowerCase().startsWith('magnet:') ? lk : '';
+      body.link = lk.toLowerCase().startsWith('ed2k://') ? lk : '';
       const res = await api('/api/offline/push', { method: 'POST', body });
       if (res.completed) {
         showTransferResult(res, d);
@@ -1393,6 +1554,12 @@
         html = `<div class="pm-title">画质</div>` + ['original', '1080', '720', '480'].map((q) => row(quality === q, q, QLABEL[q] || q, '')).join('');
       } else if (kind === 'rate') {
         html = `<div class="pm-title">倍速</div>` + RATES.map((x) => row(rate === x, String(x), x + 'x', '')).join('');
+      } else if (kind === 'version') {
+        html = `<div class="pm-title">版本选择（${(info.versions || []).length} 个）</div>`;
+        (info.versions || []).forEach((v) => {
+          const bits = [v.resolution, v.disc, v.format, v.audio].filter(Boolean).join(' · ');
+          html += row(v.id === info.id, 'v:' + v.id, esc(v.fileName), esc(bits + (v.size ? ' · ' + fmtSize(v.size) : '')));
+        });
       }
       menu.innerHTML = html;
       menu.hidden = false;
@@ -1495,6 +1662,7 @@
             <span class="badge accent" id="pModeBadge">直连优先</span>
             ${info.hdr ? `<span class="badge warn">${esc(info.hdr)}${colorFix ? ' 转码正色' : ' 原画'}</span>` : ''}
             ${info.episodeCount ? `<span class="badge blue">第 ${(info.episodeIndex || 0) + 1} / ${info.episodeCount} 集</span>` : ''}
+            ${info.versionCount > 1 ? `<span class="badge accent">${info.versionCount} 个版本 · 可切换</span>` : ''}
             ${!info.iso ? `<span class="badge">${esc(info.encoderLabel || ENC_LABEL[info.encoder] || info.encoder)} · 兜底</span>` : '<span class="badge warn">ISO</span>'}
           </div>
         </div>
@@ -1515,6 +1683,7 @@
                 <button class="pc-btn pc-volume" id="pMute" title="静音 / 取消静音">${ICON.audio}</button>
                 <span class="pc-spacer"></span>
                 <button class="pc-pill" id="pAudio" data-menu-btn="audio" title="音轨">${ICON.audio}<span>音轨</span></button>
+                ${info.versionCount > 1 ? `<button class="pc-pill" id="pVersion" data-menu-btn="version" title="切换本片的其他版本">${ICON.film}<span>版本 (${info.versionCount})</span></button>` : ''}
                 <button class="pc-pill" id="pSubBtn" title="字幕与在线字幕搜索（快捷键 C）">字幕</button>
                 <button class="pc-pill" id="pQuality2" data-menu-btn="quality" title="画质">${qualityLabel()}</button>
                 <button class="pc-pill" id="pRate" data-menu-btn="rate" title="倍速">${rate}x</button>
@@ -1614,6 +1783,14 @@
           if (video) video.playbackRate = rate;
           updateControls();
           toast('播放速度 ' + rate + 'x', 'info', 1400);
+        } else if (activeMenu === 'version') {
+          const vid = val.slice(2);
+          closeMenu();
+          if (vid && vid !== id) {
+            const v = (info.versions || []).find((x) => x.id === vid);
+            toast('切换版本：' + (v ? (v.fileName || v.resolution) : vid), 'info', 2200);
+            go('play/' + vid);
+          }
         }
       });
       $('#pShot').addEventListener('click', takeShot);
@@ -2095,6 +2272,7 @@
         <span class="badge accent" id="libTotal"></span>
         <span class="kv-line" style="margin:0">STRM 目录 <code id="libStrmDir"></code></span>
         <span style="flex:1"></span>
+        <button class="btn sm" id="libMergeVersions" title="合并存量电影多版本的元数据（播放页可选择版本）">合并多版本</button>
         <button class="btn sm" id="libRefresh">${ICON.refresh} 刷新</button>
       </div>
       <div class="lib-layout">
@@ -2105,7 +2283,7 @@
             <div class="lib-search">${ICON.search}<input id="libSearch" type="search" placeholder="搜索片名或文件名" autocomplete="off" value="${esc(L.q)}"></div>
             <span class="spacer" style="flex:1"></span>
             <label class="lib-check-all"><input type="checkbox" id="libSelectAll"> 当页全选</label>
-            <label class="lib-check-all" title="删除时同时把视频移入 115 网盘回收站"><input type="checkbox" id="libDeletePan" ${L.deletePan ? 'checked' : ''}> 联动删除网盘</label>
+            <label class="lib-check-all" title="删除时同时把视频及其所在影片文件夹移入 115 网盘回收站"><input type="checkbox" id="libDeletePan" ${L.deletePan ? 'checked' : ''}> 联动删除网盘</label>
             <span class="lib-sel-count" id="libSelCount"></span>
             <button class="btn sm danger" id="libDeleteSel" disabled>${ICON.trash} 删除所选</button>
           </div>
@@ -2185,6 +2363,7 @@
               <div class="lib-cover-top">
                 <span class="lib-tag">${it.mediaType === 'tv' ? '剧集' : '电影'}</span>
                 ${isSeries ? `<span class="lib-tag accent">共 ${it.episodeCount} 集</span>` : ep ? `<span class="lib-tag accent">${ep}</span>` : ''}
+                ${it.versionCount > 1 ? `<span class="lib-tag accent">${it.versionCount} 个版本</span>` : ''}
                 ${it.strmPath ? '<span class="lib-tag ok">STRM</span>' : '<span class="lib-tag warn">未生成</span>'}
               </div>
               <label class="lib-select" data-select="${esc(it.id)}" title="选择此${isSeries ? '剧集' : '文件'}"><input type="checkbox" ${L.selected.has(it.id) ? 'checked' : ''}></label>
@@ -2200,7 +2379,7 @@
               <button class="lib-btn primary" data-play="${esc(it.id)}">${ICON.play}<span>${isSeries ? '继续播放' : '播放'}</span></button>
               <button class="lib-btn" data-strm="${esc(it.id)}" title="${isSeries ? '生成 / 更新全剧 STRM' : '生成 / 更新 STRM'}">${ICON.download}</button>
               <button class="lib-btn" data-copy-path="${esc(it.strmPath || '')}" title="复制 STRM 路径">${ICON.copy}</button>
-              <button class="lib-btn danger" data-del="${esc(it.id)}" title="${isSeries ? '从影视库移除整部剧集' : '从影视库移除'}">${ICON.trash}</button>
+              <button class="lib-btn danger" data-del="${esc(it.id)}" title="${isSeries ? '从影视库移除整部剧集' : it.versionCount > 1 ? '从影视库移除全部 ' + it.versionCount + ' 个版本' : '从影视库移除'}">${ICON.trash}</button>
             </div>
           </article>`;
         }).join('')}</div>`;
@@ -2246,7 +2425,7 @@
     async function deleteIDs(ids, label) {
       if (!ids.length) return;
       const pan = L.deletePan;
-      const msg = `确定删除${label}？\n\n• 本地影视库记录与对应 .strm 文件会被移除\n• ${pan ? '同时在 115 网盘中将对应视频移入回收站（联动删除）' : '不删除 115 网盘中的原始视频'}\n\n此操作不可撤销。`;
+      const msg = `确定删除${label}？\n\n• 本地影视库记录与对应 .strm 文件会被移除\n• ${pan ? '同时在 115 网盘中将视频及其影片文件夹移入回收站（该影片仍有其他版本/剧集保留时，只删除所选视频）' : '不删除 115 网盘中的原始视频'}\n\n此操作不可撤销。`;
       if (!confirm(msg)) return;
       try {
         const res = await api('/api/library/delete', { method: 'POST', body: { ids, deletePan: pan } });
@@ -2267,6 +2446,17 @@
     view.onclick = async (e) => {
       const rf = e.target.closest('#libRefresh');
       if (rf) { await load(); return; }
+      const mv = e.target.closest('#libMergeVersions');
+      if (mv) {
+        mv.disabled = true;
+        try {
+          const res = await api('/api/library/merge-versions', { method: 'POST', body: {} });
+          toast(res.message || '多版本已合并', 'ok', 4200);
+          await load();
+        } catch (err) { toast(err.message, 'err'); }
+        mv.disabled = false;
+        return;
+      }
       const cat = e.target.closest('[data-lib-cat]');
       if (cat) {
         if (L.cat === cat.dataset.libCat) return;
@@ -2316,15 +2506,19 @@
         if (it && it.episodeIds && it.episodeIds.length > 1) {
           return { ids: it.episodeIds.slice(), series: it.episodeCount, title: it.title };
         }
+        if (it && it.versionIds && it.versionIds.length > 1) {
+          return { ids: it.versionIds.slice(), series: 0, title: it.title, versions: it.versionCount };
+        }
         return { ids: [id], series: 0, title: it ? it.title : '' };
       };
-      const del = e.target.closest('[data-del]');
-      if (del) {
-        const ex = expand(del.dataset.del);
-        if (ex.series) await deleteIDs(ex.ids, `《${ex.title}》全 ${ex.series} 集（${ex.ids.length} 个文件）`);
-        else await deleteIDs(ex.ids, '这 1 个文件');
-        return;
-      }
+        const del = e.target.closest('[data-del]');
+        if (del) {
+          const ex = expand(del.dataset.del);
+          if (ex.series) await deleteIDs(ex.ids, `《${ex.title}》全 ${ex.series} 集（${ex.ids.length} 个文件）`);
+          else if (ex.versions) await deleteIDs(ex.ids, `《${ex.title}》全部 ${ex.versions} 个版本（${ex.ids.length} 个文件）`);
+          else await deleteIDs(ex.ids, '这 1 个文件');
+          return;
+        }
       const delSel = e.target.closest('#libDeleteSel');
       if (delSel) {
         const ids = [];
@@ -2521,7 +2715,9 @@
       ['tmdb', 'TMDB 与代理', ICON.film],
       ['play', '播放与硬件加速', ICON.chip],
       ['dirs', '目录与分类', ICON.folder],
+      ['autoplan', '自动计划转存', ICON.download],
       ['security', '访问安全', ICON.shield],
+      ['logs', '日志中心', ICON.list],
       ['about', '关于', ICON.info],
     ];
     const meta = S.meta || {};
@@ -2558,6 +2754,32 @@
             <span class="pv-chip">强调标签</span>
             <span class="pv-chip" style="background:var(--panel-2);color:var(--text-2)">普通标签</span>
             <span style="font-size:12.5px;color:var(--muted)">当前主题色实时预览，点击色块即自动保存</span>
+          </div>
+          <hr class="hr">
+          <div class="fb-title" style="font-size:11.5px;letter-spacing:1px;color:var(--muted);margin-bottom:9px">页面背景颜色</div>
+          <div class="swatches" id="bgColors">
+            ${BG_PRESETS.map(([v, label]) => `<button class="swatch ${v ? '' : 'bg-swatch-default'} ${((((S.ui && S.ui.bgColor) || '').toLowerCase()) === v) ? 'active' : ''}" data-bgcolor="${esc(v)}" style="${v ? 'background:' + v : ''}" title="${esc(label)}"></button>`).join('')}
+            <label class="swatch custom" title="自定义背景颜色">
+              ${ICON.palette}
+              <input type="color" id="customBgColor" value="${esc((S.ui && S.ui.bgColor) || '#10141c')}">
+            </label>
+            <span class="badge" id="bgColorHex">${esc((((S.ui && S.ui.bgColor) || '').toUpperCase()) || '默认')}</span>
+            <button class="btn sm" id="bgColorReset">恢复默认</button>
+          </div>
+          <div class="hint" style="margin-top:8px">背景色只改变页面底色，面板 / 输入框 / 顶栏会自动混出协调的同色系层次；选「默认」则使用当前明暗主题的默认底色。</div>
+          <hr class="hr">
+          <div class="fb-title" style="font-size:11.5px;letter-spacing:1px;color:var(--muted);margin-bottom:9px">自定义背景图 · 液态玻璃主题</div>
+          <div class="bg-upload-row">
+            <div class="bg-preview ${(S.ui && S.ui.bgImage) ? 'has' : ''}" id="bgPreview" style="${(S.ui && S.ui.bgImage) ? `background-image:url('/api/ui/background?v=${esc(S.ui.bgImage)}')` : ''}">${(S.ui && S.ui.bgImage) ? '' : '未设置背景图'}</div>
+            <div style="flex:1;min-width:220px">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <input type="file" id="bgFile" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
+                <button class="btn sm primary" id="bgUploadBtn">${ICON.image} ${(S.ui && S.ui.bgImage) ? '更换背景图' : '上传背景图'}</button>
+                <button class="btn sm danger" id="bgRemoveBtn" ${(S.ui && S.ui.bgImage) ? '' : 'disabled'}>${ICON.trash} 移除背景图</button>
+                <span id="bgGlassBadge">${(S.ui && S.ui.bgImage) ? `<span class="badge accent">${ICON.check} 液态玻璃已启用</span>` : ''}</span>
+              </div>
+              <div class="hint" style="margin-top:8px">支持 JPG / PNG / WebP / GIF，最大 12MB。上传后全站（桌面 · 手机 · TV）自动切换为液态玻璃主题：背景图固定铺满，侧栏、顶栏、卡片与表单变成半透明毛玻璃并带高光描边；移除后恢复普通皮肤。</div>
+            </div>
           </div>
         </section>
 
@@ -2671,6 +2893,18 @@
           <div class="hint" style="margin-top:8px;line-height:1.8">STRM 同样按上述层级写入，剧集额外带 <code>Season 01</code> 子目录，方便 Emby / Jellyfin 刮削。新转存与补生成 STRM 立即按此规则执行；旧位置的 STRM 在重新生成或点击「一键整理」时会自动迁移并清理空文件夹。分类优先级与 MoviePilot <code>config/category.yaml</code> 一致：动画电影优先于华语/外语；剧集依次匹配国漫、日番、纪录片、儿童、综艺、国产剧、欧美剧、日韩剧，未命中归为「未分类」。</div>
         </section>
 
+        <!-- 自动计划转存 -->
+        <section class="pane ${tab === 'autoplan' ? '' : 'hidden'}" data-pane="autoplan">
+          <div class="pane-head"><div class="ico">${ICON.download}</div><div><h3>发现页自动计划转存</h3><p>用发现页的分类 / 年度 / 类型 / 地区 / 评分 / 排序等筛选建立自动规则，定时扫描并逐个转存；可配置秒级间隔与优先版本策略，降低聚影风控风险。</p></div></div>
+          <div id="autoPlanHost"></div>
+        </section>
+
+        <!-- 日志中心 -->
+        <section class="pane ${tab === 'logs' ? '' : 'hidden'}" data-pane="logs">
+          <div class="pane-head"><div class="ico">${ICON.list}</div><div><h3>企业级日志中心</h3><p>结构化记录 HTTP 请求、安全审计、聚影访问、115 转存与播放事件；支持请求 ID 追踪、级别/模块筛选、敏感字段脱敏、JSONL 轮转与导出。</p></div></div>
+          <div id="logCenterHost">${window.MSLogCenter ? window.MSLogCenter.html(false) : ''}</div>
+        </section>
+
         <!-- 关于 -->
         <section class="pane ${tab === 'about' ? '' : 'hidden'}" data-pane="about">
           <div class="pane-head"><div class="ico">${ICON.info}</div><div><h3>关于 MetaStream</h3><p>软件版本、运行环境、SQLite 数据库与目录分类信息。</p></div></div>
@@ -2680,6 +2914,14 @@
     </div>`;
 
     /* ----- tabs ----- */
+    let stopLogCenter = null, stopAutoPlanCenter = null;
+    if (window.MSLogCenter && $('#logCenterHost')) {
+      stopLogCenter = window.MSLogCenter.mount($('#logCenterHost'), api, toast);
+    }
+    if (window.MSAutoPlan && $('#autoPlanHost')) {
+      $('#autoPlanHost').innerHTML = window.MSAutoPlan.html(false);
+      stopAutoPlanCenter = window.MSAutoPlan.mount($('#autoPlanHost'), api, toast, S.meta || {});
+    }
     $('#setNav').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-tab]');
       if (!btn) return;
@@ -2695,14 +2937,31 @@
     }));
 
     /* ----- appearance ----- */
+    function syncAppearanceUI() {
+      const cur = S.ui || {};
+      const bgColor = (cur.bgColor || '').toLowerCase();
+      const bgImage = cur.bgImage || '';
+      const hex = $('#accentHex'); if (hex) hex.textContent = (cur.accent || '').toLowerCase();
+      view.querySelectorAll('#accents .swatch[data-accent]').forEach((s) => s.classList.toggle('active', s.dataset.accent.toLowerCase() === (cur.accent || '').toLowerCase()));
+      view.querySelectorAll('#bgColors [data-bgcolor]').forEach((b) => b.classList.toggle('active', (b.dataset.bgcolor || '').toLowerCase() === bgColor));
+      const bgHex = $('#bgColorHex'); if (bgHex) bgHex.textContent = bgColor ? bgColor.toUpperCase() : '默认';
+      const bgInput = $('#customBgColor'); if (bgInput && bgColor) bgInput.value = bgColor;
+      const prev = $('#bgPreview');
+      if (prev) {
+        prev.classList.toggle('has', !!bgImage);
+        prev.style.backgroundImage = bgImage ? `url('/api/ui/background?v=${encodeURIComponent(bgImage)}')` : '';
+        prev.textContent = bgImage ? '' : '未设置背景图';
+      }
+      const rm = $('#bgRemoveBtn'); if (rm) rm.disabled = !bgImage;
+      const up = $('#bgUploadBtn'); if (up) up.innerHTML = `${ICON.image} ${bgImage ? '更换背景图' : '上传背景图'}`;
+      const badge = $('#bgGlassBadge');
+      if (badge) badge.innerHTML = bgImage ? `<span class="badge accent">${ICON.check} 液态玻璃已启用</span>` : '';
+      updateThemeIcon();
+    }
     async function saveUI(ui) {
-      applyUI(ui);
       try {
-        const res = await api('/api/settings/ui', { method: 'POST', body: { theme: ui.theme, accent: ui.accent } });
-        if (S.boot) S.boot.ui = res.ui;
-        const hex = $('#accentHex'); if (hex) hex.textContent = ui.accent;
-        view.querySelectorAll('#accents .swatch[data-accent]').forEach((s) => s.classList.toggle('active', s.dataset.accent.toLowerCase() === ui.accent.toLowerCase()));
-        updateThemeIcon();
+        await applyAndSaveUI(ui);
+        syncAppearanceUI();
       } catch (e) { toast(e.message, 'err'); }
     }
     view.querySelectorAll('#themeCards .theme-card').forEach((card) => card.addEventListener('click', () => {
@@ -2724,6 +2983,47 @@
         saveUI({ theme: (S.ui && S.ui.theme) || 'dark', accent: customAccent.value });
       });
     }
+    view.querySelectorAll('#bgColors [data-bgcolor]').forEach((btn) => btn.addEventListener('click', () => {
+      saveUI({ bgColor: btn.dataset.bgcolor || '' });
+    }));
+    const customBgColor = $('#customBgColor');
+    if (customBgColor) {
+      customBgColor.addEventListener('input', () => {
+        applyUI({ bgColor: customBgColor.value });
+        const hex = $('#bgColorHex'); if (hex) hex.textContent = customBgColor.value.toUpperCase();
+      });
+      customBgColor.addEventListener('change', () => { saveUI({ bgColor: customBgColor.value }); });
+    }
+    const bgColorReset = $('#bgColorReset');
+    if (bgColorReset) bgColorReset.addEventListener('click', () => { saveUI({ bgColor: '' }); });
+    const bgFile = $('#bgFile');
+    const bgUploadBtn = $('#bgUploadBtn');
+    if (bgUploadBtn && bgFile) {
+      bgUploadBtn.addEventListener('click', () => bgFile.click());
+      bgFile.addEventListener('change', async () => {
+        const f = bgFile.files && bgFile.files[0];
+        if (!f) return;
+        bgUploadBtn.disabled = true;
+        bgUploadBtn.textContent = '上传中…';
+        try {
+          await uploadBgImage(f);
+          toast('背景图已上传，已切换为液态玻璃主题', 'ok');
+        } catch (e) { toast(e.message || '上传失败', 'err'); }
+        bgFile.value = '';
+        bgUploadBtn.disabled = false;
+        syncAppearanceUI();
+      });
+    }
+    const bgRemoveBtn = $('#bgRemoveBtn');
+    if (bgRemoveBtn) bgRemoveBtn.addEventListener('click', async () => {
+      if (!(S.ui && S.ui.bgImage)) return;
+      bgRemoveBtn.disabled = true;
+      try {
+        await removeBgImage();
+        toast('已移除背景图，恢复正常皮肤', 'ok');
+      } catch (e) { toast(e.message || '移除失败', 'err'); }
+      syncAppearanceUI();
+    });
 
     /* ----- 115 ----- */
     let qrActive = false, qrToken = 0;
@@ -3029,7 +3329,7 @@
       renderAuthScreen(false);
     });
 
-    onLeave(() => { view.onclick = null; });
+    onLeave(() => { view.onclick = null; if (stopLogCenter) stopLogCenter(); if (stopAutoPlanCenter) stopAutoPlanCenter(); });
   }
 
   /* ============================================================
@@ -3162,7 +3462,7 @@
       onLeave: (fn) => onLeave(fn),
       S,
       get boot() { return S.boot; },
-      applyUI, refreshBoot, tmdbConfigured, logout: logoutToAuth,
+      applyUI, applyAndSaveUI, uploadBgImage, removeBgImage, BG_PRESETS, refreshBoot, tmdbConfigured, logout: logoutToAuth,
       MODE_LABEL, QLABEL, ENC_LABEL, candTypeLabel, probeDesc, audioDescOf,
     },
   };

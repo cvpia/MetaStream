@@ -140,7 +140,7 @@
       const ep = (info.season || info.episode) ? `S${String(info.season || 0).padStart(2, '0')}E${String(info.episode || 0).padStart(2, '0')}` : '';
       subEl.textContent = [ep, modeLabel, info.encoderLabel || ''].filter(Boolean).join(' · ');
       epsBtn.hidden = false;
-      epsBtn.textContent = (info.episodes && info.episodes.length > 1) ? '选集' : '片单';
+      epsBtn.textContent = (info.versions && info.versions.length > 1) ? '版本' : ((info.episodes && info.episodes.length > 1) ? '选集' : '片单');
     }
     function setZoom(v) {
       zoom = clamp(v, 1, 3);
@@ -302,6 +302,33 @@
       }
       if (kind === 'eps') {
         const eps = (info && info.episodes) || [];
+        const vers = (info && info.versions) || [];
+        if (vers.length > 1) {
+          const verBlock = `<div class="ms-group">影片版本 · ${vers.length} 个</div><div class="ms-eps">${vers.map((v) => {
+            const bits = [v.resolution, v.disc, v.format, v.audio].filter(Boolean).join(' · ');
+            return `<button class="ms-ep ${v.id === id ? 'on' : ''}" data-ep="${esc(v.id)}">
+              <b>${esc([v.resolution, v.disc, v.format].filter(Boolean).join(' · ') || v.fileName)}</b><span>${esc(v.fileName)}${bits ? ' · ' + esc(bits) : ''}</span>
+            </button>`;
+          }).join('')}</div>`;
+          if (eps.length > 1) {
+            return `<div class="ms-head"><b>选集 / 版本</b><span>${eps.length} 集 · ${vers.length} 版本</span><button class="ms-close" data-close>${ICON.x}</button></div>
+              <div class="ms-body">${verBlock}<div class="ms-group">剧集</div>${Array.from((() => {
+                const groups = new Map();
+                eps.forEach((ep) => { const s = ep.season || 0; if (!groups.has(s)) groups.set(s, []); groups.get(s).push(ep); });
+                return groups;
+              })().entries()).map(([season, list]) => `
+                <div class="ms-group">第 ${season} 季 · ${list.length} 集</div>
+                <div class="ms-eps">${list.map((ep) => {
+                  const pct = ep.duration > 0 && ep.playPos > 0 ? Math.min(100, Math.round(ep.playPos / ep.duration * 100)) : 0;
+                  return `<button class="ms-ep ${ep.id === id ? 'on' : ''}" data-ep="${esc(ep.id)}">
+                    <b>${esc(ep.label)}</b><span>${esc(String(ep.fileName || '').replace(/\.[^.]+$/, ''))}</span>
+                    ${pct > 0 ? `<i style="width:${pct}%"></i>` : ''}
+                  </button>`;
+                }).join('')}</div>`).join('')}</div>`;
+          }
+          return `<div class="ms-head"><b>版本选择</b><span>${vers.length} 个版本</span><button class="ms-close" data-close>${ICON.x}</button></div>
+            <div class="ms-body">${verBlock}</div>`;
+        }
         if (eps.length > 1) {
           const groups = new Map();
           eps.forEach((ep) => {

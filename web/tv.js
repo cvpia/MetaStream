@@ -635,7 +635,7 @@
       qualBtn.innerHTML = ICON.zoom + `<span>画质 ${P.QLABEL[state.quality] || '1080P'}</span>`;
       const hasEps = !!(info && info.episodes && info.episodes.length > 1);
       epsBtn.style.display = '';
-      epsBtn.innerHTML = ICON.list + `<span>${hasEps ? '选集' : '片单'}</span>`;
+      epsBtn.innerHTML = ICON.list + `<span>${(info && info.versions && info.versions.length > 1) ? '版本' : (hasEps ? '选集' : '片单')}</span>`;
       const noPrev = !(info && info.prevId), noNext = !(info && info.nextId);
       prevBtn.classList.toggle('disabled', noPrev);
       nextBtn.classList.toggle('disabled', noNext);
@@ -902,6 +902,16 @@
       const act = epsList.querySelector('.tvp-ep.on') || epsList.querySelector('.tvp-ep');
       if (nav && act) nav.focus(act, { scroll: true });
     }
+    function paintVersionPlaylist() {
+      const vers = (info && info.versions) || [];
+      epsTitle.textContent = '版本选择';
+      epsCount.textContent = `共 ${vers.length} 个版本`;
+      epsList.innerHTML = vers.map((v) => `<button class="tvp-ep ${v.id === id ? 'on' : ''}" data-tv-focus data-ep="${esc(v.id)}">
+        <b>${esc([v.resolution, v.disc, v.format].filter(Boolean).join(' · ') || v.fileName)}</b><span>${esc(v.fileName)}${v.audio ? ' · ' + esc(v.audio) : ''}</span>${v.id === id ? '<em>当前</em>' : ''}
+      </button>`).join('');
+      const act = epsList.querySelector('.tvp-ep.on') || epsList.querySelector('.tvp-ep');
+      if (nav && act) nav.focus(act, { scroll: true });
+    }
     function paintMoviePlaylist() {
       epsTitle.textContent = '片单';
       const list = moviePlaylist || [];
@@ -921,7 +931,7 @@
         moviePlaylist = (data.items || []).map((it) => ({ id: it.id, title: it.title, duration: it.duration || 0, pos: it.playPos || 0 }));
       } catch (e) { moviePlaylist = []; }
       if (!alive) return;
-      if (drawer === 'eps' && !epsDrawer.hidden && !(info && info.episodes && info.episodes.length > 1)) paintMoviePlaylist();
+      if (drawer === 'eps' && !epsDrawer.hidden && !(info && info.episodes && info.episodes.length > 1) && !(info && info.versions && info.versions.length > 1)) paintMoviePlaylist();
     }
     function openEpsDrawer() {
       if (!info) { pill('影片信息加载中…', 1600); return; }
@@ -932,7 +942,9 @@
       epsDrawer.hidden = false;
       clearTimeout(hideTimer);
       const hasEps = !!(info.episodes && info.episodes.length > 1);
+      const hasVers = !!(info.versions && info.versions.length > 1);
       if (hasEps) paintEpisodes();
+      else if (hasVers) paintVersionPlaylist();
       else { paintMoviePlaylist(); if (!moviePlaylist) loadMoviePlaylist(); }
     }
     function closeEpsDrawer() {

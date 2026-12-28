@@ -31,11 +31,12 @@ type bootstrapResp struct {
 		Account   *store.Account115 `json:"account"`
 		Cookie    string            `json:"cookie"`
 	} `json:"pan115"`
-	Play         store.Play     `json:"play"`
-	Mount        string         `json:"mount"`
-	CategoryMode string         `json:"categoryMode"`
-	HW           *store.HWCache `json:"hw"`
-	LibraryCount int            `json:"libraryCount"`
+	Play         store.Play      `json:"play"`
+	Mount        string          `json:"mount"`
+	CategoryMode string          `json:"categoryMode"`
+	HW           *store.HWCache  `json:"hw"`
+	LibraryCount int             `json:"libraryCount"`
+	AutoPlan     store.AutoPlan  `json:"autoPlan"`
 }
 
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
@@ -44,7 +45,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	resp := bootstrapResp{
 		Version: Version, UI: cfg.UI, TMDB: cfg.TMDB, Play: cfg.Play, HW: cfg.Play.HWCache,
 		Mount: cfg.Mount, CategoryMode: cfg.CategoryMode,
-		LibraryCount: len(snap.Library),
+		LibraryCount: len(snap.Library), AutoPlan: cfg.AutoPlan,
 	}
 	resp.JYing.BaseURL = cfg.JYing.BaseURL
 	resp.JYing.Username = cfg.JYing.Username
@@ -57,8 +58,10 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveUI(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Theme  string `json:"theme"`
-		Accent string `json:"accent"`
+		Theme   string  `json:"theme"`
+		Accent  string  `json:"accent"`
+		BgColor *string `json:"bgColor"`
+		BgImage *string `json:"bgImage"`
 	}
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
@@ -72,11 +75,36 @@ func (s *Server) handleSaveUI(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "主题色格式应为 #RRGGBB")
 		return
 	}
+	bgColor := ""
+	hasBgColor := in.BgColor != nil
+	if hasBgColor {
+		bgColor = strings.TrimSpace(*in.BgColor)
+		if bgColor != "" && !accentRe.MatchString(bgColor) {
+			writeErr(w, 400, "背景色格式应为 #RRGGBB，留空表示使用默认背景")
+			return
+		}
+		bgColor = strings.ToLower(bgColor)
+	}
+	clearBg := in.BgImage != nil && strings.TrimSpace(*in.BgImage) == ""
 	_ = s.st.Update(func(d *store.Data) {
 		d.Config.UI.Theme = in.Theme
 		d.Config.UI.Accent = strings.ToLower(in.Accent)
+		if hasBgColor {
+			d.Config.UI.BgColor = bgColor
+		}
+		if clearBg {
+			d.Config.UI.BgImage = ""
+		}
 	})
-	writeJSON(w, 200, map[string]any{"ok": true, "ui": s.cfg().UI})
+	if clearBg {
+		s.removeBgFiles()
+		s.log().Info("audit", "已移除自定义背景图（随外观设置保存）", nil)
+	}
+	cur := s.cfg().UI
+	s.log().Info("audit", "外观设置已保存", map[string]any{
+		"theme": cur.Theme, "accent": cur.Accent, "bgColor": cur.BgColor, "glass": cur.BgImage != "",
+	})
+	writeJSON(w, 200, map[string]any{"ok": true, "ui": cur})
 }
 
 func (s *Server) handleSaveTMDB(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +153,7 @@ func (s *Server) handleSaveTMDB(w http.ResponseWriter, r *http.Request) {
 			c.Language = "zh-CN"
 		}
 	})
+	s.log().Info("audit", "TMDB 配置已保存", map[string]any{"hasKey": s.cfg().TMDB.APIKey != "", "hasToken": s.cfg().TMDB.AccessToken != "", "hasProxy": s.cfg().TMDB.Proxy != "", "ip": clientIP(r), "requestId": requestIDFrom(r)})
 	writeJSON(w, 200, map[string]any{"ok": true, "tmdb": s.cfg().TMDB})
 }
 
@@ -169,6 +198,7 @@ func (s *Server) handleSaveJYing(w http.ResponseWriter, r *http.Request) {
 	})
 	// Credentials or endpoint may have changed: drop cached find results.
 	s.clearFindCache()
+	s.log().Info("audit", "聚影账号配置已保存", map[string]any{"username": user, "baseUrl": s.cfg().JYing.BaseURL, "ip": clientIP(r), "requestId": requestIDFrom(r)})
 	writeJSON(w, 200, map[string]any{"ok": true, "saved": true, "message": "聚影账号已保存（不会立即登录，点击「查找 115 资源」时才会使用）"})
 }
 
@@ -224,6 +254,7 @@ func (s *Server) handleSavePlay(w http.ResponseWriter, r *http.Request) {
 	})
 	s.clearProbeCache()
 	go s.ensureHW(true)
+	s.log().Info("audit", "播放设置已保存", map[string]any{"encoder": in.Encoder, "quality": in.Quality, "directFallback": in.DirectFallback, "ip": clientIP(r), "requestId": requestIDFrom(r)})
 	writeJSON(w, 200, map[string]any{"ok": true, "play": s.cfg().Play})
 }
 
@@ -266,6 +297,7 @@ func (s *Server) handleSavePanCookie(w http.ResponseWriter, r *http.Request) {
 		d.Config.Pan115.Account = acc
 		d.Config.MountCID = ""
 	})
+	s.log().Info("audit", "115 Cookie 已保存并验证", map[string]any{"userId": acc.UserID, "ip": clientIP(r), "requestId": requestIDFrom(r)})
 	writeJSON(w, 200, map[string]any{"ok": true, "account": acc})
 }
 

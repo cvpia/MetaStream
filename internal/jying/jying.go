@@ -150,9 +150,20 @@ type Resource struct {
 	AddedAt          string `json:"added_at"`
 	// InLibrary / InLibraryExact / InLibraryNote are populated by MetaStream
 	// server responses to mark resources already present in the local library.
-	InLibrary      bool   `json:"in_library,omitempty"`
-	InLibraryExact bool   `json:"in_library_exact,omitempty"`
-	InLibraryNote  string `json:"in_library_note,omitempty"`
+	InLibrary      bool         `json:"in_library,omitempty"`
+	InLibraryExact bool         `json:"in_library_exact,omitempty"`
+	InLibraryNote  string       `json:"in_library_note,omitempty"`
+	Priority       *PriorityInfo `json:"priority,omitempty"`
+}
+
+// PriorityInfo is auto-detected quality metadata for a resource.
+type PriorityInfo struct {
+	Resolution string   `json:"resolution,omitempty"`
+	Format     string   `json:"format,omitempty"`
+	Disc       string   `json:"disc,omitempty"`
+	Audio      string   `json:"audio,omitempty"`
+	Tags       []string `json:"tags,omitempty"`
+	Score      int      `json:"score,omitempty"`
 }
 
 // IsMagnet reports whether the resource is a magnet / BT magnet link.
@@ -164,9 +175,21 @@ func (r Resource) IsMagnet() bool {
 	return strings.Contains(t, "magnet") || strings.Contains(t, "磁力")
 }
 
+// IsED2K reports whether the resource is an eD2k (电驴 / eMule) link.
+func (r Resource) IsED2K() bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.ShareLink)), "ed2k://") {
+		return true
+	}
+	t := strings.ToLower(r.ResourceType + " " + r.ResourceTypeDisp)
+	return strings.Contains(t, "ed2k") || strings.Contains(t, "电驴") || strings.Contains(t, "emule")
+}
+
+// IsCloudDownload reports whether the link can be pushed to 115 cloud download.
+func (r Resource) IsCloudDownload() bool { return r.IsMagnet() || r.IsED2K() }
+
 // Is115 reports whether the resource is a 115 share.
 func (r Resource) Is115() bool {
-	if r.IsMagnet() {
+	if r.IsMagnet() || r.IsED2K() {
 		return false
 	}
 	t := strings.ToLower(r.ResourceType + " " + r.ResourceTypeDisp + " " + r.ShareLink)
@@ -533,6 +556,7 @@ type Candidate struct {
 	AllCount    int        `json:"allCount"`
 	Total115    int        `json:"total115"`
 	TotalMagnet int        `json:"totalMagnet"`
+	TotalED2K   int        `json:"totalEd2k"`
 	// More115 kept for API compatibility: all listed 115 resources are now
 	// included in Resources, so nothing is hidden from the list.
 	More115 int  `json:"more115"`
@@ -744,8 +768,8 @@ func (c *Client) Find115(ctx context.Context, title, altTitle string, year, tmdb
 	cand.AllCount = len(rs)
 	cand.Resources = make([]Resource, 0, len(rs))
 	for _, r := range rs {
-		is115, isMag := r.Is115(), r.IsMagnet()
-		if !is115 && !isMag {
+		is115, isMag, isED2K := r.Is115(), r.IsMagnet(), r.IsED2K()
+		if !is115 && !isMag && !isED2K {
 			continue
 		}
 		if r.ExtractionCode == "" {
@@ -754,11 +778,14 @@ func (c *Client) Find115(ctx context.Context, title, altTitle string, year, tmdb
 		if r.Description == "" {
 			r.Description = r.ResourceDesc
 		}
-		// Hide nothing from the list: list all 115 shares and magnets with
-		// their metadata, and let the user decide which one to resolve.
+		r.Priority = DetectPriority(r.Description + " " + r.ResourceDesc + " " + r.ShareLink)
+		// Hide nothing from the list: list all 115 shares, magnets and eD2k
+		// links with their metadata, and let the user decide which one to use.
 		// Real links are fetched one at a time via Access on explicit action.
 		if isMag {
 			cand.TotalMagnet++
+		} else if isED2K {
+			cand.TotalED2K++
 		} else {
 			cand.Total115++
 			if res.First115 == 0 {
@@ -768,10 +795,10 @@ func (c *Client) Find115(ctx context.Context, title, altTitle string, year, tmdb
 		cand.Resources = append(cand.Resources, r)
 	}
 
-	// Candidates with 115 or magnet resources first, then by score.
+	// Candidates with 115 / magnet / eD2k resources first, then by score.
 	sort.SliceStable(res.Candidates, func(i, j int) bool {
 		a, b := res.Candidates[i], res.Candidates[j]
-		na, nb := a.Total115+a.TotalMagnet, b.Total115+b.TotalMagnet
+		na, nb := a.Total115+a.TotalMagnet+a.TotalED2K, b.Total115+b.TotalMagnet+b.TotalED2K
 		if (na > 0) != (nb > 0) {
 			return na > nb
 		}

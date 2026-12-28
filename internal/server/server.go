@@ -1,14 +1,15 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io/fs"
-	"log"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"meta/internal/logx"
 	"meta/internal/media"
 	"meta/internal/pan115"
 	"meta/internal/store"
@@ -55,6 +56,14 @@ type Server struct {
 	subMu    sync.Mutex
 	subCache map[string]*subCacheEntry
 	lastSub  time.Time
+
+	logger *logx.Logger
+
+	autoMu         sync.Mutex
+	autoRunning    bool
+	autoCancel     context.CancelFunc
+	autoLastAction time.Time
+	autoStatus     AutoPlanStatus
 }
 
 type probeEntry struct {
@@ -89,6 +98,7 @@ func New(st *store.Store) *Server {
 		offlineStable:   map[int64]offlineStability{},
 		subCache:        map[string]*subCacheEntry{},
 	}
+	s.initLogger()
 	s.routes()
 	// Warm up hardware detection in the background.
 	go func() {
@@ -96,19 +106,18 @@ func New(st *store.Store) *Server {
 		s.ensureHW(false)
 	}()
 	s.loadProbeCache()
+	// Merge metadata of existing multi-version movie files on startup.
+	if groups, versions, enriched := s.mergeExistingMovieVersions(); groups > 0 {
+		s.log().Info("library", "存量电影多版本已合并", map[string]any{"groups": groups, "versions": versions, "enriched": enriched})
+	}
 	go s.offlineReconcilerLoop()
+	go s.autoPlanLoop()
 	return s
 }
 
 // Handler returns the root handler.
 func (s *Server) Handler() http.Handler {
-	return s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		defer func() {
-			if r.URL.Path != "/api/bootstrap" && !strings.HasPrefix(r.URL.Path, "/api/img") {
-				log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
-			}
-		}()
+	return s.requestLogger(s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Allow LAN access from other origins during MVP.
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Range")
@@ -118,7 +127,7 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.mux.ServeHTTP(w, r)
-	}))
+	})))
 }
 
 func (s *Server) routes() {
@@ -131,12 +140,27 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
 	s.mux.HandleFunc("GET /api/meta", s.handleMeta)
 	s.mux.HandleFunc("POST /api/settings/ui", s.handleSaveUI)
+	s.mux.HandleFunc("POST /api/settings/ui/background", s.handleUIBackgroundUpload)
+	s.mux.HandleFunc("DELETE /api/settings/ui/background", s.handleUIBackgroundDelete)
+	s.mux.HandleFunc("GET /api/ui/background", s.handleUIBackground)
 	s.mux.HandleFunc("POST /api/settings/tmdb", s.handleSaveTMDB)
 	s.mux.HandleFunc("POST /api/settings/jying", s.handleSaveJYing)
 	s.mux.HandleFunc("POST /api/settings/play", s.handleSavePlay)
 	s.mux.HandleFunc("POST /api/settings/library", s.handleSaveLibraryConfig)
 	s.mux.HandleFunc("GET /api/about", s.handleAbout)
 	s.mux.HandleFunc("GET /api/transfers", s.handleTransfersList)
+	s.mux.HandleFunc("GET /api/autoplan", s.handleAutoPlanGet)
+	s.mux.HandleFunc("POST /api/autoplan", s.handleAutoPlanSave)
+	s.mux.HandleFunc("POST /api/autoplan/rules", s.handleAutoPlanAddRule)
+	s.mux.HandleFunc("POST /api/autoplan/run", s.handleAutoPlanRun)
+	s.mux.HandleFunc("POST /api/autoplan/stop", s.handleAutoPlanStop)
+	s.mux.HandleFunc("GET /api/logs", s.handleLogsQuery)
+	s.mux.HandleFunc("GET /api/logs/stats", s.handleLogsStats)
+	s.mux.HandleFunc("GET /api/logs/config", s.handleLogsConfig)
+	s.mux.HandleFunc("POST /api/logs/config", s.handleLogsConfig)
+	s.mux.HandleFunc("DELETE /api/logs", s.handleLogsDelete)
+	s.mux.HandleFunc("GET /api/logs/export", s.handleLogsExport)
+	s.mux.HandleFunc("POST /api/logs/rotate", s.handleLogsRotate)
 	s.mux.HandleFunc("POST /api/settings/pan115", s.handleSavePanCookie)
 	s.mux.HandleFunc("POST /api/tmdb/ping", s.handleTMDBPing)
 	s.mux.HandleFunc("GET /api/hwaccel", s.handleHW)
@@ -171,6 +195,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/library/{id}/progress", s.handleProgress)
 	s.mux.HandleFunc("POST /api/library/{id}/strm", s.handleMakeSTRM)
 	s.mux.HandleFunc("POST /api/library/organize-strm", s.handleOrganizeSTRM)
+	s.mux.HandleFunc("POST /api/library/merge-versions", s.handleMergeVersions)
+	s.mux.HandleFunc("GET /api/library/{id}/versions", s.handleLibraryVersions)
 
 	s.mux.HandleFunc("GET /api/play/{id}/info", s.handlePlayInfo)
 	s.mux.HandleFunc("GET /api/play/{id}/direct", s.handlePlayDirect)

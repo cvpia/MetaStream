@@ -19,9 +19,9 @@ go build -o meta.exe .
 - 手机版与 TV 版功能与桌面版对齐，共用 `web/device-shared.js` 中的同一套页面逻辑（发现 / 搜索 / 详情 / 115 资源查找与转存 / 影视库 / 系统设置六页），只在交互方式上区分触控与遥控器：
   - 发现：TMDB / 豆瓣来源切换、电影 / 电视剧、分类、筛选（年度 / 类型 / 地区 / 评分 / 排序）、分页加载
   - 搜索：TMDB + 豆瓣双结果，结果卡片直接进详情
-  - 详情：海报 / 评分 / 简介 / 演员 / 相似推荐、「查找 115 资源」（同时列出 115 分享与磁力、可筛选全部/仅 115/仅磁力，查找阶段 0 次取链接 + 5 分钟缓存 + 3 秒冷却）、复制、115 分享「转存并播放」、磁力「115云下载」
-  - 影视库：类型分段（全部 / 电影 / 剧集）、搜索、分类 chips、筛选、排序、多选批量删除（可选同步删除网盘）、补生成 STRM、复制播放地址、续播进度、分页
-  - 系统设置：外观皮肤 / 115 网盘（扫码登录与 Cookie）/ 聚影账号 / TMDB 与代理 / 播放与硬件加速 / 访问安全，六页与桌面版一致
+  - 详情：海报 / 评分 / 简介 / 演员 / 相似推荐、「查找 115 资源」（列出 115 分享 / 磁力 / 电驴 ed2k，并按优先设置排序打「优先」标签；可筛选全部 / 仅 115 / 仅磁力 / 仅电驴 / 仅云下载，查找阶段 0 次取链接 + 5 分钟缓存 + 3 秒冷却）、复制、115 分享「转存并播放」、磁力/电驴「115云下载」
+  - 影视库：类型分段（全部 / 电影 / 剧集）、搜索、分类 chips、筛选、排序、电影多版本自动合并成一张卡片（播放页可切换版本）、「合并多版本」元数据归并、多选批量删除（可选同步删除网盘）、补生成 STRM、复制播放地址、续播进度、分页
+  - 系统设置：外观皮肤 / 115 网盘（扫码登录与 Cookie）/ 聚影账号 / TMDB 与代理 / 播放与硬件加速 / 自动计划转存 / 日志中心 / 访问安全，与桌面版一致
   - TV 端额外提供遥控器虚拟键盘（输入搜索词与表单文本）、图层焦点管理与返回键逐级返回
 
 **手机版播放器手势**（参考 Ghosten-Player 手机端）
@@ -74,16 +74,18 @@ bash android/build-release.sh
 - 支持网页全屏视频（沉浸式隐藏状态栏与导航栏）、退到后台时暂停视频、截图保存到相册 `Pictures/MetaStream`（原生桥 `window.MSApp.saveImage`，`device-shared.js` 的 `takeShot` 检测到桥时自动改用）、普通 http 文件下载交给系统 DownloadManager
 - 构建不依赖 Gradle，只需 Android build-tools（aapt2 / zipalign / lib/d8.jar / lib/apksigner.jar）、platform 的 `android.jar` 与 JDK 11+，通过 `ANDROID_SDK` / `BUILD_TOOLS` / `PLATFORM_JAR` 指定工具位置；单包 ABI 参数为 `ABI` + `ABI_MARKER_DIR`
 
-### 首次配置（系统设置 → 共 6 个标签页，Android 应用内额外有「服务器地址」页）
+### 首次配置（系统设置 → 共 8 个标签页，Android 应用内额外有「服务器地址」页）
 
 | 页面 | 说明 |
 | --- | --- |
-| 外观皮肤 | 深色 / 浅色 / 跟随系统，自定义主题色（默认 `#00c8a0`），实时预览 |
+| 外观皮肤 | 深色 / 浅色 / 跟随系统，自定义主题色（默认 `#00c8a0`），实时预览；可选页面背景色（11 个预设 + 任意取色，面板 / 输入框自动混出同色系层次）；可上传自定义背景图（JPG / PNG / WebP / GIF，≤12MB），上传后全站（桌面 / 手机 / TV）自动切换为**液态玻璃主题**：背景图固定铺满，侧栏、顶栏、卡片、弹层与表单变为半透明毛玻璃并带高光描边；移除后恢复普通皮肤 |
 | 115 网盘 | 扫码登录（微信 / 支付宝小程序 / 网页 / TV 等渠道，自动保存 Cookie），展示头像、昵称、容量、到期时间（不显示手机号）；也可手动粘贴 Cookie |
 | 聚影账号 | 聚影 `www.jying.top` 站点地址与账号密码（仅保存在本机）；保存不会登录聚影，只在点击「查找 115 资源」时使用 |
 | TMDB 与代理 | TMDB API Key / Access Token / 专属代理 / 语言 / API 与图片地址（带 Ping 测试）；豆瓣源不走代理 |
 | 播放与硬件加速 | 内置 ffmpeg / ffprobe（随程序提供，启动时自动解压到 `data/bin`，无需填写路径）、编码器（自动 / nvenc / qsv / amf / software）、画质、字幕在线搜索 OpenSubtitles API Key（也可在字幕面板内直接填）、STRM 目录、缓存目录、外网访问地址；一键硬件检测（只识别独显与核显，过滤虚拟显卡） |
 | 目录与分类 | 115 挂载目录名（默认 `MetaStream`）、分类模式（`MoviePilot 分类` 默认 / `平铺`）；一键把存量 STRM 整理进 MoviePilot 分类目录 |
+| 自动计划转存 | 启用开关、资源转存间隔（秒）、扫描间隔、每轮最多转存、跳过影视库已有、试运行、优先转存设置（分辨率 / 最低分辨率 / 格式 / 原盘 / 音轨 / 链接类型 / 优先 115）、规则增删改启停、立即执行 / 停止、运行状态与历史记录 |
+| 日志中心 | 按级别 / 模块 / 时间 / 关键词查询与分页、请求 ID 与审计日志、JSONL 导出、手动轮转、清空索引、记录级别 / 保留天数 / 单文件大小 / SQLite 保留条数配置、轮转文件列表与下载 |
 | 访问安全 | 修改访问密码、退出当前登录；连续 5 次错误锁定 30 秒 |
 | 关于 | 展示当前软件版本号（如 `v0.3.0`）、Go 版本与运行平台、SQLite 数据库引擎/路径/大小/表规模、挂载与 STRM 目录、最近转存记录；桌面侧栏品牌副标题与侧栏「关于」入口也显示版本号（手机 / TV 在「设置 → 关于」） |
 | 服务器地址（仅 Android 应用） | 查看当前连接的服务器地址、修改并保存重连、一键填入默认地址；切换服务器不丢失原服务器数据 |
@@ -91,16 +93,16 @@ bash android/build-release.sh
 ## 核心流程
 
 1. 在「发现」页按 TMDB / 豆瓣来源浏览电影、电视剧、动漫等分类，支持搜索与筛选。
-2. 点击海报进入详情页 → 「查找 115 资源」：**这是 MetaStream 唯一会访问聚影（jying.top）查找接口的时机**，同时列出 **115 网盘分享和磁力链接**（自动过滤夸克等其他网盘），面板顶部提供「全部 / 仅 115 / 仅磁力」筛选与数量统计。防风控规则：
+2. 点击海报进入详情页 → 「查找 115 资源」：**这是 MetaStream 唯一会访问聚影（jying.top）查找接口的时机**，同时列出 **115 网盘分享、磁力与电驴 ed2k 链接**（自动过滤夸克等其他网盘），面板顶部提供「全部 / 仅 115 / 仅磁力 / 仅电驴 / 仅云下载」筛选与数量统计，并按「优先转存设置」自动排序。防风控规则：
    - 查找阶段严格只做 **1 次 `search` + 1 次 `Resources`（共 2 次上游请求）**，**0 次 Access（取真实链接）**——列表里未解析的条目显示「链接待解析」；本地登录态过期时会额外发生登录请求（csrf + login）。
    - 结果内存缓存 **5 分钟**，缓存内重复点击 0 次请求；查找冷却 **3 秒**（3 秒内重复查找返回 429）。
    - 保存聚影账号、打开设置、浏览发现页、播放等都不会访问聚影。
 3. **只有点击具体条目的按钮才会取真实链接（Access）**：
-   - 115 条目：「复制」或「转存并播放」；磁力条目：「复制」或「115云下载」。每次点击只解析当前这一条资源。
+   - 115 条目：「复制」或「转存并播放」；磁力 / 电驴条目：「复制」或「115云下载」。每次点击只解析当前这一条资源。
    - 解析出的真实链接在服务端缓存 **30 分钟**：先「复制」再「转存/115云下载」**不会重复消耗 Access**；同一资源并发多次点击通过 single-flight 合并成 **1 次** Access；不同资源的 Access 请求之间强制间隔 **≥1.2 秒**。
    - `access_ticket` 由服务端保管，前端只需传 `resourceId`；未登录 115 网盘时点击「转存并播放」或「115云下载」直接提示先登录，**不消耗任何聚影 Access**。
 4. 点击 115 条目的「转存并播放」：校验 115 Cookie → （按需解析分享链接）→ 解析分享快照 → 按 MoviePilot 分类规则在网盘建目录（默认 `<挂载目录>/<电影|电视剧>/<二级分类>/<片名 (年份)>`）→ 转存 → 递归列出视频文件 → 写入分类后的 STRM（`<STRM目录>/<电影|电视剧>/<二级分类>/<片名 (年份)>[/Season XX]/...strm`）→ 进入影视库。
-5. 点击磁力条目的「115云下载」：把磁力链接推送到你 115 网盘的**云下载（离线下载）**，保存目录同样按 MoviePilot 分类写入 `<挂载目录>/<电影|电视剧>/<二级分类>/<片名 (年份)>`：
+5. 点击磁力或电驴条目的「115云下载」：把 `magnet:` / `ed2k://` 链接推送到你 115 网盘的**云下载（离线下载）**，保存目录同样按 MoviePilot 分类写入 `<挂载目录>/<电影|电视剧>/<二级分类>/<片名 (年份)>`：
    - **115 秒下**（任务立即完成）且目录内已生成视频文件时，立刻扫描入库并生成 STRM，马上可播；
    - 仍在下载的任务立即返回提示，并由服务端后台监听（每 15 秒检查一次，最长 **20 分钟**），只有任务状态为**已完成**才自动入库（绝不抓取下载中的半成品）；更久未完成的资源可在 115 App 的「云下载」里查看进度，完成后到影视库「补生成 STRM」即可。
 6. 打开播放页：
@@ -111,6 +113,22 @@ bash android/build-release.sh
    - `transcode`：硬件编码（NVENC > QSV > AMF），失败自动回退软件编码（libx264 + AAC），输出 fMP4 流；
    - 直通播放遇到 HDR / 杜比视界偏色时，三端都可开启「直通偏色时转码正色」（`libplacebo` 色调映射转 SDR）；
    - ISO 光盘镜像：先缓存至 `data/cache/iso/<id>.iso`（显示进度），再由 ffmpeg 以 `dvdvideo:` / `bluray:` 协议读取。
+   - **电影多版本切换**：同一部电影的多个版本（如 4K REMUX / 1080P WEB / 原盘 ISO）在影视库只展示一张卡片，标注版本数量；播放页（桌面「版本」菜单、手机「选集/版本」面板、TV 选集抽屉）可切换任意版本。版本标签自动从文件名与资源描述中识别分辨率、格式、原盘/REMUX/WEB、音轨（DTS-HD MA / TrueHD / Atmos / DD+ / AC3 等）及 HDR / 杜比视界等特性并打分排序；启动时及「影视库 → 合并多版本」会自动把同一电影的元数据（海报、评分、简介、分类）归并，不删除任何文件或 STRM。
+
+### 发现页自动计划转存与防风控节奏
+
+- 在发现页设置好筛选（分类：热门 / 高分 / 正在热映 / 华语 / 欧美 / 日韩 / 动画 / 纪录，以及年度、类型、地区、评分、排序、热度降序），点「加入自动转存」即生成一条规则；也可在「系统设置 → 自动计划转存」里新建 / 编辑 / 启停 / 删除规则。
+- 后台按扫描间隔（默认 600 秒）执行：**扫描阶段**先取回所有启用规则（豆瓣与 TMDB）的发现列表并去重合并（同一部片两边都出现只查一次聚影，元数据优先用 TMDB 补全），**执行阶段**严格按合并后的列表顺序逐部访问聚影 → 跳过影视库已有影片（可关，**跳过项不占每规则扫描上限与每轮转存上限，也不访问聚影**）→ 在所有候选中按「优先转存设置」挑出全局最优版本 → 解析链接 → 115 转存或电驴 / 磁力云下载并生成 STRM。查找、取链接或转存任一步失败后都会从失败时刻起重新等满「资源转存间隔」，不会失败后立刻处理下一部。支持「试运行」（只查找并记录命中决策，**不取真实链接、不消耗 Access、不转存**，命中数同样受「每轮最多转存」约束）、「立即执行」与「停止」。
+- **防风控**：每个资源转存之间的间隔以秒为单位自定义（默认 60 秒，1–3600 秒），叠加既有 3 秒查找冷却、5 分钟查找缓存（自动计划与手动查找共用，同一标题 5 分钟内不重复访问聚影）、Access 单飞与 ≥1.2 秒间隔；查找阶段仍为 1 次 search + 1 次 Resources、0 次 Access，Access 只在实际转存 / 云下载时按单条触发；每一步结束后重新计时，失败同样等满间隔。
+- **优先转存设置**：可按分辨率（4K / 1080P / 720P）、最低分辨率、格式（MKV / MP4 / ISO / TS）、盘型（原盘 / REMUX / WEB）、音轨（Atmos / TrueHD / DTS-HD / DTS / DD+ / AC3 / AAC）、链接类型（115 / 磁力 / 电驴 / 云下载）与「同分优先 115 直链」设置偏好；该设置同时作用于详情页资源列表排序与自动计划选源。
+- **电驴链接**：聚影资源列表新增 `ed2k://` 链接展示，可按 ed2k 文件 hash 去重，并直接推送 115 云下载。
+
+### 企业级日志系统
+
+- 统一结构化 JSON 日志：级别（DEBUG / INFO / WARN / ERROR / FATAL）、模块、请求 ID（`X-Request-ID`）、HTTP 方法与路径、状态码、耗时、IP、结构化字段、错误与 panic 堆栈；登录 / 改密 / 配置变更写入 `audit` 审计日志。
+- 敏感字段自动脱敏为 `***`（密码、Cookie、Token、API Key、CSRF、`access_ticket`、密钥等），URL 查询参数中的 `token` / `key` / `secret` / `cookie` / `password` 同样脱敏。
+- 三路输出：控制台、内存 Ring Buffer、`<数据目录>/logs/meta.log`（按大小或跨天轮转为 `.log.gz` 归档，按保留天数与文件数清理），并通过 Hook 写入 SQLite `logs` 表。
+- 桌面与手机 / TV 的「系统设置 → 日志中心」共用 `web/logcenter.js`：统计卡片、筛选分页、搜索、JSONL 导出、手动轮转、清空索引、日志配置（级别 / 保留天数 / 单文件上限 / 最大记录数）与轮转文件下载；对应 API 为 `/api/logs`、`/api/logs/stats`、`/api/logs/config`、`/api/logs/export`、`/api/logs/rotate`。
 
 ### 播放器字幕与在线搜索（桌面 / 手机 / TV 三端）
 
@@ -141,8 +159,9 @@ bash android/build-release.sh
 
 ### SQLite 数据库
 - 使用纯 Go 驱动 `modernc.org/sqlite`，保持 `CGO_ENABLED=0` 静态编译与交叉编译（不依赖 CGO / gcc）。
-- 数据库文件为 `<数据目录>/meta.db`（WAL 模式），表包括 `kv_config`（配置）、`library_items`（影视库与播放进度，含索引列与完整字段 JSON）、`transfer_records`（转存/云下载记录，含状态与网盘路径）、`meta`（版本与迁移标记）。
+- 数据库文件为 `<数据目录>/meta.db`（WAL 模式），表包括 `kv_config`（配置）、`library_items`（影视库与播放进度，含索引列与完整字段 JSON）、`transfer_records`（转存/云下载记录，含状态与网盘路径）、`logs`（结构化日志索引）、`meta`（版本与迁移标记）。
 - 首次升级启动时自动把旧 `<数据目录>/config.json` 导入 SQLite，随后把原文件改名为 `config.json.bak` 备份，后续读写只走 SQLite。
+- 自定义背景图保存在 `<数据目录>/ui/bg-<token>.<ext>`（仅保留最新一张），背景色与背景图令牌记录在 `kv_config` 配置的 `ui.bgColor / ui.bgImage`；通过 `POST/DELETE /api/settings/ui/background` 上传或移除，`GET /api/ui/background?v=<token>` 读取（需登录会话）。
 
 ### 版本号与 Docker 镜像自动升版本
 - 根目录 `VERSION` 是唯一版本源；默认写入 `internal/server/version.go`，构建镜像时通过 `-ldflags "-X meta/internal/server.Version=..."` 注入二进制，前端 `/api/bootstrap`、`/api/about` 与「关于」页展示同一版本号。
@@ -162,15 +181,16 @@ Windows 也可直接双击或运行 `scripts\docker-release.bat`。默认使用�
 
 ```
 main.go                 入口（flag: -addr, -data）
-internal/store          配置、影视库、播放进度与转存记录的 SQLite 持久化（meta.db，自动迁移 config.json）
+internal/store          配置、影视库、播放进度、转存记录与日志的 SQLite 持久化（meta.db，自动迁移 config.json）
+internal/logx           企业级结构化日志核心：分级、脱敏、Ring Buffer、JSONL 轮转与 gzip 归档、保留期
 internal/pan115         115 API：扫码登录、账号、目录、分享转存、云下载（离线下载 offline.go）、M115 加密下载直链
-internal/jying          jying.top 只读接口 + 标题匹配（Levenshtein + 年份 + 类型）
+internal/jying          jying.top 只读接口 + 标题匹配（Levenshtein + 年份 + 类型）+ 资源质量/优先级检测（priority.go）
 internal/tmdb           TMDB 客户端（支持专属 HTTP 代理）
 internal/douban         豆瓣搜索 / 发现 / 移动页详情解析
 internal/media          ffmpeg 探测、内置 ffmpeg/ffprobe 解压、硬件加速识别、编码参数构建、probe、ISO 判断
 internal/media/bundled  Windows 构建内嵌的 ffmpeg.exe / ffprobe.exe（不入库，用 scripts/fetch-ffmpeg.sh 获取）
-internal/server         HTTP 路由、设置、发现、资源查找与懒解析转存（resource.go）、云下载推送与监听（offline.go）、字幕代理与导入（subtitles.go）、播放/转码/ISO 缓存
-web/                    内嵌前端（index.html / style.css / app.js，原生 JS SPA；player-core.js 共用播放内核、subtitles.js 三端字幕模块、device-shared.js 设备端共享功能页、mobile.js 手机版、tv.js TV 版、device.css 设备版样式）
+internal/server         HTTP 路由、设置、发现、资源查找与懒解析转存（resource.go）、云下载推送与监听（offline.go）、字幕代理与导入（subtitles.go）、播放/转码/ISO 缓存、电影多版本合并（versions.go）、资源优先排序（priority.go）、自动计划转存（autoplan.go）、日志 API（logs.go）
+web/                    内嵌前端（index.html / style.css / app.js，原生 JS SPA；player-core.js 共用播放内核、subtitles.js 三端字幕模块、logcenter.js 三端日志中心、autoplan.js 三端自动计划转存、device-shared.js 设备端共享功能页、mobile.js 手机版、tv.js TV 版、device.css 设备版样式）
 android/                Android WebView 壳（手机 AndroidManifest.xml / TV AndroidTvManifest.xml、MainActivity.java、build.sh 单包构建、build-release.sh 多 ABI 批量构建）
 scripts/                 辅助脚本（fetch-ffmpeg.sh：下载内置 ffmpeg.exe / ffprobe.exe）
 ```

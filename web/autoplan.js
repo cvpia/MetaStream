@@ -1,0 +1,379 @@
+/* MetaStream 自动计划转存 — 桌面 / 手机 / TV 共用 */
+(() => {
+  'use strict';
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmtTime = (v) => {
+    if (!v) return '—';
+    const d = new Date(v);
+    if (isNaN(d.getTime())) return String(v);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+  const catLabelOf = (meta, source, type, key) => {
+    const list = (source === 'douban' ? (meta && meta.douban && meta.douban[type]) : (meta && meta.tmdb && meta.tmdb[type])) || [];
+    const hit = list.find((x) => x.key === key);
+    return hit ? hit.label : (key || '全部');
+  };
+  const optLabelOf = (opts, key) => {
+    if (!key) return '不限';
+    const hit = (opts || []).find((x) => String(x.key) === String(key));
+    return hit ? hit.label : key;
+  };
+  const ruleDesc = (r, meta) => {
+    const bits = [
+      r.source === 'douban' ? '豆瓣' : 'TMDB',
+      r.mediaType === 'tv' ? '剧集' : '电影',
+      catLabelOf(meta, r.source, r.mediaType, r.category),
+    ];
+    if (r.year) bits.push(r.year + ' 年');
+    if (r.genre) bits.push('类型 ' + optLabelOf(meta.genres && meta.genres[r.mediaType], r.genre));
+    if (r.region) bits.push('地区 ' + optLabelOf(meta.regions, r.region));
+    if (r.rating) bits.push(optLabelOf(meta.ratings, r.rating));
+    if (r.sort) bits.push(optLabelOf(meta.sorts && meta.sorts[r.mediaType], r.sort));
+    return bits.join(' · ');
+  };
+  const ACTION_LABEL = { transferred: '已转存', skipped: '跳过', failed: '失败', dryRun: '试运行' };
+  const ACTION_COLOR = { transferred: '#00c8a0', skipped: '#8b98a9', failed: '#ff6b6b', dryRun: '#f5b800' };
+
+  function html(compact) {
+    const pad = compact ? '10px' : '16px';
+    return `<div class="ms-ap" style="display:flex;flex-direction:column;gap:12px;font-size:${compact ? '12.5px' : '13px'}">
+      <div id="apStatus" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px"></div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:${pad};background:var(--panel-2);border:1px solid var(--border);border-radius:12px">
+        <label style="display:flex;gap:6px;align-items:center;font-weight:700"><input type="checkbox" id="apEnabled"> 启用自动计划转存</label>
+        <span class="spacer" style="flex:1"></span>
+        <button class="btn sm primary" id="apRun">立即执行</button>
+        <button class="btn sm danger" id="apStop">停止</button>
+        <button class="btn sm" id="apRefresh">刷新</button>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">
+        <div style="padding:${pad};background:var(--panel-2);border:1px solid var(--border);border-radius:12px">
+          <div style="font-weight:700;margin-bottom:10px">防风控节奏与执行策略</div>
+          <div id="apBasic"></div>
+          <button class="btn sm primary" id="apSaveBasic" style="margin-top:10px">保存节奏设置</button>
+        </div>
+        <div style="padding:${pad};background:var(--panel-2);border:1px solid var(--border);border-radius:12px">
+          <div style="font-weight:700;margin-bottom:10px">优先转存设置（分辨率 / 格式 / 原盘 / 音轨）</div>
+          <div id="apPriority"></div>
+          <button class="btn sm primary" id="apSavePriority" style="margin-top:10px">保存优先设置</button>
+        </div>
+      </div>
+      <div style="padding:${pad};background:var(--panel-2);border:1px solid var(--border);border-radius:12px">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px">
+          <div style="font-weight:700">自动转存规则</div>
+          <button class="btn sm" id="apToggleNew">+ 新建规则</button>
+        </div>
+        <div id="apNewRule" style="display:none;padding:12px;margin-bottom:12px;background:var(--panel);border:1px solid var(--border);border-radius:10px"></div>
+        <div id="apRules" style="display:flex;flex-direction:column;gap:6px"></div>
+      </div>
+      <div style="padding:${pad};background:var(--panel-2);border:1px solid var(--border);border-radius:12px">
+        <div style="font-weight:700;margin-bottom:10px">最近执行记录</div>
+        <div id="apHistory" style="display:flex;flex-direction:column;gap:4px;max-height:${compact ? '280px' : '360px'};overflow:auto"></div>
+      </div>
+    </div>`;
+  }
+
+  // Build a rule payload from the active Discover filter state, then POST it.
+  async function addFromDiscover(api, toast, D, meta) {
+    const rule = {
+      source: D.source || 'tmdb',
+      mediaType: D.type || 'movie',
+      category: D.category || 'all',
+      year: D.source === 'tmdb' ? (D.year || '') : '',
+      genre: D.source === 'tmdb' ? (D.genre || '') : '',
+      region: D.source === 'tmdb' ? (D.region || '') : '',
+      rating: D.source === 'tmdb' ? (D.rating || '') : '',
+      sort: D.source === 'tmdb' ? (D.sort || 'popularity.desc') : '',
+      maxItems: 5,
+      enabled: true,
+    };
+    rule.name = [rule.source === 'douban' ? '豆瓣' : 'TMDB', rule.mediaType === 'tv' ? '剧集' : '电影',
+      catLabelOf(meta, rule.source, rule.mediaType, rule.category), rule.year, rule.rating ? rule.rating + '分以上' : '']
+      .filter(Boolean).join(' / ');
+    try {
+      const res = await api('/api/autoplan/rules', { method: 'POST', body: rule });
+      toast && toast(res && res.replaced ? '筛选规则已更新' : '已加入自动转存计划：' + rule.name, 'ok');
+      return res;
+    } catch (e) {
+      toast && toast(e.message || '加入自动转存失败', 'err');
+      throw e;
+    }
+  }
+
+  function mount(root, api, toast, meta) {
+    if (!root) return () => {};
+    const M = meta || {};
+    const $ = (s) => root.querySelector(s);
+    let alive = true, timer = null;
+    let cfg = null;
+    let basicDirty = false, prioDirty = false;
+    let lastBasicSig = '', lastPrioSig = '';
+    const basicSig = (c) => JSON.stringify([c.intervalSec, c.scanIntervalSec, c.maxPerRun, !!c.onlyMissing, !!c.dryRun]);
+    const prioSig = (p) => JSON.stringify([!!p.enabled, p.resolution, p.minResolution, p.format, p.disc, p.audio, p.kind, !!p.prefer115]);
+
+    const pairs = (rows) => (rows || []).map((x) => Array.isArray(x) ? x : [x.key, x.label]);
+    const opts = (rows, val) => pairs(rows).map(([k, l]) => `<option value="${esc(k)}"${String(k) === String(val ?? '') ? ' selected' : ''}>${esc(l)}</option>`).join('');
+    const sel = (id, label, rows, val) => `<div style="display:flex;flex-direction:column;gap:4px"><label style="color:var(--muted);font-size:11.5px">${label}</label><select class="select" id="${id}">${opts(rows, val)}</select></div>`;
+    const num = (id, label, val, min, max) => `<div style="display:flex;flex-direction:column;gap:4px"><label style="color:var(--muted);font-size:11.5px">${label}</label><input class="input" id="${id}" type="number" min="${min}" max="${max}" value="${esc(val)}"></div>`;
+
+    const RES = [['any', '不限分辨率'], ['2160p', '4K / 2160P'], ['1080p', '1080P'], ['720p', '720P']];
+    const FMT = [['any', '不限格式'], ['mkv', 'MKV'], ['mp4', 'MP4'], ['iso', 'ISO 原盘镜像'], ['ts', 'TS']];
+    const DISC = [['any', '不限盘型'], ['原盘', '原盘 / ISO'], ['remux', 'REMUX'], ['web', 'WEB']];
+    const AUDIO = [['any', '不限音轨'], ['atmos', '杜比全景声 Atmos'], ['truehd', 'TrueHD'], ['dts-hd', 'DTS-HD MA'], ['dts', 'DTS'], ['dd+', 'DD+ / EAC3'], ['ac3', 'AC3'], ['aac', 'AAC']];
+    const KIND = [['any', '不限链接'], ['115', '115 直链'], ['magnet', '磁力'], ['ed2k', '电驴 ed2k'], ['cloud', '115 云下载']];
+
+    function renderBasic(c) {
+      $('#apBasic').innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
+        ${num('apInterval', '资源转存间隔（秒）', c.intervalSec, 1, 3600)}
+        ${num('apScanInterval', '扫描间隔（秒）', c.scanIntervalSec, 30, 86400)}
+        ${num('apMaxPerRun', '每轮最多转存', c.maxPerRun, 1, 50)}
+      </div>
+      <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apOnlyMissing" ${c.onlyMissing ? 'checked' : ''}> 跳过影视库已有影片</label>
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apDryRun" ${c.dryRun ? 'checked' : ''}> 试运行（不取链接、不转存）</label>
+      </div>
+      <div style="color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.7">间隔作用于相邻两次聚影资源访问之间：扫描时先同时取回豆瓣与 TMDB 的发现列表并去重合并，影视库已有的影片在扫描阶段就直接过滤，不进入候选队列、不占每规则扫描上限和每轮转存上限、也不会访问聚影；其余影片按列表顺序逐部访问聚影（每部 1 次 search + 1 次 resources，不取 Access）。查找、取链接或转存任一步失败后都会从失败时刻起重新等满间隔再处理下一部。Access 只在实际转存 / 云下载时按单条触发；试运行同样只查找、不取 Access。</div>`;
+    }
+
+    function renderPriority(p) {
+      $('#apPriority').innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
+        ${sel('apPrioRes', '优先分辨率', RES, p.resolution)}
+        ${sel('apPrioMinRes', '最低分辨率', RES, p.minResolution)}
+        ${sel('apPrioFmt', '优先格式', FMT, p.format)}
+        ${sel('apPrioDisc', '优先盘型', DISC, p.disc)}
+        ${sel('apPrioAudio', '优先音轨', AUDIO, p.audio)}
+        ${sel('apPrioKind', '优先链接类型', KIND, p.kind)}
+      </div>
+      <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apPrioEnabled" ${p.enabled ? 'checked' : ''}> 启用资源优先策略</label>
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apPrio115" ${p.prefer115 ? 'checked' : ''}> 同分时优先 115 直链</label>
+      </div>`;
+    }
+
+    let editingIndex = -1;
+
+    function renderRuleForm(rule) {
+      const r = rule || null;
+      const cats = (M.tmdb && M.tmdb.movie) || [];
+      const catsTV = (M.tmdb && M.tmdb.tv) || [];
+      const form = $('#apNewRule');
+      const src = r ? (r.source || 'tmdb') : 'tmdb';
+      const typ = r ? (r.mediaType || 'movie') : 'movie';
+      const cl = typ === 'tv' ? catsTV : cats;
+      form.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
+        ${sel('apNSource', '数据来源', [['tmdb', 'TMDB'], ['douban', '豆瓣']], src)}
+        ${sel('apNType', '媒体类型', [['movie', '电影'], ['tv', '电视剧']], typ)}
+        ${sel('apNCat', '分类', cl.map((x) => [x.key, x.label]), r ? r.category : 'all')}
+        ${sel('apNYear', '年度', M.years || [['', '全部年度']], r ? r.year : '')}
+        ${sel('apNGenre', '类型', [['', '全部类型']].concat((M.genres && M.genres[typ]) || []), r ? r.genre : '')}
+        ${sel('apNRegion', '地区', M.regions || [['', '全部地区']], r ? r.region : '')}
+        ${sel('apNRating', '评分', M.ratings || [['', '不限评分']], r ? r.rating : '')}
+        ${sel('apNSort', '排序', (M.sorts && M.sorts[typ]) || [['popularity.desc', '热度降序']], r ? r.sort : 'popularity.desc')}
+        ${sel('apNKind', '链接类型', KIND, r ? r.kind : 'any')}
+        ${num('apNMax', '每规则最多扫描', r ? (r.maxItems || 5) : 5, 1, 30)}
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
+        <input class="input" id="apNName" style="flex:1;min-width:140px" placeholder="规则名称（留空自动生成）" value="${esc(r ? (r.name || '') : '')}">
+        <button class="btn sm primary" id="apNCreate">${r ? '保存修改' : '添加规则'}</button>
+        <button class="btn sm" id="apNCancel">取消</button>
+      </div>`;
+      const syncType = (preset) => {
+        const t = $('#apNType').value;
+        const c = $('#apNCat'), g = $('#apNGenre'), s = $('#apNSort');
+        const p = preset || {};
+        c.innerHTML = opts(t === 'tv' ? catsTV : cats, p.category || '');
+        g.innerHTML = opts([['', '全部类型']].concat((M.genres && M.genres[t]) || []), p.genre || '');
+        s.innerHTML = opts((M.sorts && M.sorts[t]) || [['popularity.desc', '热度降序']], p.sort || 'popularity.desc');
+      };
+      $('#apNType').onchange = () => syncType(null);
+      $('#apNCancel').onclick = () => { form.style.display = 'none'; editingIndex = -1; };
+      $('#apNCreate').onclick = async () => {
+        const rule = {
+          name: $('#apNName').value.trim(),
+          enabled: true,
+          source: $('#apNSource').value,
+          mediaType: $('#apNType').value,
+          category: $('#apNCat').value || 'all',
+          year: $('#apNYear').value,
+          genre: $('#apNGenre').value,
+          region: $('#apNRegion').value,
+          rating: $('#apNRating').value,
+          sort: $('#apNSort').value,
+          kind: $('#apNKind').value,
+          maxItems: Number($('#apNMax').value) || 5,
+        };
+        const editing = editingIndex >= 0 && cfg && (cfg.rules || [])[editingIndex];
+        try {
+          if (editing) {
+            const old = cfg.rules[editingIndex];
+            rule.enabled = old.enabled !== false;
+            rule.id = old.id || '';
+            const next = cfg.rules.slice();
+            next[editingIndex] = rule;
+            await api('/api/autoplan', { method: 'POST', body: { rules: next } });
+            toast && toast('规则已更新', 'ok');
+          } else {
+            await api('/api/autoplan/rules', { method: 'POST', body: rule });
+            toast && toast('规则已添加', 'ok');
+          }
+          editingIndex = -1;
+          form.style.display = 'none';
+          await load(false);
+          renderRules(cfg);
+        } catch (e) { toast && toast(e.message || (editing ? '保存规则失败' : '添加规则失败'), 'err'); }
+      };
+    }
+
+    function renderRules(c) {
+      const rules = c.rules || [];
+      $('#apRules').innerHTML = rules.length ? rules.map((r, i) => `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 10px;border:1px solid var(--border);border-radius:9px">
+        <input type="checkbox" class="apREna" data-i="${i}" ${r.enabled ? 'checked' : ''} title="启用规则">
+        <div style="flex:1;min-width:180px">
+          <div style="font-weight:700">${esc(r.name || ruleDesc(r, M))}</div>
+          <div style="color:var(--muted);font-size:11.5px">${esc(ruleDesc(r, M))} · 扫描 ${r.maxItems || 5} 条${r.kind && r.kind !== 'any' ? ' · 仅 ' + esc(r.kind) : ''}</div>
+        </div>
+        <button class="btn sm" data-edit="${i}">编辑</button>
+        <button class="btn sm danger" data-del="${i}">删除</button>
+      </div>`).join('') : '<div style="color:var(--muted);padding:12px 0">还没有规则。可在发现页设置筛选后点「加入自动转存」，或点上方「新建规则」。</div>';
+      $('#apRules').querySelectorAll('[data-edit]').forEach((el) => {
+        el.onclick = () => {
+          const i = Number(el.dataset.edit);
+          const r = (cfg.rules || [])[i];
+          if (!r) return;
+          editingIndex = i;
+          renderRuleForm(r);
+          const form = $('#apNewRule');
+          form.style.display = 'block';
+          if (form.scrollIntoView) form.scrollIntoView({ block: 'nearest' });
+        };
+      });
+      $('#apRules').querySelectorAll('.apREna').forEach((el) => {
+        el.onchange = async () => {
+          const next = (cfg.rules || []).slice();
+          next[Number(el.dataset.i)].enabled = el.checked;
+          try { await api('/api/autoplan', { method: 'POST', body: { rules: next } }); await load(false); renderRules(cfg); }
+          catch (e) { toast && toast(e.message || '保存失败', 'err'); }
+        };
+      });
+      $('#apRules').querySelectorAll('[data-del]').forEach((el) => {
+        el.onclick = async () => {
+          const next = (cfg.rules || []).slice();
+          next.splice(Number(el.dataset.del), 1);
+          try { await api('/api/autoplan', { method: 'POST', body: { rules: next } }); toast && toast('规则已删除', 'ok'); await load(false); renderRules(cfg); }
+          catch (e) { toast && toast(e.message || '删除失败', 'err'); }
+        };
+      });
+    }
+
+    function renderStatus(st) {
+      const cell = (k, v, color) => `<div style="padding:10px 12px;background:var(--panel-2);border:1px solid var(--border);border-radius:10px"><div style="color:var(--muted);font-size:11px">${esc(k)}</div><div style="font-size:16px;font-weight:700;margin-top:2px;${color ? 'color:' + color : ''}">${esc(v)}</div></div>`;
+      $('#apStatus').innerHTML = [
+        cell('运行状态', st.running ? '执行中' : '空闲', st.running ? '#00c8a0' : ''),
+        cell('上次执行', fmtTime(st.lastRunAt)),
+        cell('下次扫描', st.nextRunAt ? fmtTime(st.nextRunAt) : '随启用生效'),
+        cell('本轮结果', st.lastResult || '尚未执行'),
+        cell('本轮计数', `扫描 ${st.scanned || 0} · 转存 ${st.transferred || 0} · 跳过 ${st.skipped || 0} · 失败 ${st.failed || 0}`),
+      ].join('');
+      const hist = st.history || [];
+      $('#apHistory').innerHTML = hist.length ? hist.map((h) => {
+        const color = ACTION_COLOR[h.action] || 'var(--muted)';
+        return `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border)">
+          <span style="color:var(--muted);font-family:monospace;font-size:11px">${esc(fmtTime(h.at))}</span>
+          <span style="color:${color};font-weight:700;min-width:52px">${esc(ACTION_LABEL[h.action] || h.action)}</span>
+          <span style="flex:1;min-width:110px">${esc(h.title || h.ruleName || '—')}</span>
+          ${h.priority ? `<span style="color:var(--muted);font-size:11px">${esc(h.priority)}</span>` : ''}
+          ${h.reason ? `<span style="color:var(--muted);font-size:11px">${esc(h.reason)}</span>` : ''}
+        </div>`;
+      }).join('') : '<div style="color:var(--muted)">暂无执行记录</div>';
+    }
+
+    // Track unsaved edits so background polling never wipes a form the user
+    // is still filling in (basic + priority selects).
+    const markDirty = (e) => {
+      if (e.target.closest && e.target.closest('#apBasic')) basicDirty = true;
+      if (e.target.closest && e.target.closest('#apPriority')) prioDirty = true;
+    };
+    root.addEventListener('change', markDirty);
+    root.addEventListener('input', markDirty);
+
+    async function load(full) {
+      if (!alive || !root.isConnected) return;
+      try {
+        const data = await api('/api/autoplan');
+        if (!alive || !data) return;
+        cfg = data.config || {};
+        $('#apEnabled').checked = !!cfg.enabled;
+        if (full) {
+          basicDirty = false;
+          prioDirty = false;
+          lastBasicSig = basicSig(cfg);
+          lastPrioSig = prioSig(cfg.priority || {});
+          renderBasic(cfg);
+          renderPriority(cfg.priority || {});
+          renderRules(cfg);
+        } else {
+          if (!basicDirty && basicSig(cfg) !== lastBasicSig) {
+            lastBasicSig = basicSig(cfg);
+            renderBasic(cfg);
+          }
+          if (!prioDirty && prioSig(cfg.priority || {}) !== lastPrioSig) {
+            lastPrioSig = prioSig(cfg.priority || {});
+            renderPriority(cfg.priority || {});
+          }
+        }
+        renderStatus(data.status || {});
+      } catch (e) { toast && toast(e.message || '加载自动计划失败', 'err'); }
+    }
+
+    $('#apEnabled').onchange = async () => {
+      try { await api('/api/autoplan', { method: 'POST', body: { enabled: $('#apEnabled').checked } }); toast && toast('自动计划已' + ($('#apEnabled').checked ? '启用' : '暂停'), 'ok'); await load(false); }
+      catch (e) { toast && toast(e.message || '保存失败', 'err'); }
+    };
+    $('#apSaveBasic').onclick = async () => {
+      const body = {
+        intervalSec: Number($('#apInterval').value) || 60,
+        scanIntervalSec: Number($('#apScanInterval').value) || 600,
+        maxPerRun: Number($('#apMaxPerRun').value) || 3,
+        onlyMissing: $('#apOnlyMissing').checked,
+        dryRun: $('#apDryRun').checked,
+      };
+      try { await api('/api/autoplan', { method: 'POST', body }); toast && toast('节奏设置已保存', 'ok'); await load(true); }
+      catch (e) { toast && toast(e.message || '保存失败', 'err'); }
+    };
+    $('#apSavePriority').onclick = async () => {
+      const body = { priority: {
+        enabled: $('#apPrioEnabled').checked,
+        resolution: $('#apPrioRes').value,
+        minResolution: $('#apPrioMinRes').value,
+        format: $('#apPrioFmt').value,
+        disc: $('#apPrioDisc').value,
+        audio: $('#apPrioAudio').value,
+        kind: $('#apPrioKind').value,
+        prefer115: $('#apPrio115').checked,
+      } };
+      try { await api('/api/autoplan', { method: 'POST', body }); toast && toast('优先转存设置已保存', 'ok'); await load(true); }
+      catch (e) { toast && toast(e.message || '保存失败', 'err'); }
+    };
+    $('#apRun').onclick = async () => {
+      try { const r = await api('/api/autoplan/run', { method: 'POST', body: {} }); toast && toast(r.message || '已开始执行', 'ok'); await load(false); }
+      catch (e) { toast && toast(e.message || '启动失败', 'err'); }
+    };
+    $('#apStop').onclick = async () => {
+      try { await api('/api/autoplan/stop', { method: 'POST', body: {} }); toast && toast('已发送停止指令', 'ok'); await load(false); }
+      catch (e) { toast && toast(e.message || '停止失败', 'err'); }
+    };
+    $('#apRefresh').onclick = () => load(true);
+    $('#apToggleNew').onclick = () => {
+      const form = $('#apNewRule');
+      if (form.style.display === 'none') { editingIndex = -1; renderRuleForm(); form.style.display = 'block'; }
+      else if (editingIndex >= 0) { editingIndex = -1; renderRuleForm(); }
+      else { form.style.display = 'none'; }
+    };
+
+    timer = setInterval(() => { if (alive && root.isConnected && !document.hidden) load(false); }, 5000);
+    load(true);
+    return () => { alive = false; if (timer) clearInterval(timer); };
+  }
+
+  window.MSAutoPlan = { html, mount, addFromDiscover };
+})();

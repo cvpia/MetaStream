@@ -27,8 +27,10 @@ type Auth struct {
 
 // UI holds appearance preferences.
 type UI struct {
-	Theme  string `json:"theme"`  // dark | light | system
-	Accent string `json:"accent"` // #rrggbb
+	Theme   string `json:"theme"`             // dark | light | system
+	Accent  string `json:"accent"`            // #rrggbb
+	BgColor string `json:"bgColor"` // #rrggbb custom page background (empty = theme default)
+	BgImage string `json:"bgImage"` // token of uploaded background image; non-empty enables liquid glass skin
 }
 
 // TMDB holds TMDB API + proxy configuration. All TMDB traffic goes through Proxy.
@@ -117,6 +119,48 @@ type Play struct {
 	HWCache        *HWCache `json:"hwCache,omitempty"`
 }
 
+// AutoPriority defines resource preference rules used by both the auto-plan
+// scheduler and the resource drawer's "优先" badge.
+type AutoPriority struct {
+	Enabled       bool   `json:"enabled"`
+	Resolution    string `json:"resolution"`    // any | 2160p | 1080p | 720p
+	MinResolution string `json:"minResolution"` // any | 2160p | 1080p | 720p
+	Format        string `json:"format"`        // any | mkv | mp4 | iso | ts
+	Disc          string `json:"disc"`          // any | 原盘 | remux | web
+	Audio         string `json:"audio"`         // any | atmos | truehd | dts-hd | dts | dd+ | ac3 | aac
+	Kind          string `json:"kind"`          // any | 115 | magnet | ed2k | cloud
+	Prefer115     bool   `json:"prefer115"`
+}
+
+// AutoPlanRule is one discovery-filter rule for automatic transfers.
+type AutoPlanRule struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Enabled   bool   `json:"enabled"`
+	Source    string `json:"source"`    // tmdb | douban
+	MediaType string `json:"mediaType"` // movie | tv
+	Category  string `json:"category"`  // 热门/高分/正在热映/华语/欧美/日韩/动画/纪录/...
+	Year      string `json:"year"`
+	Genre     string `json:"genre"`
+	Region    string `json:"region"`
+	Rating    string `json:"rating"`
+	Sort      string `json:"sort"` // popularity.desc 热度降序 等
+	MaxItems  int    `json:"maxItems"`
+	Kind      string `json:"kind"` // any | 115 | magnet | ed2k | cloud
+}
+
+// AutoPlan holds the scheduler settings discovered from the Discover page.
+type AutoPlan struct {
+	Enabled         bool          `json:"enabled"`
+	IntervalSec     int           `json:"intervalSec"`     // seconds between two resource transfers
+	ScanIntervalSec int           `json:"scanIntervalSec"` // seconds between two discovery scans
+	MaxPerRun       int           `json:"maxPerRun"`       // max transfers per scan round
+	OnlyMissing     bool          `json:"onlyMissing"`     // skip titles already in library
+	DryRun          bool          `json:"dryRun"`          // log decisions without transferring
+	Rules           []AutoPlanRule `json:"rules"`
+	Priority        AutoPriority  `json:"priority"`
+}
+
 // Config is the persisted application configuration.
 type Config struct {
 	Listen   string `json:"listen"`
@@ -130,6 +174,7 @@ type Config struct {
 	MountCID string `json:"mountCid,omitempty"`
 	// CategoryMode: "moviepilot" (default, <Mount>/<一级>/<二级>/<片名>) or "flat".
 	CategoryMode string `json:"categoryMode,omitempty"`
+	AutoPlan     AutoPlan `json:"autoPlan,omitempty"`
 }
 
 // LibItem is a transferred video file available for playback.
@@ -199,6 +244,13 @@ func defaultConfig() Config {
 		},
 		Mount:        "MetaStream",
 		CategoryMode: "moviepilot",
+		AutoPlan: AutoPlan{
+			IntervalSec: 60, ScanIntervalSec: 600, MaxPerRun: 3, OnlyMissing: true,
+			Priority: AutoPriority{
+				Enabled: true, Resolution: "2160p", MinResolution: "any",
+				Format: "any", Disc: "any", Audio: "any", Kind: "any", Prefer115: true,
+			},
+		},
 	}
 }
 
@@ -260,6 +312,21 @@ func (s *Store) fillDefaults() {
 	}
 	if c.CategoryMode == "" {
 		c.CategoryMode = d.CategoryMode
+	}
+	if c.AutoPlan.IntervalSec <= 0 {
+		c.AutoPlan.IntervalSec = d.AutoPlan.IntervalSec
+	}
+	if c.AutoPlan.ScanIntervalSec <= 0 {
+		c.AutoPlan.ScanIntervalSec = d.AutoPlan.ScanIntervalSec
+	}
+	if c.AutoPlan.MaxPerRun <= 0 {
+		c.AutoPlan.MaxPerRun = d.AutoPlan.MaxPerRun
+	}
+	if c.AutoPlan.Rules == nil {
+		c.AutoPlan.Rules = []AutoPlanRule{}
+	}
+	if c.AutoPlan.Priority == (AutoPriority{}) && d.AutoPlan.Priority != (AutoPriority{}) {
+		c.AutoPlan.Priority = d.AutoPlan.Priority
 	}
 	if s.data.Library == nil {
 		s.data.Library = []LibItem{}

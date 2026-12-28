@@ -90,6 +90,16 @@ type basicResp struct {
 	Error   string   `json:"error"`
 }
 
+// CodeError is an API-level failure returned by 115 with its numeric errno.
+type CodeError struct {
+	Code int64
+	Msg  string
+}
+
+func (e *CodeError) Error() string {
+	return fmt.Sprintf("115: %s (code=%d)", e.Msg, e.Code)
+}
+
 func (r *basicResp) err() error {
 	if bool(r.State) {
 		return nil
@@ -114,7 +124,7 @@ func (r *basicResp) err() error {
 	if msg == "" {
 		msg = "请求失败"
 	}
-	return fmt.Errorf("115: %s (code=%d)", msg, code)
+	return &CodeError{Code: code, Msg: msg}
 }
 
 // Client is a minimal 115 pan client.
@@ -993,22 +1003,82 @@ func (c *Client) ShareReceive(ctx context.Context, shareCode, receiveCode string
 	return nil
 }
 
+// deleteRetryBase is the delay before retrying a busy/failed delete batch.
+// It is a variable so tests can shorten it.
+var deleteRetryBase = 1200 * time.Millisecond
+
 // DeleteFiles moves the given file IDs to 115's recycle bin.
 func (c *Client) DeleteFiles(ctx context.Context, parentCID string, fileIDs []string) error {
-	if len(fileIDs) == 0 {
+	return c.deleteFilesAt(ctx, "https://webapi.115.com/rb/delete", parentCID, fileIDs)
+}
+
+// deleteFilesAt implements recycle-bin deletion against a configurable
+// endpoint.
+//
+// 115 expects repeated fid[] fields: repeated plain "fid" only deletes the
+// last id, and a comma-joined fid is rejected with errno 231011. Delete,
+// restore and purge are mutually exclusive on 115, so requests sent right
+// after another operation fail with busy errnos (990005/990009/990019/590075);
+// those are retried with a growing delay. Already-deleted ids (231011) are
+// treated as success so local records can still be cleaned up.
+func (c *Client) deleteFilesAt(ctx context.Context, apiURL, parentCID string, fileIDs []string) error {
+	if strings.TrimSpace(parentCID) == "" {
+		parentCID = "0"
+	}
+	seen := map[string]bool{}
+	ids := make([]string, 0, len(fileIDs))
+	for _, fid := range fileIDs {
+		fid = strings.TrimSpace(fid)
+		if fid == "" || fid == "0" || seen[fid] {
+			continue
+		}
+		seen[fid] = true
+		ids = append(ids, fid)
+	}
+	if len(ids) == 0 {
 		return nil
 	}
-	for start := 0; start < len(fileIDs); start += 50 {
-		end := start + 50
-		if end > len(fileIDs) {
-			end = len(fileIDs)
+	const batchSize = 100
+	for start := 0; start < len(ids); start += batchSize {
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := c.deleteBatchWithRetry(ctx, apiURL, parentCID, ids[start:end]); err != nil {
+			return err
+		}
+		if end < len(ids) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(deleteRetryBase):
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Client) deleteBatchWithRetry(ctx context.Context, apiURL, parentCID string, ids []string) error {
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			wait := deleteRetryBase * time.Duration(attempt)
+			if wait > 4*time.Second {
+				wait = 4 * time.Second
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
 		}
 		form := url.Values{}
 		form.Set("pid", parentCID)
-		for _, fid := range fileIDs[start:end] {
-			form.Add("fid", fid)
+		for _, fid := range ids {
+			form.Add("fid[]", fid)
 		}
-		body, err := c.do(ctx, http.MethodPost, "https://webapi.115.com/rb/delete", nil, form, map[string]string{
+		body, err := c.do(ctx, http.MethodPost, apiURL, nil, form, map[string]string{
 			"Referer":          "https://115.com/",
 			"Origin":           "https://115.com",
 			"X-Requested-With": "XMLHttpRequest",
@@ -1020,11 +1090,31 @@ func (c *Client) DeleteFiles(ctx context.Context, parentCID string, fileIDs []st
 		if err := json.Unmarshal(body, &r); err != nil {
 			return fmt.Errorf("删除响应解析失败: %w", err)
 		}
-		if err := r.err(); err != nil {
-			return err
+		err = r.err()
+		if err == nil {
+			return nil
 		}
+		var ce *CodeError
+		if errors.As(err, &ce) {
+			if ce.Code == 231011 {
+				return nil
+			}
+			if isBusyErrno(ce.Code) {
+				lastErr = err
+				continue
+			}
+		}
+		return err
 	}
-	return nil
+	return lastErr
+}
+
+func isBusyErrno(code int64) bool {
+	switch code {
+	case 990005, 990009, 990019, 590075:
+		return true
+	}
+	return false
 }
 
 // ---------- Download ----------

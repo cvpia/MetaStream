@@ -904,3 +904,196 @@ video::cue {
 .msub-tv .msub-result .r1 { font-size: 1em; }
 .msub-tv .msub-result .r2 { font-size: .8em; }
 .keycard { display: flex; flex-direction: column; gap: 8px; }
+
+/* ============================================================
+   自定义页面背景色 & 液态玻璃主题（上传背景图时全站启用）
+   ============================================================ */
+html[data-bg="custom"] body {
+  background-image: radial-gradient(1100px 520px at 18% -10%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 68%);
+}
+
+html[data-skin="glass"] {
+  --bg: #07090e;
+  --panel: rgba(20, 26, 38, .20);
+  --panel-2: rgba(255, 255, 255, .12);
+  --panel-3: rgba(255, 255, 255, .18);
+  --border: rgba(255, 255, 255, .20);
+  --border-strong: rgba(255, 255, 255, .38);
+  --text: #f7f9fd;
+  --text-2: #dbe3f0;
+  --muted: #b6c0d2;
+  --topbar-bg: rgba(10, 13, 20, .18);
+  --shadow: 0 26px 70px rgba(0, 0, 0, .40);
+  --shadow-sm: 0 12px 32px rgba(0, 0, 0, .22);
+  --poster-bg: rgba(255, 255, 255, .10);
+  --input-bg: rgba(255, 255, 255, .10);
+  --glass-blur: blur(10px) saturate(190%) brightness(1.06);
+  --glass-edge: inset 0 1px 0 rgba(255, 255, 255, .46), inset 0 -1px 0 rgba(255, 255, 255, .10), inset 0 0 0 1px rgba(255, 255, 255, .08);
+  --glass-glow: 0 18px 46px rgba(0, 0, 0, .24), 0 2px 10px rgba(0, 0, 0, .12);
+  --glass-sheen: linear-gradient(155deg, rgba(255, 255, 255, .24) 0%, rgba(255, 255, 255, .07) 26%, rgba(255, 255, 255, 0) 48%, rgba(255, 255, 255, .06) 100%);
+}
+html[data-skin="glass"][data-theme="light"] {
+  --bg: #e6ebf4;
+  --panel: rgba(255, 255, 255, .30);
+  --panel-2: rgba(255, 255, 255, .42);
+  --panel-3: rgba(255, 255, 255, .56);
+  --border: rgba(255, 255, 255, .55);
+  --border-strong: rgba(255, 255, 255, .88);
+  --text: #0e1726;
+  --text-2: #2a3a52;
+  --muted: #47566f;
+  --topbar-bg: rgba(255, 255, 255, .30);
+  --shadow: 0 24px 60px rgba(15, 30, 55, .16);
+  --shadow-sm: 0 10px 28px rgba(15, 30, 55, .10);
+  --poster-bg: rgba(255, 255, 255, .42);
+  --input-bg: rgba(255, 255, 255, .48);
+  --glass-edge: inset 0 1px 0 rgba(255, 255, 255, .95), inset 0 -1px 0 rgba(255, 255, 255, .35), inset 0 0 0 1px rgba(255, 255, 255, .42);
+  --glass-glow: 0 18px 46px rgba(15, 30, 55, .12), 0 2px 10px rgba(15, 30, 55, .06);
+  --glass-sheen: linear-gradient(155deg, rgba(255, 255, 255, .55) 0%, rgba(255, 255, 255, .20) 26%, rgba(255, 255, 255, 0) 50%, rgba(255, 255, 255, .16) 100%);
+}
+
+html[data-skin="glass"] body {
+  background-color: var(--bg-user, #07090e);
+  background-image:
+    radial-gradient(1100px 620px at 82% -8%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 66%),
+    linear-gradient(180deg, rgba(5, 8, 14, .05) 0%, rgba(5, 8, 14, .14) 58%, rgba(5, 8, 14, .26) 100%),
+    var(--bg-photo, none);
+  background-size: auto, auto, cover;
+  background-position: center, center, center 32%;
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .30);
+}
+html[data-skin="glass"][data-theme="light"] body {
+  background-image:
+    radial-gradient(1100px 620px at 82% -8%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 66%),
+    linear-gradient(180deg, rgba(250, 252, 255, .10) 0%, rgba(248, 250, 254, .20) 58%, rgba(244, 248, 254, .32) 100%),
+    var(--bg-photo, none);
+  text-shadow: 0 1px 0 rgba(255, 255, 255, .35);
+}
+
+/* 毛玻璃模糊层 */
+html[data-skin="glass"] .sidebar,
+html[data-skin="glass"] .topbar,
+html[data-skin="glass"] .filter-panel,
+html[data-skin="glass"] .pane,
+html[data-skin="glass"] .settings-nav,
+html[data-skin="glass"] .lib-toolbar,
+html[data-skin="glass"] .lib-card,
+html[data-skin="glass"] .drawer,
+html[data-skin="glass"] .cand,
+html[data-skin="glass"] .hero,
+html[data-skin="glass"] .player-playlist,
+html[data-skin="glass"] .toast,
+html[data-skin="glass"] .auth-card,
+html[data-skin="glass"] .ds-card,
+html[data-skin="glass"] .ds-layer.ds-mobile .ds-layer-panel,
+html[data-skin="glass"] .ds-layer.ds-tv .ds-layer-panel,
+html[data-skin="glass"] .mh-head,
+html[data-skin="glass"] .ds-mhead,
+html[data-skin="glass"] .ds-selbar {
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+/* 玻璃高光 + 内描边 */
+html[data-skin="glass"] .sidebar,
+html[data-skin="glass"] .filter-panel,
+html[data-skin="glass"] .pane,
+html[data-skin="glass"] .settings-nav,
+html[data-skin="glass"] .lib-toolbar,
+html[data-skin="glass"] .lib-card,
+html[data-skin="glass"] .drawer,
+html[data-skin="glass"] .cand,
+html[data-skin="glass"] .hero,
+html[data-skin="glass"] .player-playlist,
+html[data-skin="glass"] .toast,
+html[data-skin="glass"] .auth-card,
+html[data-skin="glass"] .ds-card,
+html[data-skin="glass"] .ds-layer.ds-mobile .ds-layer-panel,
+html[data-skin="glass"] .ds-layer.ds-tv .ds-layer-panel {
+  background-image: var(--glass-sheen);
+  box-shadow: var(--glass-glow), var(--glass-edge);
+}
+html[data-skin="glass"] .topbar {
+  background: var(--topbar-bg);
+  border-bottom-color: var(--border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .26);
+}
+html[data-skin="glass"] .sidebar {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .08), rgba(255, 255, 255, .015)), var(--panel);
+  border-right-color: var(--border);
+}
+html[data-skin="glass"] .cand,
+html[data-skin="glass"] .file-row,
+html[data-skin="glass"] .ds-cand {
+  background-color: var(--panel);
+}
+html[data-skin="glass"] .lib-actions { background: transparent; }
+html[data-skin="glass"] .hero::before {
+  background: linear-gradient(90deg, rgba(8, 12, 20, .52) 4%, rgba(8, 12, 20, .22) 46%, rgba(8, 12, 20, .04) 100%), linear-gradient(0deg, rgba(8, 12, 20, .42), transparent 60%);
+}
+html[data-skin="glass"][data-theme="light"] .hero::before {
+  background: linear-gradient(90deg, rgba(255, 255, 255, .74) 4%, rgba(255, 255, 255, .34) 46%, rgba(255, 255, 255, .08) 100%), linear-gradient(0deg, rgba(240, 244, 250, .42), transparent 60%);
+}
+
+/* 输入控件与表单的玻璃质感 */
+html[data-skin="glass"] .input,
+html[data-skin="glass"] .select,
+html[data-skin="glass"] textarea.input,
+html[data-skin="glass"] .searchbox input,
+html[data-skin="glass"] .lib-search input,
+html[data-skin="glass"] .ds-input,
+html[data-skin="glass"] .ds-select {
+  background: var(--input-bg);
+  border-color: var(--border-strong);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+html[data-skin="glass"] .btn,
+html[data-skin="glass"] .lib-btn,
+html[data-skin="glass"] .ds-btn {
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+html[data-bg="custom"] .ds-m,
+html[data-bg="custom"] .ds.ds-tv { background: var(--bg); }
+html[data-skin="glass"] .ds-m,
+html[data-skin="glass"] .ds.ds-tv { background: transparent; }
+html[data-skin="glass"] .ds-layer.ds-tv .ds-layer-panel {
+  background: var(--panel);
+  border-left-color: var(--border-strong);
+}
+html[data-skin="glass"] .ds-preview,
+html[data-skin="glass"] .ds-note,
+html[data-skin="glass"] .ds-acc,
+html[data-skin="glass"] .ds-hwcard,
+html[data-skin="glass"] .ds-encitem,
+html[data-skin="glass"] .ds-segmented,
+html[data-skin="glass"] .ds-lcard-poster {
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+/* 外观设置：背景色与背景图上传 */
+.bg-upload-row { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.bg-preview {
+  width: 178px; height: 102px; flex: none; border-radius: 12px; overflow: hidden;
+  border: 1px dashed var(--border-strong); background-color: var(--panel-2);
+  background-size: cover; background-position: center; display: grid; place-items: center;
+  color: var(--muted); font-size: 12px;
+}
+.bg-preview.has { border-style: solid; box-shadow: var(--shadow-sm); }
+.bg-swatch-default { background: linear-gradient(135deg, #0c0e13 50%, #f1f3f8 50%); }
+
+/* 设备端背景设置 */
+.ds-bg-row { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; margin-top: 8px; }
+.ds-bg-preview {
+  width: 124px; height: 76px; flex: none; border-radius: 12px; overflow: hidden;
+  border: 1px dashed var(--border-strong); background-color: var(--panel-2);
+  background-size: cover; background-position: center; display: grid; place-items: center;
+  color: var(--muted); font-size: 11.5px;
+}
+.ds-bg-preview.has { border-style: solid; box-shadow: var(--shadow-sm); }
+.ds-bg-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1; min-width: 180px; }
+.ds-tv .ds-bg-preview { width: 10em; height: 6.2em; border-radius: .7em; }

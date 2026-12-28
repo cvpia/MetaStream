@@ -293,6 +293,7 @@
         </div>
         <div class="ds-toolsrow">
           <button class="ds-chip accent ${filterCount() ? 'on' : ''}" ${tf} id="dsFilterBtn">${ic('settings')}<span>筛选${filterCount() ? ' · ' + filterCount() : ''}</span></button>
+          <button class="ds-chip" ${tf} id="dsAutoPlanBtn">${ic('download')}<span>加入自动转存</span></button>
           <span class="ds-sum" id="dsSum"></span>
         </div>
         <div class="ds-catrow" id="dsCatRow">${cats().map((c) => `<button class="ds-chip ${D.category === c.key ? 'on' : ''}" ${tf} data-cat="${esc(c.key)}">${esc(c.label)}</button>`).join('')}</div>
@@ -512,6 +513,10 @@
         return;
       }
       if (e.target.closest('#dsFilterBtn')) { openFilter(); return; }
+      if (e.target.closest('#dsAutoPlanBtn')) {
+        if (window.MSAutoPlan) window.MSAutoPlan.addFromDiscover(api, toast, D, meta()).catch(() => {});
+        return;
+      }
       const open = e.target.closest('[data-open]');
       if (open) { dev.go(open.dataset.open); return; }
       if (e.target.closest('#dsMoreBtn')) { load(false); return; }
@@ -703,31 +708,44 @@
     return t.includes('magnet') || t.includes('磁力');
   }
 
+  function isED2KRes(r) {
+    const sl = String(r.share_link || '').trim().toLowerCase();
+    if (sl.startsWith('ed2k://')) return true;
+    const t = String((r.resource_type || '') + ' ' + (r.resource_type_display || '')).toLowerCase();
+    return t.includes('ed2k') || t.includes('电驴') || t.includes('emule');
+  }
+  function resKindOf(r) { return isMagnetRes(r) ? 'magnet' : isED2KRes(r) ? 'ed2k' : '115'; }
+
   function resourceItemHTML(r, c, tf) {
-    const mg = isMagnetRes(r);
+    const kind = resKindOf(r);
+    const cloud = kind !== '115';
     const link = String(r.share_link || '');
     const inlib = !!r.in_library;
-    const inlibNote = r.in_library_note || '该影片已在影视库中，请确认是否需要重复转存';
+    const inlibNote = r.in_library_note || '该影片已在影视库中，多版本会自动合并，可在播放页切换';
     const inlibAttrs = inlib ? `data-inlib="1" data-inlib-note="${esc(inlibNote)}"` : '';
     const metaBits = [];
     if (r.added_at) metaBits.push(`<span>收录 ${esc(fmtDate(r.added_at))}</span>`);
     if (r.added_by) metaBits.push(`<span>by ${esc(r.added_by)}</span>`);
     if (r.extraction_code) metaBits.push(`<span>提取码 ${esc(r.extraction_code)}</span>`);
-    return `<div class="ds-res${inlib ? ' in-library' : ''}" data-kind="${mg ? 'magnet' : '115'}">
+    const p = r.priority;
+    const pBits = p ? [p.resolution, p.disc, p.format, p.audio].filter(Boolean) : [];
+    const kindLabel = kind === 'magnet' ? '磁力链接' : kind === 'ed2k' ? '电驴链接' : '115 网盘';
+    return `<div class="ds-res${inlib ? ' in-library' : ''}" data-kind="${kind}">
       <div class="ds-res-tags">
-        <span class="ds-badge ${mg ? 'warn' : 'accent'}">${mg ? ic('link') : ic('cloud')} ${mg ? '磁力链接' : '115 网盘'}</span>
+        <span class="ds-badge ${cloud ? 'warn' : 'accent'}">${cloud ? ic('link') : ic('cloud')} ${kindLabel}</span>
+        ${pBits.length ? `<span class="ds-badge blue">${ic('chip')} ${esc(pBits.join(' · '))}</span>` : ''}
         ${r.resource_type_display ? `<span class="ds-badge">${esc(r.resource_type_display)}</span>` : ''}
         ${r.file_size ? `<span class="ds-badge">${esc(r.file_size)}</span>` : ''}
         <span class="ds-badge blue">匹配度 ${Math.round(c.score)}</span>
         ${inlib ? `<span class="ds-badge ok">${ic('check')} ${r.in_library_exact ? '已入库' : '本片已入库'}</span>` : ''}
       </div>
-      <div class="ds-res-desc">${esc(r.description || (mg ? '磁力资源' : '115 分享资源'))}</div>
+      <div class="ds-res-desc">${esc(r.description || (kind === 'ed2k' ? '电驴 eD2k 资源，可推送 115 云下载' : cloud ? '磁力资源' : '115 分享资源'))}</div>
       <div class="ds-res-meta">${metaBits.join('')}</div>
       ${inlib ? `<div class="ds-inlib-tip">${ic('check')}<span>${esc(inlibNote)}</span></div>` : ''}
       <div class="ds-res-link" data-ltext="${esc(r.id)}">${esc(link || '链接待解析 · 点击按钮时才向聚影申请')}</div>
       <div class="ds-res-actions">
-        <button class="ds-btn sm ghost" ${tf} data-res-copy="1" data-mag="${mg ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ic('copy')} ${mg ? '复制磁力' : '复制'}</button>
-        ${mg
+        <button class="ds-btn sm ghost" ${tf} data-res-copy="1" data-cloud="${cloud ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ic('copy')} ${kind === 'magnet' ? '复制磁力' : kind === 'ed2k' ? '复制电驴' : '复制'}</button>
+        ${cloud
           ? `<button class="ds-btn sm primary" ${tf} data-offline="1" data-link="${esc(link)}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ic('cloud')} 115云下载</button>`
           : `<button class="ds-btn sm primary" ${tf} data-transfer="1" data-link="${esc(link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ic('play')} 转存并播放</button>`}
       </div>
@@ -738,16 +756,20 @@
     const cands = res.candidates || [];
     const sum115 = cands.reduce((a, c) => a + (c.total115 || 0), 0);
     const sumMag = cands.reduce((a, c) => a + (c.totalMagnet || 0), 0);
+    const sumEd2k = cands.reduce((a, c) => a + (c.totalEd2k || 0), 0);
     let html = `<div class="ds-quota" style="flex-wrap:wrap">
       <span class="ds-badge accent">${ic('cloud')} 命中 ${cands.length} 个条目</span>
       <span class="ds-badge ${sum115 ? 'ok' : ''}">115 分享 ${sum115}</span>
       <span class="ds-badge ${sumMag ? 'warn' : ''}">磁力 ${sumMag}</span>
+      <span class="ds-badge ${sumEd2k ? 'warn' : ''}">电驴 ${sumEd2k}</span>
       <span class="ds-badge">${ic('shield')} ${esc(quotaText(res))}</span>
     </div>
     <div class="ds-quota" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
-      <button class="ds-btn sm primary" ${tf} data-res-filter="all">全部 (${sum115 + sumMag})</button>
+      <button class="ds-btn sm primary" ${tf} data-res-filter="all">全部 (${sum115 + sumMag + sumEd2k})</button>
       <button class="ds-btn sm" ${tf} data-res-filter="115">仅 115 (${sum115})</button>
       <button class="ds-btn sm" ${tf} data-res-filter="magnet">仅磁力 (${sumMag})</button>
+      <button class="ds-btn sm" ${tf} data-res-filter="ed2k">仅电驴 (${sumEd2k})</button>
+      <button class="ds-btn sm" ${tf} data-res-filter="cloud">云下载 (${sumMag + sumEd2k})</button>
       <span class="ds-dim" style="font-size:12px">防风控：查找 0 次取链接，已取链接缓存 30 分钟；先复制再转存不重复取链接</span>
     </div>`;
     html += cands.map((c) => {
@@ -760,7 +782,7 @@
       } else {
         resHtml = `<div class="ds-res-note">该条目下暂无 115 或磁力资源${c.allCount ? `（共 ${c.allCount} 条其他网盘资源，已过滤）` : ''}</div>`;
       }
-      const total = (c.total115 || 0) + (c.totalMagnet || 0);
+      const total = (c.total115 || 0) + (c.totalMagnet || 0) + (c.totalEd2k || 0);
       return `<div class="ds-cand">
         <div class="ds-cand-head">
           ${m.cover ? `<img src="${esc(m.cover)}" class="ds-cand-cover" alt="">` : ''}
@@ -768,7 +790,7 @@
             <div class="ds-cand-t">${esc(m.title)} ${m.release_year ? `<em>(${m.release_year})</em>` : ''}</div>
             <div class="ds-cand-s">聚影 #${m.id} · ${candTypeLabel(m.movie_type)}${m.region ? ' · ' + esc(m.region) : ''} · 匹配度 ${Math.round(c.score)}</div>
           </div>
-          <span class="ds-badge ${total ? 'accent' : ''}">${total ? `${c.total115 || 0} 个115 · ${c.totalMagnet || 0} 磁力` : (c.checked ? '无 115/磁力' : '未查询')}</span>
+          <span class="ds-badge ${total ? 'accent' : ''}">${total ? `${c.total115 || 0} 个115 · ${c.totalMagnet || 0} 磁力 · ${c.totalEd2k || 0} 电驴` : (c.checked ? '无可用资源' : '未查询')}</span>
         </div>
         ${resHtml}
       </div>`;
@@ -778,7 +800,9 @@
 
   function applyDsResFilter(panel, kind) {
     panel.querySelectorAll('.ds-res[data-kind]').forEach((el) => {
-      el.style.display = (kind === 'all' || el.dataset.kind === kind) ? '' : 'none';
+      const k = el.dataset.kind;
+      const ok = kind === 'all' || k === kind || (kind === 'cloud' && (k === 'magnet' || k === 'ed2k'));
+      el.style.display = ok ? '' : 'none';
     });
     panel.querySelectorAll('[data-res-filter]').forEach((b) => {
       const on = b.dataset.resFilter === kind;
@@ -881,7 +905,9 @@
     btn.innerHTML = '推送云下载中…';
     try {
       const body = transferPayload(btn, d);
-      body.magnet = (btn.dataset.link || '').toLowerCase().startsWith('magnet:') ? btn.dataset.link : '';
+      const lk = btn.dataset.link || '';
+      body.magnet = lk.toLowerCase().startsWith('magnet:') ? lk : '';
+      body.link = lk.toLowerCase().startsWith('ed2k://') ? lk : '';
       const res = await api('/api/offline/push', { method: 'POST', body });
       if (res.completed) {
         showTransferResult(res, d, dev, ctx, parentLayer);
@@ -907,7 +933,7 @@
 
   function openResourcePanel(d, dev, ctx) {
     const tf = dev.tf || '';
-    const headHtml = `<div class="ds-sheet-head"><div class="ds-sheet-title"><b>115 与磁力资源 · ${esc(d.title)}</b><span>${esc(d.year || '')} · 同时列出 115 分享与磁力；仅点击复制 / 转存 / 115云下载 时取链接</span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>`;
+    const headHtml = `<div class="ds-sheet-head"><div class="ds-sheet-title"><b>115 / 磁力 / 电驴资源 · ${esc(d.title)}</b><span>${esc(d.year || '')} · 同时列出 115 分享、磁力与电驴链接；仅点击复制 / 转存 / 115云下载 时取链接</span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>`;
     const loadingHtml = `${headHtml}<div class="ds-tbody"><div class="ds-loading"><span class="spinner"></span><div>正在聚影检索 115 与磁力资源…</div><div class="ds-dim">只读取资源列表，不在查找阶段预取真实链接</div></div></div>`;
     const layer = openLayer(dev, {
       variant: 'panel',
@@ -955,7 +981,7 @@
         cp.disabled = true; const old = cp.innerHTML; cp.innerHTML = '获取中…';
         try {
           let link = String(cp.dataset.link || '').trim();
-          if (cp.dataset.mag === '1' && !link.toLowerCase().startsWith('magnet:')) link = '';
+          if (cp.dataset.cloud === '1' && !link.toLowerCase().startsWith('magnet:') && !link.toLowerCase().startsWith('ed2k://')) link = '';
           let used = 0;
           if (!link) {
             const r = await api('/api/resources/link', { method: 'POST', body: { resourceId: parseInt(cp.dataset.rid, 10) || 0 } });
@@ -963,7 +989,7 @@
             link = r.link; used = r.access || 0;
             syncDsResolvedLink(layer.panel, parseInt(cp.dataset.rid, 10) || 0, link, r.extractionCode || '');
           }
-          ctx.copyText(link, (cp.dataset.mag === '1' ? '磁力链接已复制' : '分享链接已复制') + (used > 0 ? '（本次取链接 1 次）' : ''));
+          ctx.copyText(link, (cp.dataset.cloud === '1' ? '云下载链接已复制' : '分享链接已复制') + (used > 0 ? '（本次取链接 1 次）' : ''));
         } catch (err) { toast(err.message || '获取链接失败', 'err', 4500); }
         finally { cp.disabled = false; cp.innerHTML = old; }
         return;
@@ -1050,7 +1076,9 @@
       ['tmdb', 'TMDB 与代理', 'film'],
       ['play', '播放与硬件加速', 'chip'],
       ['dirs', '目录分类', 'folder'],
+      ['autoplan', '自动转存', 'download'],
       ['security', '访问安全', 'shield'],
+      ['logs', '日志中心', 'list'],
       ['about', '关于', 'info'],
     ];
     let tab = tabs.some((t) => t[0] === r.params.tab) ? r.params.tab : 'appearance';
@@ -1073,6 +1101,8 @@
       if (k === 'play') return playHTML();
       if (k === 'security') return securityHTML();
       if (k === 'dirs') return dirsHTML();
+      if (k === 'autoplan') return `<div class="ds-card"><div class="ds-card-head"><div class="ds-card-ico">${ic('download')}</div><div><h3>发现页自动计划转存</h3><p>按发现页筛选规则自动扫描并转存，支持秒级间隔与优先版本策略。</p></div></div><div id="dsAutoPlanHost"></div></div>`;
+      if (k === 'logs') return `<div class="ds-card"><div class="ds-card-head"><div class="ds-card-ico">${ic('list')}</div><div><h3>日志中心</h3><p>结构化日志、请求追踪、敏感字段脱敏与轮转文件。</p></div></div><div id="dsLogCenterHost"></div></div>`;
       if (k === 'about') return aboutShellHTML();
       return '';
     }
@@ -1100,6 +1130,9 @@
     function appearanceHTML() {
       const ui = sh().S.ui || boot().ui || { theme: 'dark', accent: '#00c8a0' };
       const theme = ui.theme || 'dark', accent = (ui.accent || '#00c8a0').toLowerCase();
+      const bgColor = (ui.bgColor || '').toLowerCase();
+      const bgImage = ui.bgImage || '';
+      const bgPresets = sh().BG_PRESETS || [['', '默认']];
       return `<div class="ds-card">
         <div class="ds-card-head"><div class="ds-card-ico">${ic('palette')}</div><div><h3>皮肤与主题色</h3><p>选择界面明暗模式与主题色，设置会实时生效并保存在本地服务配置中。</p></div></div>
         <div class="ds-label">主题模式</div>
@@ -1113,6 +1146,26 @@
           <span class="ds-hex" id="dsAccentHex">${esc(accent.toUpperCase())}</span>
         </div>
         <div class="ds-preview"><span class="ds-pv-btn">主按钮</span><span class="ds-pv-chip">强调标签</span><span class="ds-pv-chip dim">普通标签</span><span class="ds-dim">当前主题色实时预览，点击色块自动保存</span></div>
+      </div>
+      <div class="ds-card">
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('image')}</div><div><h3>背景颜色与自定义背景图</h3><p>可选页面背景底色；上传背景图后全站自动切换为液态玻璃主题（毛玻璃 + 背景图）。</p></div></div>
+        <div class="ds-label">背景颜色</div>
+        <div class="ds-swatches">
+          ${bgPresets.map(([v, label]) => `<button class="ds-swatch ${bgColor === v ? 'on' : ''}" ${tf} data-bgcolor-set="${esc(v)}" style="${v ? 'background:' + v : 'background:linear-gradient(135deg,#0c0e13 50%,#f1f3f8 50%)'}" title="${esc(label)}" aria-label="${esc(label)}"></button>`).join('')}
+          <label class="ds-swatch ds-swatch-custom" title="自定义背景颜色">${ic('palette')}<input type="color" id="dsCustomBgColor" value="${esc(bgColor || '#10141c')}" ${tf}></label>
+          <span class="ds-hex" id="dsBgColorHex">${esc(bgColor ? bgColor.toUpperCase() : '默认')}</span>
+        </div>
+        <div class="ds-label" style="margin-top:14px">自定义背景图（液态玻璃）</div>
+        <div class="ds-bg-row">
+          <div class="ds-bg-preview ${bgImage ? 'has' : ''}" id="dsBgPreview" style="${bgImage ? `background-image:url('/api/ui/background?v=${esc(bgImage)}')` : ''}">${bgImage ? '' : '未设置'}</div>
+          <div class="ds-bg-actions">
+            <input type="file" id="dsBgFile" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
+            <button class="ds-btn primary" id="dsBgUpload" ${tf}>${ic('image')} ${bgImage ? '更换背景图' : '上传背景图'}</button>
+            <button class="ds-btn" id="dsBgRemove" ${bgImage ? '' : 'disabled'} ${tf}>${ic('trash')} 移除背景图</button>
+            ${bgImage ? `<span class="ds-badge accent">${ic('check')} 液态玻璃已启用</span>` : ''}
+          </div>
+        </div>
+        <div class="ds-hint">支持 JPG / PNG / WebP / GIF，最大 12MB。上传后全站（桌面 · 手机 · TV）自动切换为液态玻璃主题；移除后恢复普通皮肤。</div>
       </div>`;
     }
 
@@ -1318,12 +1371,33 @@
       if (k === 'about') return '#dsAboutRefresh';
       return '';
     }
+    let stopSharedPanes = null;
+    ctx.onLeave(() => { if (stopSharedPanes) { stopSharedPanes(); stopSharedPanes = null; } });
+    function mountShared(k) {
+      if (stopSharedPanes) { stopSharedPanes(); stopSharedPanes = null; }
+      const el = paneEl(k);
+      if (!el || k === 'logs') return;
+      if (k === 'autoplan' && window.MSAutoPlan) {
+        const host = el.querySelector('#dsAutoPlanHost');
+        if (host) {
+          host.innerHTML = window.MSAutoPlan.html(true);
+          stopSharedPanes = window.MSAutoPlan.mount(host, api, toast, sh().meta || {});
+        }
+      }
+    }
     function repaintPane(k, sel) {
       const el = paneEl(k);
       if (!el) return;
       el.innerHTML = paneHTML(k);
       painted[k] = true;
       if (k === 'about') loadAboutShared();
+      if (k === 'logs' && window.MSLogCenter) {
+        const host = el.querySelector('#dsLogCenterHost');
+        if (host) {
+          host.innerHTML = window.MSLogCenter.html(true);
+          stopSharedPanes = window.MSLogCenter.mount(host, api, toast);
+        }
+      } else mountShared(k);
       if (dev.kind === 'tv') dev.pageRefresh(sel || paneSelector(k));
     }
     function paintPane(k) {
@@ -1332,6 +1406,13 @@
       el.innerHTML = paneHTML(k);
       painted[k] = true;
       if (k === 'about') loadAboutShared();
+      if (k === 'logs' && window.MSLogCenter) {
+        const host = el.querySelector('#dsLogCenterHost');
+        if (host) {
+          host.innerHTML = window.MSLogCenter.html(true);
+          stopSharedPanes = window.MSLogCenter.mount(host, api, toast);
+        }
+      } else mountShared(k);
     }
 
     view.innerHTML = pageShell(dev, 'settings', `<div class="ds-setwrap">
@@ -1417,9 +1498,8 @@
 
     /* ---------- 保存操作 ---------- */
     async function saveUI(ui) {
-      sh().applyUI(ui);
       try {
-        const res = await api('/api/settings/ui', { method: 'POST', body: { theme: ui.theme, accent: ui.accent } });
+        const res = await sh().applyAndSaveUI(ui);
         if (sh().boot) sh().boot.ui = res.ui;
       } catch (e) { toast(e.message || '保存失败', 'err'); }
     }
@@ -1496,6 +1576,27 @@
         const ui = sh().S.ui || boot().ui || {};
         await saveUI({ theme: ui.theme || 'dark', accent: ac.dataset.accentSet });
         if (paneEl('appearance')) repaintPane('appearance', `[data-accent-set="${ac.dataset.accentSet}"]`);
+        return;
+      }
+      const bgs = e.target.closest('[data-bgcolor-set]');
+      if (bgs) {
+        await saveUI({ bgColor: bgs.dataset.bgcolorSet || '' });
+        if (paneEl('appearance')) repaintPane('appearance', '[data-bgcolor-set].on');
+        return;
+      }
+      if (e.target.closest('#dsBgUpload')) {
+        const f = view.querySelector('#dsBgFile');
+        if (f) f.click();
+        return;
+      }
+      if (e.target.closest('#dsBgRemove')) {
+        const btn = e.target.closest('#dsBgRemove');
+        if (btn) btn.disabled = true;
+        try {
+          await sh().removeBgImage();
+          toast('已移除背景图，恢复正常皮肤', 'ok');
+        } catch (err) { toast(err.message || '移除失败', 'err'); }
+        if (paneEl('appearance')) repaintPane('appearance', '#dsBgRemove');
         return;
       }
       /* ----- 服务器地址（Android 应用内） ----- */
@@ -1673,6 +1774,12 @@
         const hex = view.querySelector('#dsAccentHex');
         if (hex) hex.textContent = String(accent || '').toUpperCase();
       }
+      if (e.target && e.target.id === 'dsCustomBgColor') {
+        const bg = e.target.value;
+        sh().applyUI({ bgColor: bg });
+        const hex = view.querySelector('#dsBgColorHex');
+        if (hex) hex.textContent = String(bg || '').toUpperCase();
+      }
     };
     const onChange = async (e) => {
       if (e.target && e.target.id === 'dsCustomAccent') {
@@ -1680,6 +1787,21 @@
         const accent = e.target.value;
         await saveUI({ theme: ui.theme || 'dark', accent });
         if (paneEl('appearance')) repaintPane('appearance', '#dsCustomAccent');
+      }
+      if (e.target && e.target.id === 'dsCustomBgColor') {
+        await saveUI({ bgColor: e.target.value });
+        if (paneEl('appearance')) repaintPane('appearance', '#dsCustomBgColor');
+      }
+      if (e.target && e.target.id === 'dsBgFile') {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        const btn = view.querySelector('#dsBgUpload');
+        if (btn) { btn.disabled = true; btn.textContent = '上传中…'; }
+        try {
+          await sh().uploadBgImage(f);
+          toast('背景图已上传，已切换为液态玻璃主题', 'ok');
+        } catch (err) { toast(err.message || '上传失败', 'err'); }
+        if (paneEl('appearance')) repaintPane('appearance', '#dsBgRemove');
       }
     };
     view.addEventListener('click', onClick);
@@ -1749,6 +1871,7 @@
         <div class="ds-lcard-tags">
           <span class="ds-badge">${it.mediaType === 'tv' ? '剧集' : '电影'}</span>
           ${isSeries ? `<span class="ds-badge accent">共 ${it.episodeCount} 集</span>` : ep ? `<span class="ds-badge accent">${ep}</span>` : ''}
+          ${it.versionCount > 1 ? `<span class="ds-badge accent">${it.versionCount} 个版本</span>` : ''}
           <span class="ds-badge ${it.strmPath ? 'ok' : 'warn'}">${it.strmPath ? 'STRM' : '未生成'}</span>
         </div>
         ${L.selectMode ? `<span class="ds-lcard-check">${sel ? ic('check') : ''}</span>` : ''}
@@ -1783,6 +1906,7 @@
     const itemById = (id) => (L.items || []).find((x) => x.id === id);
     const expandOf = (it) => {
       if (it && it.episodeIds && it.episodeIds.length > 1) return { ids: it.episodeIds.slice(), series: it.episodeCount, title: it.title };
+      if (it && it.versionIds && it.versionIds.length > 1) return { ids: it.versionIds.slice(), series: 0, versions: it.versionCount, title: it.title };
       return { ids: [it.id], series: 0, title: it ? it.title : '' };
     };
 
@@ -1921,7 +2045,7 @@
       const pan = L.deletePan;
       const ok = await confirmBox(dev, {
         title: `删除${label}？`, ok: '删除', danger: true,
-        html: `<ul class="ds-conf-list"><li>本地影视库记录与对应 .strm 文件会被移除</li><li>${pan ? '同时在 115 网盘中将对应视频移入回收站（联动删除）' : '不删除 115 网盘中的原始视频'}</li><li>此操作不可撤销</li></ul>`,
+        html: `<ul class="ds-conf-list"><li>本地影视库记录与对应 .strm 文件会被移除</li><li>${pan ? '同时在 115 网盘中将视频及其影片文件夹移入回收站（该影片仍有其他版本/剧集保留时，只删除所选视频）' : '不删除 115 网盘中的原始视频'}</li><li>此操作不可撤销</li></ul>`,
       });
       if (!ok) return false;
       try {
@@ -2002,13 +2126,13 @@
           <button class="ds-opt" ${tf} data-op="sel" data-id="${esc(it.id)}">${ic('check')}<span>${L.selected.has(it.id) ? '取消选择' : '选择此' + (isSeries ? '剧集' : '文件')}</span></button>
           <button class="ds-opt danger" ${tf} data-op="del" data-id="${esc(it.id)}">${ic('trash')}<span>从影视库移除</span></button>
         </div>
-        <div class="ds-sheet-foot"><button class="ds-btn" ${tf} data-pan-toggle>${L.deletePan ? ic('check') + ' ' : ''}删除时联动移入 115 网盘回收站：${L.deletePan ? '开' : '关'}</button><button class="ds-btn" data-layer-close>关闭</button></div>`;
+        <div class="ds-sheet-foot"><button class="ds-btn" ${tf} data-pan-toggle>${L.deletePan ? ic('check') + ' ' : ''}删除时联动移入 115 网盘回收站（视频及影片文件夹）：${L.deletePan ? '开' : '关'}</button><button class="ds-btn" data-layer-close>关闭</button></div>`;
       const layer = openLayer(dev, { variant: 'sheet', html, focusSel: '[data-tv-focus]' });
       layer.panel.addEventListener('click', async (e) => {
         const panBtn = e.target.closest('[data-pan-toggle]');
         if (panBtn) {
           L.deletePan = !L.deletePan;
-          panBtn.innerHTML = `${L.deletePan ? ic('check') + ' ' : ''}删除时联动移入 115 网盘回收站：${L.deletePan ? '开' : '关'}`;
+          panBtn.innerHTML = `${L.deletePan ? ic('check') + ' ' : ''}删除时联动移入 115 网盘回收站（视频及影片文件夹）：${L.deletePan ? '开' : '关'}`;
           panBtn.classList.toggle('danger-ghost', L.deletePan);
           paintSelBar();
           return;

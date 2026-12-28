@@ -18,6 +18,14 @@
           document.documentElement.style.setProperty('--accent', ui.accent);
           document.documentElement.style.setProperty('--accent-ink', ui.ink || '#001a15');
         }
+        if (ui.bgImage) {
+          document.documentElement.dataset.skin = 'glass';
+          document.documentElement.style.setProperty('--bg-photo', 'url("/api/ui/background?v=' + encodeURIComponent(ui.bgImage) + '")');
+          document.documentElement.style.setProperty('--bg-user', /^#[0-9a-fA-F]{6}$/.test(ui.bgColor || '') ? ui.bgColor : (resolved === 'dark' ? '#07090e' : '#e6ebf4'));
+        } else if (/^#[0-9a-fA-F]{6}$/.test(ui.bgColor || '')) {
+          document.documentElement.dataset.bg = 'custom';
+          document.documentElement.style.setProperty('--bg', ui.bgColor);
+        }
       } catch (e) {}
     })();
   </script>
@@ -26,6 +34,8 @@
   <div id="app"></div>
   <div id="layers"></div>
   <div class="toasts" id="toasts"></div>
+  <script src="/logcenter.js"></script>
+  <script src="/autoplan.js"></script>
   <script src="/subtitles.js"></script>
   <script src="/player-core.js"></script>
   <script src="/device-shared.js"></script>
