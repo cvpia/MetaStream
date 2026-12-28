@@ -38,9 +38,12 @@ jobs:
           fi
           echo "Using Xcode app: $XCODE_APP"
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          sudo xcodebuild -license accept || true
           xcodebuild -version
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          curl -fL --retry 4 --retry-delay 3 -o /tmp/xcodegen.zip "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip"
+          rm -rf /tmp/xcodegen-dist && mkdir -p /tmp/xcodegen-dist
+          unzip -q -o /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          sudo bash /tmp/xcodegen-dist/xcodegen/install.sh /usr/local
           xcodegen --version
 
       - name: Download MobileVLCKit 3.7.5
