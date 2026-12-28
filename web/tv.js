@@ -412,6 +412,7 @@
      TV 播放器
      ============================================================ */
   async function viewPlay(view, id, ctx) {
+    { const u = (ctx.S && ctx.S.auth && ctx.S.auth.user) || {}; if (!u.canPlay) { view.innerHTML = ctx.emptyState(ICON.lock, '当前账号不能播放', '访客账号仅可浏览影视库与发现页，请使用管理员或成员账号登录。'); return; } }
     const { esc, fmtSize, go, onLeave, emptyState, copyText, probeDesc, audioDescOf, api } = ctx;
     if (!id) { view.innerHTML = emptyState(ICON.alert, '参数缺失', '缺少播放 ID'); return; }
 
@@ -539,9 +540,11 @@
       fatalAt = Number(at) || 0;
       overlayEl.hidden = false;
       tvp.classList.add('has-overlay');
+      const relayOK = !!(info && info.canRelay);
+      const hasExt = !!(info && info.externalDirectUrl);
       const acts = directFailed
-        ? [['retry', '重试 302 直连'], ['external', '外部播放器 302 原画'], ['remux', '服务器转封装（耗上行）']]
-        : [['retry', '重试直连'], ['soft', '服务器转码兜底']];
+        ? [['retry', '重试 302 直连'], ...(hasExt ? [['external', '外部播放器 302 原画']] : []), ...(relayOK ? [['remux', '服务器转封装（耗上行）']] : [])]
+        : [['retry', '重试直连'], ...(relayOK ? [['soft', '服务器转码兜底']] : [])];
       overlayEl.innerHTML = `<div class="tvp-box">
         <div class="tvp-fatal-ico">${ICON.alert}</div>
         <div class="po-title">${directFailed ? '302 直连未建立' : '无法播放'}</div>
@@ -744,7 +747,7 @@
         { key: 'rate', label: '倍速播放', value: Number(st.rate || 1) + 'x', hint: '← → 切换' },
         { key: 'quality', label: '画质', value: P.QLABEL[st.quality] || '1080P', hint: '← → 切换，从当前进度续播' },
       ];
-      if (info && info.toneMap) rows.push({ key: 'colorFix', label: '转码正色', value: pr.colorFix ? '开启 · HDR→SDR' : '关闭 · 原画直通', hint: '直通偏色（发灰 / 发绿 / 发紫）时开启，强制色调映射转码' });
+      if (info && info.toneMap && info.canRelay) rows.push({ key: 'colorFix', label: '转码正色', value: pr.colorFix ? '开启 · HDR→SDR' : '关闭 · 原画直通', hint: '直通偏色（发灰 / 发绿 / 发紫）时开启，强制色调映射转码' });
       if (auds.length > 1) rows.push({ key: 'audio', label: '音轨', value: audioLabel(auds[curAudio] || auds[0], curAudio), hint: '← → 切换音轨，从当前进度重新起播' });
       rows.push({ key: 'sub', label: '字幕', value: core && core.subLabel ? core.subLabel() : '关闭', hint: 'OK 打开字幕面板与在线搜索 · ← → 调整延迟偏移' });
       rows.push(

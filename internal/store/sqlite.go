@@ -12,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const sqliteSchemaVersion = 2
+const sqliteSchemaVersion = 3
 
 // TransferRecord records a 115 share transfer or magnet offline download.
 type TransferRecord struct {
@@ -105,6 +105,20 @@ CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(time DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level, time DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_category ON logs(category, time DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_req ON logs(request_id);
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  password_hash TEXT NOT NULL,
+  salt TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'member',
+  can_add INTEGER NOT NULL DEFAULT 0,
+  allow_relay INTEGER NOT NULL DEFAULT 0,
+  play_mode TEXT NOT NULL DEFAULT '302',
+  disabled INTEGER NOT NULL DEFAULT 0,
+  token_version INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  last_login_at INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS autoplan_seen (
   key TEXT PRIMARY KEY,
   title TEXT NOT NULL DEFAULT '',

@@ -53,6 +53,19 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	resp.Pan115.HasCookie = strings.TrimSpace(cfg.Pan115.Cookie) != ""
 	resp.Pan115.Account = cfg.Pan115.Account
 	resp.Pan115.Cookie = cfg.Pan115.Cookie
+	if !s.currentIdentity(r).IsAdmin() {
+		// Non-admin accounts never receive backend credentials, cookies or
+		// auto-plan rules; they only need UI and playback defaults.
+		resp.TMDB = store.TMDB{}
+		resp.JYing.BaseURL = ""
+		resp.JYing.Username = ""
+		resp.JYing.HasPassword = false
+		resp.Pan115.HasCookie = false
+		resp.Pan115.Account = nil
+		resp.Pan115.Cookie = ""
+		resp.AutoPlan = store.AutoPlan{}
+		resp.Play.SubKey = ""
+	}
 	writeJSON(w, 200, resp)
 }
 

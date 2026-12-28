@@ -333,10 +333,21 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	enc := media.ResolveEncoder(cfg.Play.HWCache, cfg.Play.Encoder)
 	iso := media.IsISO(item.FileName)
+	idn := s.currentIdentity(r)
+	canRelay := idn.CanRelay()
+	playMode := idn.PlayMode()
+	if !canRelay {
+		playMode = "302"
+	}
 	directPath := "/api/play/" + id + "/direct"
-	externalDirectURL := baseURL(r, cfg) + directPath
-	if cfg.Auth.Secret != "" {
-		externalDirectURL += "?key=" + cfg.Auth.Secret
+	externalDirectURL := ""
+	if idn.IsAdmin() {
+		// The per-install secret key is an admin-level credential (also used by
+		// STRM files), so only admins receive it inside play info.
+		externalDirectURL = baseURL(r, cfg) + directPath
+		if cfg.Auth.Secret != "" {
+			externalDirectURL += "?key=" + cfg.Auth.Secret
+		}
 	}
 	resp := map[string]any{
 		"id": id, "title": item.Title, "fileName": item.FileName, "mediaType": item.MediaType,
@@ -344,11 +355,16 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 		"poster": s.proxyImg(item.Poster), "backdrop": s.proxyImg(item.Backdrop),
 		"mode": media.ModeDirect, "reason": "优先 302 原画直连（视频流直接由 115 CDN 发给播放器，不经过服务器上传带宽）",
 		"fallbackMode": media.ModeRemux, "compatMode": media.ModeRemux,
-		"autoFallback": cfg.Play.DirectFallback,
+		"autoFallback": cfg.Play.DirectFallback && canRelay,
 		"encoder":      enc, "encoderLabel": media.EncoderLabel(enc), "quality": cfg.Play.Quality,
 		"iso": iso, "duration": item.Duration, "position": item.PlayPos,
 		"directUrl": directPath, "externalDirectUrl": externalDirectURL, "streamUrl": "/api/play/" + id + "/stream",
 		"proxyUrl": "/api/play/" + id + "/proxy", "strm": item.STRMPath,
+		"canRelay": canRelay, "playMode": playMode,
+	}
+	if playMode == "relay" && canRelay && !iso {
+		resp["mode"] = "proxy"
+		resp["reason"] = "NAS 纯转发（个人默认播放方式，不经 302 跳转；视频流由服务器转发）"
 	}
 	if item.MediaType != "tv" {
 		if versions := s.versionsFor(item); len(versions) > 0 {

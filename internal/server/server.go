@@ -99,6 +99,7 @@ func New(st *store.Store) *Server {
 		subCache:        map[string]*subCacheEntry{},
 	}
 	s.initLogger()
+	s.ensureAdminAccount()
 	s.routes()
 	// Warm up hardware detection in the background.
 	go func() {
@@ -121,7 +122,7 @@ func (s *Server) Handler() http.Handler {
 		// Allow LAN access from other origins during MVP.
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Range")
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -136,6 +137,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("POST /api/auth/password", s.handleAuthPassword)
+	s.mux.HandleFunc("POST /api/auth/prefs", s.handleAuthPrefs)
+
+	s.mux.HandleFunc("GET /api/accounts", s.handleAccountsList)
+	s.mux.HandleFunc("POST /api/accounts", s.handleAccountCreate)
+	s.mux.HandleFunc("PATCH /api/accounts/{id}", s.handleAccountUpdate)
+	s.mux.HandleFunc("DELETE /api/accounts/{id}", s.handleAccountDelete)
 
 	s.mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
 	s.mux.HandleFunc("GET /api/meta", s.handleMeta)

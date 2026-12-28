@@ -367,7 +367,10 @@
       armSilentAudioCheck();
     }
 
+    function relayOK() { return !!(info && info.canRelay); }
+
     function tryProxy(at) {
+      if (!relayOK()) { toastFn('当前账号未开通 NAS 纯转发权限，不能使用服务器转发', 'err'); return; }
       clearSilentAudioCheck();
       streamKind = 'proxy';
       streamMode = '';
@@ -384,6 +387,7 @@
     }
 
     function startStreamWithMode(mode, startAt) {
+      if (!relayOK()) { toastFn('当前账号未开通 NAS 纯转发权限，不能使用转封装 / 转码', 'err'); return; }
       manualServer = true;
       const at = Math.max(0, Math.floor(startAt || 0));
       clearWatchdog();
@@ -426,16 +430,41 @@
       directRetried = false;
       introChecked = false;
       outroFired = false;
+      const relay = relayOK();
+      // 个人默认播放方式 = NAS 纯转发：不跳 302，直接由服务器转发原始流（仅开通该权限的账号）
+      if (relay && !info.iso && !encOverride && info.playMode === 'relay') {
+        if (needsAudioTranscodeNow(info.probe)) { startStreamWithMode(audioServerMode(), at); return; }
+        tryProxy(at);
+        return;
+      }
       // 非 ISO 且默认音轨浏览器可解码时优先 302 原画直连；已知音轨浏览器解不了
       // （如 Chrome 下的 EAC3/DTS/TrueHD）直接走 remux 转 AAC，避免无声播放。
-      if (colorFix && info.toneMap) { startStreamWithMode('transcode', at); return; }
+      if (relay && colorFix && info.toneMap) { startStreamWithMode('transcode', at); return; }
       if (!info.iso && !encOverride) {
         if (needsAudioTranscodeNow(info.probe)) {
-          toastFn('原画默认音轨（' + String(info.probe.audios[0].codecName || '特殊编码').toUpperCase() + '）当前浏览器不支持解码，已切换无损转封装并转 AAC 音轨', 'info');
+          const codec = String((info.probe.audios && info.probe.audios[0] && info.probe.audios[0].codecName) || '特殊编码').toUpperCase();
+          if (!relay) {
+            clearBuffer();
+            emit('fatal', {
+              message: '原画默认音轨（' + codec + '）当前浏览器不支持解码，而当前账号未开通 NAS 纯转发（转封装 / 转码）权限，无法起播。请联系管理员开通权限，或换用支持该音轨的浏览器 / 外部播放器。',
+              fileName: info.fileName, at: at, directFailed: false,
+            });
+            return;
+          }
+          toastFn('原画默认音轨（' + codec + '）当前浏览器不支持解码，已切换无损转封装并转 AAC 音轨', 'info');
           startStreamWithMode(audioServerMode(), at);
           return;
         }
         tryDirect(at, false);
+        return;
+      }
+      // ISO 或用户指定软件编码：必须走服务器转封装 / 转码
+      if (!relay) {
+        clearBuffer();
+        emit('fatal', {
+          message: '当前账号未开通 NAS 纯转发（转封装 / 转码）权限，无法播放该文件（ISO 光盘镜像或指定了软件编码）。请联系管理员开通权限。',
+          fileName: info.fileName, at: at, directFailed: false,
+        });
         return;
       }
       startStreamWithMode(info.mode === 'direct' || !info.mode ? 'remux' : info.mode, at);
@@ -470,7 +499,7 @@
           tryDirect(fallbackAt, true);
           return;
         }
-        if (info.autoFallback) {
+        if (info.autoFallback && relayOK()) {
           toastFn('302 直连失败，按设置回退到服务器转封装 / 转码（将占用 NAS 上传带宽）', 'info');
           startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', fallbackAt);
           return;
@@ -480,12 +509,15 @@
           ? '115 302 直链已返回，但当前浏览器原生不支持该封装/编码（例如 MKV 容器或特殊音轨）。'
           : (reason === 'timeout' ? '连接 115 直链超时。' : '115 302 直链请求失败或被 CDN 拒绝。');
         emit('fatal', {
-          message: why + ' 已停止自动服务器中转/转码，NAS 不会因此产生上行视频流量。可改用外部播放器 302 原画播放，或手动开启服务器转封装。',
+          message: why + (relayOK()
+            ? ' 已停止自动服务器中转/转码，NAS 不会因此产生上行视频流量。可改用外部播放器 302 原画播放，或手动开启服务器转封装。'
+            : ' 当前账号未开通 NAS 纯转发（转封装 / 转码）权限，只能 302 直连播放；请联系管理员开通权限，或换用支持该编码的浏览器 / 外部播放器。'),
           fileName: info.fileName, at: fallbackAt, directFailed: true,
         });
         return;
       }
       if (streamKind === 'proxy') {
+        if (!relayOK()) { clearBuffer(); emit('fatal', { message: '当前账号未开通 NAS 纯转发权限，服务器转发不可用。', fileName: info.fileName, at: fallbackAt }); return; }
         toastFn('服务器转发仍不可用，切换为无损转封装', 'info');
         startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', fallbackAt);
         return;

@@ -43,6 +43,7 @@
   async function viewPlay(view, id, ctx) {
     const { esc, fmtSize, toast, go, onLeave, emptyState, copyText, probeDesc, audioDescOf, api } = ctx;
     if (!id) { view.innerHTML = emptyState(ICON.alert, '参数缺失', '缺少播放 ID'); return; }
+    { const u = (ctx.S && ctx.S.auth && ctx.S.auth.user) || {}; if (!u.canPlay) { view.innerHTML = emptyState(ICON.lock, '当前账号不能播放', '访客账号仅可浏览影视库与发现页，请使用管理员或成员账号登录。'); return; } }
 
     const prefs = P.loadPrefs('mobile');
     let core = null, info = null, alive = true;
@@ -208,21 +209,30 @@
       fatalAt = Number(at) || 0;
       clearInterval(nextTimer); nextTimer = null;
       overlay.hidden = false;
+      // 权限：非管理员不下发带密钥的外部 302 地址；未开通 NAS 纯转发的账号隐藏转封装 / 转码入口
+      const relayOK = !!(info && info.canRelay);
+      const hasExt = !!(info && info.externalDirectUrl);
+      let btns;
+      if (directFailed) {
+        const row1 = [];
+        if (hasExt) row1.push(`<button class="mp-btn primary" data-ext>${ICON.play || ''} 外部播放器 302 原画</button>`);
+        row1.push(`<button class="mp-btn ${hasExt ? '' : 'primary'}" data-retry>重试 302 直连</button>`);
+        const row2 = [];
+        if (hasExt) row2.push(`<button class="mp-btn" data-copy>复制 302 地址</button>`);
+        if (relayOK) row2.push(`<button class="mp-btn" data-remux>服务器转封装（耗 NAS 上行）</button>`);
+        btns = `<div class="mp-next-btns" style="flex-wrap:wrap">${row1.join('')}</div>`
+          + (row2.length ? `<div class="mp-next-btns" style="flex-wrap:wrap;margin-top:8px">${row2.join('')}</div>` : '');
+      } else {
+        btns = `<div class="mp-next-btns">
+          <button class="mp-btn primary" data-retry>${ICON.replay} 重试直连</button>
+          ${relayOK ? `<button class="mp-btn" data-soft>用软件编码重试</button>` : ''}
+        </div>`;
+      }
       overlay.innerHTML = `<div class="mp-box">
         <div class="mp-fatal-ico">${ICON.alert}</div>
         <div class="po-title">${directFailed ? '302 直连未建立' : '无法播放'}</div>
         <div class="po-desc">${esc(message)}${fileName ? '<br><span class="mp-file">' + esc(fileName) + '</span>' : ''}</div>
-        ${directFailed ? `<div class="mp-next-btns" style="flex-wrap:wrap">
-          <button class="mp-btn primary" data-ext>${ICON.play || ''} 外部播放器 302 原画</button>
-          <button class="mp-btn" data-retry>重试 302 直连</button>
-        </div>
-        <div class="mp-next-btns" style="flex-wrap:wrap;margin-top:8px">
-          <button class="mp-btn" data-copy>复制 302 地址</button>
-          <button class="mp-btn" data-remux>服务器转封装（耗 NAS 上行）</button>
-        </div>` : `<div class="mp-next-btns">
-          <button class="mp-btn primary" data-retry>${ICON.replay} 重试直连</button>
-          <button class="mp-btn" data-soft>用软件编码重试</button>
-        </div>`}
+        ${btns}
       </div>`;
     }
     function showIso(st) {
@@ -375,7 +385,7 @@
           <div class="ms-row"><label>画质</label><div class="ms-chips">
             ${P.QUALITIES.map((q) => `<button class="ms-chip ${st.quality === q ? 'on' : ''}" data-quality="${q}">${P.QLABEL[q]}</button>`).join('')}
           </div></div>
-          ${info && info.toneMap ? `<div class="ms-row"><label>色彩模式</label><div class="ms-chips">
+          ${info && info.toneMap && info.canRelay ? `<div class="ms-row"><label>色彩模式</label><div class="ms-chips">
             <button class="ms-chip ${!pr.colorFix ? 'on' : ''}" data-colorfix="0" title="直通 / 无损转封装，不重新编码">原画直通</button>
             <button class="ms-chip ${pr.colorFix ? 'on' : ''}" data-colorfix="1" title="强制 HDR→SDR 色调映射转码，修正直通偏色'>转码正色</button>
           </div></div>

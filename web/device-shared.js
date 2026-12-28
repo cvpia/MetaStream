@@ -19,6 +19,14 @@
   const toast = (msg, kind, ms) => sh().toast(msg, kind || 'info', ms || 3000);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  /* 账号权限：设备端与桌面端共用同一份窗口状态（S.auth.user） */
+  const authUser = () => (sh().S && sh().S.auth && sh().S.auth.user) || {};
+  const isAdmin = () => authUser().role === 'admin';
+  const canPlay = () => !!authUser().canPlay;
+  const canAdd = () => !!authUser().canAdd;
+  const canRelay = () => !!authUser().canRelay;
+  const ROLE_TEXT = { admin: '管理员', member: '成员', guest: '访客' };
+
   const ACCENTS = ['#00c8a0', '#22b8cf', '#4c6ef5', '#7c5cff', '#e64980', '#ff7a45', '#f5b800', '#40c057'];
   const QLABEL = { original: '原画', '1080': '1080P', '720': '720P', '480': '480P' };
   const ENC_LABEL = { nvenc: 'NVIDIA NVENC', qsv: 'Intel QSV', amf: 'AMD AMF', videotoolbox: 'VideoToolbox', software: '软件编码 x264' };
@@ -607,7 +615,7 @@
     const onClick = (e) => {
       const open = e.target.closest('[data-open]');
       if (open) { dev.go(open.dataset.open); return; }
-      if (e.target.closest('#dsFind')) { if (d) openResourcePanel(d, dev, ctx); return; }
+      if (e.target.closest('#dsFind')) { if (d && canAdd()) openResourcePanel(d, dev, ctx); return; }
       if (e.target.closest('#dsRetryDetail')) { goDetail(); }
     };
     view.addEventListener('click', onClick);
@@ -653,8 +661,9 @@
             <div class="ds-dov">${esc(d.overview || '暂无简介')}</div>
             ${(d.directors && d.directors.length) ? `<div class="ds-dorig">导演：${esc(d.directors.join(' / '))}</div>` : ''}
             <div class="ds-dactions">
-              <button class="ds-btn primary lg" ${tf} id="dsFind">${ic('search')} 查找 115 资源</button>
-              <a class="ds-btn lg" href="https://www.jying.top/" target="_blank" rel="noreferrer" ${tf}>${ic('link')} 聚影站点</a>
+              ${canAdd() ? `<button class="ds-btn primary lg" ${tf} id="dsFind">${ic('search')} 查找 115 资源</button>
+              <a class="ds-btn lg" href="https://www.jying.top/" target="_blank" rel="noreferrer" ${tf}>${ic('link')} 聚影站点</a>`
+                : `<span class="ds-badge">${ic('shield')} 当前账号为${esc(ROLE_TEXT[authUser().role] || '浏览')}，未开通「添加资源」权限，仅可浏览</span>`}
             </div>
           </div>
         </div>
@@ -669,7 +678,7 @@
     }
     html += `</div>`;
     view.innerHTML = pageShell(dev, 'discover', html, { title: '详情', back: backTo });
-    if (dev.kind === 'tv') dev.pageRefresh('#dsFind');
+    if (dev.kind === 'tv') dev.pageRefresh(canAdd() ? '#dsFind' : undefined);
   }
 
   /* ============================================================
@@ -725,10 +734,11 @@
       ${inlib ? `<div class="ds-inlib-tip">${ic('check')}<span>${esc(inlibNote)}</span></div>` : ''}
       <div class="ds-res-link" data-ltext="${esc(r.id)}">${esc(link || '链接待解析 · 点击按钮时才向聚影申请')}</div>
       <div class="ds-res-actions">
-        <button class="ds-btn sm ghost" ${tf} data-res-copy="1" data-cloud="${cloud ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ic('copy')} ${kind === 'magnet' ? '复制磁力' : kind === 'ed2k' ? '复制电驴' : '复制'}</button>
+        ${canAdd() ? `<button class="ds-btn sm ghost" ${tf} data-res-copy="1" data-cloud="${cloud ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ic('copy')} ${kind === 'magnet' ? '复制磁力' : kind === 'ed2k' ? '复制电驴' : '复制'}</button>
         ${cloud
           ? `<button class="ds-btn sm primary" ${tf} data-offline="1" data-link="${esc(link)}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ic('cloud')} 115云下载</button>`
-          : `<button class="ds-btn sm primary" ${tf} data-transfer="1" data-link="${esc(link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ic('play')} 转存并播放</button>`}
+          : `<button class="ds-btn sm primary" ${tf} data-transfer="1" data-link="${esc(link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ic('play')} 转存并播放</button>`}`
+          : `<span class="ds-dim" style="font-size:12px">当前账号未开通「添加资源」权限，仅可浏览</span>`}
       </div>
     </div>`;
   }
@@ -913,6 +923,7 @@
   }
 
   function openResourcePanel(d, dev, ctx) {
+    if (!canAdd()) { toast('当前账号未开通「添加资源」权限，不能查找 / 转存资源', 'info', 3200); return; }
     const tf = dev.tf || '';
     const headHtml = `<div class="ds-sheet-head"><div class="ds-sheet-title"><b>115 / 磁力 / 电驴资源 · ${esc(d.title)}</b><span>${esc(d.year || '')} · 同时列出 115 分享、磁力与电驴链接；仅点击复制 / 转存 / 115云下载 时取链接</span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>`;
     const loadingHtml = `${headHtml}<div class="ds-tbody"><div class="ds-loading"><span class="spinner"></span><div>正在聚影检索 115 与磁力资源…</div><div class="ds-dim">只读取资源列表，不在查找阶段预取真实链接</div></div></div>`;
@@ -1036,7 +1047,69 @@
       ${(hw.hwaccels && hw.hwaccels.length) ? `<div class="ds-dim" style="margin-top:.6em">ffmpeg 硬件加速方式：${hw.hwaccels.map((a) => `<code>${esc(a)}</code>`).join(' ')}</div>` : ''}`;
   }
 
+  /* 非管理员：设备端「设置」只展示个人设置（权限总览 / 默认播放方式 / 修改密码 / 退出），后台配置全部隐藏 */
+  async function viewProfileSettings(view, r, ctx, dev) {
+    const tf = dev.tf || '';
+    const u = authUser();
+    dev.setBack && dev.setBack(() => dev.go(''));
+    const badge = (on) => on ? `<span class="ds-badge ok">${ic('check')} 已开通</span>` : `<span class="ds-badge">未开通</span>`;
+    const kv = (label, val) => `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--border)"><span>${label}</span>${val}</div>`;
+    view.innerHTML = pageShell(dev, 'settings', `<div class="ds-card">
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('shield')}</div><div><h3>${esc(u.username || '')} · ${esc(ROLE_TEXT[u.role] || u.role || '')}</h3><p>当前账号能做什么由管理员在电脑端「系统设置 → 账号管理」中配置；后台配置仅管理员可见。</p></div></div>
+        ${kv('播放视频', badge(!!u.canPlay))}
+        ${kv('发现页添加资源（查找 / 转存 / 115 云下载）', badge(!!u.canAdd))}
+        ${kv('NAS 纯转发（服务器转发 / 转封装 / 转码）', badge(!!u.canRelay))}
+      </div>
+      <div class="ds-card">
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('play')}</div><div><h3>默认播放方式</h3><p>${u.canRelay ? '起播时优先走 115 CDN 302 直连，或由 NAS 纯转发视频流。' : '当前账号未开通 NAS 纯转发权限，固定使用 115 CDN 302 直连。'}</p></div></div>
+        <div class="ds-form"><div class="ds-field"><label>播放方式</label>
+          <select class="ds-input" id="dpPlayMode" ${u.canRelay ? '' : 'disabled'}>
+            <option value="302" ${u.playMode !== 'relay' ? 'selected' : ''}>115 CDN 302 直连（推荐，不经 NAS 上传）</option>
+            <option value="relay" ${u.playMode === 'relay' ? 'selected' : ''}>NAS 纯转发（不跳 302，由服务器转发原始流）</option>
+          </select></div></div>
+        <div class="ds-actions"><button class="ds-btn primary" id="dpPlaySave" ${u.canRelay ? '' : 'disabled'} ${tf}>${ic('check')} 保存默认播放方式</button></div>
+      </div>
+      <div class="ds-card">
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('lock')}</div><div><h3>修改密码</h3><p>修改后其它设备上该账号的登录会失效，当前设备保持登录。</p></div></div>
+        <div class="ds-form">
+          <div class="ds-field"><label>当前密码</label><input class="ds-input" id="dpPwOld" type="password" autocomplete="current-password" ${tf}></div>
+          <div class="ds-field"><label>新密码（4–64 位）</label><input class="ds-input" id="dpPwNew" type="password" autocomplete="new-password" ${tf}></div>
+          <div class="ds-field"><label>确认新密码</label><input class="ds-input" id="dpPwNew2" type="password" autocomplete="new-password" ${tf}></div>
+        </div>
+        <div class="ds-actions"><button class="ds-btn primary" id="dpPwSave" ${tf}>${ic('check')} 修改密码</button><button class="ds-btn" id="dpLogout" ${tf}>${ic('logout')} 退出登录</button></div>
+      </div>`, { title: '个人设置', tab: 'settings' });
+    const q = (sel) => view.querySelector(sel);
+    const ps = q('#dpPlaySave');
+    if (ps) ps.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/auth/prefs', { method: 'POST', body: { playMode: q('#dpPlayMode').value } });
+        if (res.user && sh().S && sh().S.auth) sh().S.auth.user = res.user;
+        toast('默认播放方式已保存', 'ok', 2200);
+      } catch (e) { toast(e.message || '保存失败', 'err', 3400); }
+    });
+    const pw = q('#dpPwSave');
+    if (pw) pw.addEventListener('click', async () => {
+      const oldPw = q('#dpPwOld').value, np = q('#dpPwNew').value, np2 = q('#dpPwNew2').value;
+      if (!oldPw) { toast('请输入当前密码', 'info', 2600); return; }
+      if (np !== np2) { toast('两次新密码不一致', 'err', 3000); return; }
+      try {
+        const res = await api('/api/auth/password', { method: 'POST', body: { oldPassword: oldPw, newPassword: np } });
+        if (res.user && sh().S && sh().S.auth) sh().S.auth.user = res.user;
+        ['dpPwOld', 'dpPwNew', 'dpPwNew2'].forEach((id) => { const el = q('#' + id); if (el) el.value = ''; });
+        toast('密码已修改，其它设备上的该账号登录已失效', 'ok', 3000);
+      } catch (e) { toast(e.message || '修改失败', 'err', 3600); }
+    });
+    const lo = q('#dpLogout');
+    if (lo) lo.addEventListener('click', async () => {
+      const ok = await confirmBox(dev, { title: '退出登录？', ok: '退出登录', danger: true, html: '<div>退出后需要重新输入账号与密码才能继续浏览。</div>' });
+      if (!ok) return;
+      if (ctx && ctx.logout) ctx.logout();
+    });
+    if (dev.kind === 'tv') dev.pageRefresh();
+  }
+
   async function viewSettings(view, r, ctx, dev) {
+    if (!isAdmin()) { await viewProfileSettings(view, r, ctx, dev); return; }
     /* Android 壳内（window.MSApp 提供 setServer）额外显示「服务器地址」，用于修改要连接的服务器 */
     const app = window.MSApp;
     const appMode = !!(app && typeof app.setServer === 'function');
@@ -1841,10 +1914,14 @@
     const ep = it.season || it.episode ? `S${pad2(it.season)}E${pad2(it.episode)}` : '';
     const watchedTxt = isSeries ? `已看 ${it.watchedCount || 0}/${it.episodeCount} 集` : `已看 ${pct}%`;
     const sub = [it.year || '', fmtSize(it.size), isSeries ? `共 ${it.episodeCount} 集` : '', it.addedAt ? fmtDate(it.addedAt) : '', pct > 0 ? watchedTxt : ''].filter(Boolean).join(' · ');
-    const sel = L.selected.has(it.id);
-    const hitAttr = L.selectMode ? `data-lib-sel="${esc(it.id)}"` : `data-lib-play="${esc(it.id)}"`;
-    const progTitle = isSeries ? `已看 ${it.watchedCount || 0} / ${it.episodeCount} 集` : `已观看 ${fmtTime(it.playPos)} / ${fmtTime(it.duration)}`;
-    return `<article class="ds-lcard ${sel ? 'sel' : ''} ${L.selectMode ? 'selecting' : ''}" data-id="${esc(it.id)}">
+    const admin = isAdmin();
+    const selMode = !!L.selectMode && admin;
+    const sel = admin && L.selected.has(it.id);
+    const hitAttr = selMode ? `data-lib-sel="${esc(it.id)}"` : (canPlay() ? `data-lib-play="${esc(it.id)}"` : `data-lib-noplay="1"`);
+    const progTitle = canPlay()
+      ? (isSeries ? `已看 ${it.watchedCount || 0} / ${it.episodeCount} 集` : `已观看 ${fmtTime(it.playPos)} / ${fmtTime(it.duration)}`)
+      : '当前账号仅可浏览，不能播放';
+    return `<article class="ds-lcard ${sel ? 'sel' : ''} ${selMode ? 'selecting' : ''}" data-id="${esc(it.id)}">
       <div class="ds-lcard-poster">
         <button class="ds-lcard-hit" ${tf} ${hitAttr} title="${esc(progTitle)}" aria-label="打开 ${esc(it.title)}">
           ${art ? `<img src="${esc(art)}" loading="lazy" alt="${esc(it.title)}">` : `<span class="ds-lcard-ph">${ic('film')}</span>`}
@@ -1855,7 +1932,7 @@
           ${it.versionCount > 1 ? `<span class="ds-badge accent">${it.versionCount} 个版本</span>` : ''}
           <span class="ds-badge ${it.strmPath ? 'ok' : 'warn'}">${it.strmPath ? 'STRM' : '未生成'}</span>
         </div>
-        ${L.selectMode ? `<span class="ds-lcard-check">${sel ? ic('check') : ''}</span>` : ''}
+        ${selMode ? `<span class="ds-lcard-check">${sel ? ic('check') : ''}</span>` : ''}
         <div class="ds-lcard-bot">
           ${it.vote > 0 ? `<span class="ds-badge rate">${ic('star')}${Number(it.vote).toFixed(1)}</span>` : ''}
           ${it.genres && it.genres[0] ? `<span class="ds-badge">${esc(it.genres[0])}</span>` : ''}
@@ -1901,7 +1978,7 @@
         </div>
         <div class="ds-toolsrow">
           <button class="ds-chip accent ${filterCount() ? 'on' : ''}" ${tf} id="dsLibFilter">${ic('settings')}<span>筛选${filterCount() ? ' · ' + filterCount() : ''}</span></button>
-          <button class="ds-chip ${L.selectMode ? 'on' : ''}" ${tf} id="dsLibSelMode">${ic('check')}<span>${L.selectMode ? '完成多选' : '多选'}</span></button>
+          ${isAdmin() ? `<button class="ds-chip ${L.selectMode ? 'on' : ''}" ${tf} id="dsLibSelMode">${ic('check')}<span>${L.selectMode ? '完成多选' : '多选'}</span></button>` : ''}
           <button class="ds-chip" ${tf} id="dsLibRefresh">${ic('refresh')}<span>刷新</span></button>
           <span class="ds-sum" id="dsLibSum"></span>
         </div>
@@ -1915,7 +1992,7 @@
     function paintSelBar() {
       const bar = view.querySelector('#dsLibSelBar');
       if (!bar) return;
-      if (!L.selectMode) { bar.innerHTML = ''; return; }
+      if (!L.selectMode || !isAdmin()) { bar.innerHTML = ''; return; }
       const cnt = L.selected.size;
       const allSel = (L.items || []).length > 0 && L.items.every((it) => L.selected.has(it.id));
       bar.innerHTML = `<div class="ds-selbar">
@@ -2012,6 +2089,7 @@
     }
 
     async function makeStrm(it) {
+      if (!isAdmin()) { toast('仅管理员可以生成 / 更新 STRM', 'info', 3000); return; }
       try {
         const res = await api(`/api/library/${encodeURIComponent(it.id)}/strm`, { method: 'POST' });
         toast(`STRM 已生成：${res.path}`, 'ok', 4200);
@@ -2022,6 +2100,7 @@
     }
 
     async function deleteIDS(ids, label) {
+      if (!isAdmin()) { toast('仅管理员可以从影视库移除文件', 'info', 3000); return false; }
       if (!ids.length) return false;
       const pan = L.deletePan;
       const ok = await confirmBox(dev, {
@@ -2097,17 +2176,21 @@
     }
 
     function openOps(it) {
+      const admin = isAdmin();
       const isSeries = it.mediaType === 'tv' && it.episodeCount > 1;
       const info = [it.year || '', fmtSize(it.size), isSeries ? `共 ${it.episodeCount} 集` : '', it.fileName].filter(Boolean).join(' · ');
+      const ops = [];
+      if (canPlay()) ops.push(`<button class="ds-opt" ${tf} data-op="play" data-id="${esc(it.id)}">${ic('play')}<span>${isSeries ? '继续播放' : '播放'}</span></button>`);
+      if (admin) {
+        ops.push(`<button class="ds-opt" ${tf} data-op="strm" data-id="${esc(it.id)}">${ic('download')}<span>${isSeries ? '生成 / 更新全剧 STRM' : '生成 / 更新 STRM'}</span></button>`);
+        ops.push(`<button class="ds-opt" ${tf} data-op="copy" data-id="${esc(it.id)}">${ic('copy')}<span>${it.strmPath ? '复制 STRM 路径' : '尚未生成 STRM'}</span></button>`);
+        ops.push(`<button class="ds-opt" ${tf} data-op="sel" data-id="${esc(it.id)}">${ic('check')}<span>${L.selected.has(it.id) ? '取消选择' : '选择此' + (isSeries ? '剧集' : '文件')}</span></button>`);
+        ops.push(`<button class="ds-opt danger" ${tf} data-op="del" data-id="${esc(it.id)}">${ic('trash')}<span>从影视库移除</span></button>`);
+      }
+      if (!ops.length) ops.push(`<div class="ds-res-note" style="padding:10px 4px">当前账号为${esc(ROLE_TEXT[authUser().role] || '访客')}，仅可浏览影视库</div>`);
       const html = `<div class="ds-sheet-head"><div class="ds-sheet-title"><b>${esc(it.title)}</b><span>${esc(info)}</span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>
-        <div class="ds-list">
-          <button class="ds-opt" ${tf} data-op="play" data-id="${esc(it.id)}">${ic('play')}<span>${isSeries ? '继续播放' : '播放'}</span></button>
-          <button class="ds-opt" ${tf} data-op="strm" data-id="${esc(it.id)}">${ic('download')}<span>${isSeries ? '生成 / 更新全剧 STRM' : '生成 / 更新 STRM'}</span></button>
-          <button class="ds-opt" ${tf} data-op="copy" data-id="${esc(it.id)}">${ic('copy')}<span>${it.strmPath ? '复制 STRM 路径' : '尚未生成 STRM'}</span></button>
-          <button class="ds-opt" ${tf} data-op="sel" data-id="${esc(it.id)}">${ic('check')}<span>${L.selected.has(it.id) ? '取消选择' : '选择此' + (isSeries ? '剧集' : '文件')}</span></button>
-          <button class="ds-opt danger" ${tf} data-op="del" data-id="${esc(it.id)}">${ic('trash')}<span>从影视库移除</span></button>
-        </div>
-        <div class="ds-sheet-foot"><button class="ds-btn" ${tf} data-pan-toggle>${L.deletePan ? ic('check') + ' ' : ''}删除时联动移入 115 网盘回收站（视频及影片文件夹）：${L.deletePan ? '开' : '关'}</button><button class="ds-btn" data-layer-close>关闭</button></div>`;
+        <div class="ds-list">${ops.join('')}</div>
+        <div class="ds-sheet-foot">${admin ? `<button class="ds-btn" ${tf} data-pan-toggle>${L.deletePan ? ic('check') + ' ' : ''}删除时联动移入 115 网盘回收站（视频及影片文件夹）：${L.deletePan ? '开' : '关'}</button>` : ''}<button class="ds-btn" data-layer-close>关闭</button></div>`;
       const layer = openLayer(dev, { variant: 'sheet', html, focusSel: '[data-tv-focus]' });
       layer.panel.addEventListener('click', async (e) => {
         const panBtn = e.target.closest('[data-pan-toggle]');
@@ -2168,6 +2251,7 @@
       }
       if (e.target.closest('#dsLibFilter')) { openFilter(); return; }
       if (e.target.closest('#dsLibSelMode')) {
+        if (!isAdmin()) { toast('仅管理员可以使用多选删除', 'info', 3000); return; }
         L.selectMode = !L.selectMode;
         if (!L.selectMode) L.selected.clear();
         focusAfterPaint = '#dsLibSelMode';
@@ -2185,8 +2269,13 @@
         load();
         return;
       }
+      if (e.target.closest('[data-lib-noplay]')) { toast('当前账号仅可浏览，不能播放视频', 'info', 3200); return; }
       const play = e.target.closest('[data-lib-play]');
-      if (play) { dev.go('play/' + encodeURIComponent(play.dataset.libPlay)); return; }
+      if (play) {
+        if (!canPlay()) { toast('当前账号仅可浏览，不能播放视频', 'info', 3200); return; }
+        dev.go('play/' + encodeURIComponent(play.dataset.libPlay));
+        return;
+      }
       const sel = e.target.closest('[data-lib-sel]');
       if (sel) {
         const id = sel.dataset.libSel;
@@ -2203,8 +2292,9 @@
         paintSelection();
         return;
       }
-      if (e.target.closest('#dsLibPan')) { L.deletePan = !L.deletePan; paintSelBar(); return; }
+      if (e.target.closest('#dsLibPan')) { if (!isAdmin()) return; L.deletePan = !L.deletePan; paintSelBar(); return; }
       if (e.target.closest('#dsLibDel')) {
+        if (!isAdmin()) { toast('仅管理员可以从影视库移除文件', 'info', 3000); return; }
         const ids = [];
         let seriesCnt = 0;
         Array.from(L.selected).forEach((id) => {

@@ -85,6 +85,12 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   };
   const imgProxy = (u) => (u ? (u.startsWith('/') ? u : '/api/img?u=' + encodeURIComponent(u)) : '');
+  const authUser = () => (S.auth && S.auth.user) || {};
+  const isAdmin = () => !!authUser().isAdmin;
+  const canPlay = () => !!authUser().canPlay;
+  const canAdd = () => !!authUser().canAdd;
+  const canRelay = () => !!authUser().canRelay;
+  const ROLE_LABEL = { admin: '管理员', member: '成员', guest: '访客' };
 
   async function api(url, opts = {}) {
     const o = Object.assign({}, opts);
@@ -356,6 +362,15 @@
     </div>`;
   }
 
+  function sidebarFootSelfHTML() {
+    const u = authUser();
+    const initial = esc((u.username || '?').slice(0, 1).toUpperCase());
+    return `<div style="display:flex;gap:10px;align-items:center;width:100%;min-width:0">
+      <div style="width:32px;height:32px;border-radius:10px;display:grid;place-items:center;background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent);font-weight:800;flex:none">${initial}</div>
+      <div style="flex:1;min-width:0;text-align:left"><div class="t1" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(u.username || '未登录')}</div><div class="t2">${esc(ROLE_LABEL[u.role] || '')}${u.canPlay === false ? ' · 仅浏览' : ''}</div></div>
+    </div>`;
+  }
+
   function renderShell() {
     const app = $('#app');
     app.innerHTML = `
@@ -369,11 +384,13 @@
           <nav class="nav" id="nav">
             <button class="nav-item" data-nav="discover">${ICON.compass}<span>发现</span></button>
             <button class="nav-item" data-nav="library">${ICON.library}<span>影视库</span></button>
-            <button class="nav-item" data-nav="settings">${ICON.settings}<span>系统设置</span></button>
-            <button class="nav-item" data-goto="settings?tab=about">${ICON.info}<span>关于</span></button>
+            <button class="nav-item" data-nav="settings">${ICON.settings}<span>${isAdmin() ? '系统设置' : '个人设置'}</span></button>
+            ${isAdmin() ? `<button class="nav-item" data-goto="settings?tab=about">${ICON.info}<span>关于</span></button>` : ''}
           </nav>
           <div class="sidebar-foot">
-            <button class="pan-mini" id="sideFoot" data-goto="settings?tab=pan115">${sidebarFootHTML()}</button>
+            ${isAdmin()
+              ? `<button class="pan-mini" id="sideFoot" data-goto="settings?tab=pan115">${sidebarFootHTML()}</button>`
+              : `<button class="pan-mini" id="sideFoot" data-goto="settings">${sidebarFootSelfHTML()}</button>`}
           </div>
         </aside>
         <div class="main">
@@ -384,6 +401,7 @@
               <input id="globalSearch" type="search" placeholder="搜索电影、电视剧（TMDB + 豆瓣）" autocomplete="off" />
             </div>
             <div class="top-actions">
+              <span id="topUser" title="当前账号" style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;font-size:12px;color:var(--muted);white-space:nowrap">${esc(authUser().username || '')} · ${esc(ROLE_LABEL[authUser().role] || '')}</span>
               <a class="icon-btn" href="/m" target="_blank" rel="noreferrer" title="手机版播放器（/m）">${ICON.phone}</a>
               <a class="icon-btn" href="/tv" target="_blank" rel="noreferrer" title="TV 版播放器（/tv）">${ICON.tv}</a>
               <button class="icon-btn" id="themeToggle" title="切换深浅色">${ICON.moon}</button>
@@ -398,12 +416,12 @@
       const btn = e.target.closest('[data-nav]');
       if (btn) go(btn.dataset.nav);
     });
-    $('#sideFoot').addEventListener('click', () => go('settings?tab=pan115'));
+    $('#sideFoot').addEventListener('click', () => go(isAdmin() ? 'settings?tab=pan115' : 'settings'));
     $('#settingsBtn').addEventListener('click', () => go('settings'));
     $('#logoutBtn').addEventListener('click', async () => {
       if (!confirm('确定退出 MetaStream 登录？')) return;
       try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch (e) {}
-      S.boot = null; S.auth = { configured: true, authenticated: false };
+      S.boot = null; S.auth = { configured: true, authenticated: false, user: null };
       leaveView();
       renderAuthScreen(true);
     });
@@ -657,7 +675,7 @@
         <span class="sub">${esc(subParts.join(' / '))}</span>
         <span class="spacer"></span>
         <span class="badge ${D.source === 'douban' ? 'warn' : 'blue'}">${D.source === 'douban' ? '豆瓣直连' : 'TMDB 代理'}</span>
-        <button class="btn sm" id="btnAddAutoPlan" title="把当前分类、年度、类型、地区、评分、排序作为自动转存规则">${ICON.download} 加入自动转存</button>
+        ${isAdmin() ? `<button class="btn sm" id="btnAddAutoPlan" title="把当前分类、年度、类型、地区、评分、排序作为自动转存规则">${ICON.download} 加入自动转存</button>` : ''}
       </div>`;
       const apBtn = $('#btnAddAutoPlan');
       if (apBtn) apBtn.onclick = () => {
@@ -835,8 +853,10 @@
             <div class="hero-overview">${esc(d.overview || '暂无简介')}</div>
             ${(d.directors && d.directors.length) ? `<div class="orig">导演：${esc(d.directors.join(' / '))}</div>` : ''}
             <div class="hero-actions">
-              <button class="btn primary lg" id="btnFind">${ICON.search} 查找 115 资源</button>
-              <a class="btn lg ghost" href="https://www.jying.top/" target="_blank" rel="noreferrer">${ICON.link} 聚影站点</a>
+              ${canAdd()
+                ? `<button class="btn primary lg" id="btnFind">${ICON.search} 查找 115 资源</button>
+                   <a class="btn lg ghost" href="https://www.jying.top/" target="_blank" rel="noreferrer">${ICON.link} 聚影站点</a>`
+                : `<span class="badge warn" style="padding:8px 12px">当前账号没有查找 / 添加资源权限</span>`}
               <button class="btn lg ghost" id="btnBack">${ICON.arrowLeft} 返回</button>
             </div>
           </div>
@@ -852,7 +872,8 @@
     }
     html += `</div>`;
     view.innerHTML = html;
-    $('#btnFind').addEventListener('click', () => openResourceDrawer(d));
+    const detailFind = $('#btnFind');
+    if (detailFind) detailFind.addEventListener('click', () => openResourceDrawer(d));
     $('#btnBack').addEventListener('click', () => (history.length > 1 ? history.back() : go('discover')));
   }
 
@@ -908,10 +929,10 @@
       ${inlib ? `<div class="inlib-hover-tip">${ICON.check}<span>${esc(inlibNote)}</span></div>` : ''}
       <div class="actions">
         <span class="link" data-ltext="${esc(r.id)}">${esc(link || '链接待解析 · 仅在点击复制 / ' + (cloud ? '云下载' : '转存') + ' 时获取')}</span>
-        <button class="btn sm ghost" data-res-copy="1" data-cloud="${cloud ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ICON.copy} ${kind === 'magnet' ? '复制磁力' : kind === 'ed2k' ? '复制电驴' : '复制'}</button>
+        ${canAdd() ? `<button class="btn sm ghost" data-res-copy="1" data-cloud="${cloud ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ICON.copy} ${kind === 'magnet' ? '复制磁力' : kind === 'ed2k' ? '复制电驴' : '复制'}</button>
         ${cloud
           ? `<button class="btn sm primary" data-offline="1" data-link="${esc(link)}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ICON.cloud} 115云下载</button>`
-          : `<button class="btn sm primary" data-transfer="1" data-link="${esc(link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ICON.play} 转存并播放</button>`}
+          : `<button class="btn sm primary" data-transfer="1" data-link="${esc(link)}" data-code="${esc(r.extraction_code || '')}" data-rid="${esc(r.id)}" data-desc="${esc(r.description || '')}" ${inlibAttrs}>${ICON.play} 转存并播放</button>`}` : `<span class="badge">当前账号没有添加/转存资源权限</span>`}
       </div>
     </div>`;
   }
@@ -1263,6 +1284,7 @@
   }
 
   async function viewPlayer(view, r) {
+    if (!canPlay()) { view.innerHTML = emptyState(ICON.lock, '当前账号不能播放', '访客账号仅可浏览影视库与发现页；如需播放请联系管理员调整账号权限。'); return; }
     const id = r.params.id;
     if (!id) { view.innerHTML = emptyState(ICON.alert, '参数缺失', '缺少播放 ID'); return; }
     view.classList.add('player-view');
@@ -1694,7 +1716,7 @@
                 <button class="pc-pill" id="pSubBtn" title="字幕与在线字幕搜索（快捷键 C）">字幕</button>
                 <button class="pc-pill" id="pQuality2" data-menu-btn="quality" title="画质">${qualityLabel()}</button>
                 <button class="pc-pill" id="pRate" data-menu-btn="rate" title="倍速">${rate}x</button>
-                ${info.toneMap ? `<button class="pc-pill ${colorFix ? 'active' : ''}" id="pColor" title="直通播放偏色（发灰 / 发绿 / 发紫）？点击切换原画直通 / 转码正色（HDR→SDR 色调映射）">${colorFix ? '转码正色' : '原画直通'}</button>` : ''}
+                ${info.toneMap && info.canRelay ? `<button class="pc-pill ${colorFix ? 'active' : ''}" id="pColor" title="直通播放偏色（发灰 / 发绿 / 发紫）？点击切换原画直通 / 转码正色（HDR→SDR 色调映射）">${colorFix ? '转码正色' : '原画直通'}</button>` : ''}
                 <button class="pc-btn" id="pShot" title="截图">${ICON.camera}</button>
                 <button class="pc-btn" id="pPip" title="画中画">${ICON.pip}</button>
                 <button class="pc-btn" id="pCast" title="投屏 / 复制播放地址">${ICON.cast}</button>
@@ -2015,6 +2037,7 @@
     }
 
     function tryProxy(at) {
+      if (info && !info.canRelay) { toast('当前账号未开通 NAS 纯转发权限，无法使用服务器转发', 'err'); return; }
       clearSilentAudioCheck();
       streamKind = 'proxy';
       streamMode = '';
@@ -2032,6 +2055,7 @@
     }
 
     function startStreamWithMode(mode, startAt) {
+      if (info && !info.canRelay) { toast('当前账号未开通 NAS 纯转发权限，无法使用服务器转封装 / 转码，仅支持 302 直连', 'err', 4200); return; }
       manualServer = true;
       const at = Math.max(0, Math.floor(startAt || 0));
       clearWatchdog();
@@ -2073,6 +2097,8 @@
       manualServer = false;
       directRetried = false;
       if (forceColor) { startStreamWithMode('transcode', at); return; }
+      // 个人默认播放方式为 NAS 纯转发且账号有权限时，跳过 302 直接走服务器转发。
+      if (info.canRelay && info.playMode === 'relay' && !info.iso && !encOverride) { tryProxy(at); return; }
       if (!info.iso && !encOverride) {
         if (needsAudioTranscodeNow(info.probe)) {
           const ac = String((info.probe.audios[0] && info.probe.audios[0].codecName) || '特殊编码').toUpperCase();
@@ -2122,16 +2148,18 @@
           ? '115 302 直链已返回，但当前浏览器原生不支持该封装/编码（例如 MKV 容器或特殊音轨）。'
           : (reason === 'timeout' ? '连接 115 直链超时。' : '115 302 直链请求失败或被 CDN 拒绝。');
         setStrategy('302 未建立（未走服务器中转）', 'warn', '已停止自动回退，服务器不会代传视频流');
-        const potBtn = /Windows/i.test(navigator.userAgent)
+        const relayOK = !!info.canRelay;
+        const hasExt = !!info.externalDirectUrl;
+        const potBtn = relayOK && hasExt && /Windows/i.test(navigator.userAgent)
           ? `<a class="btn" href="potplayer://${esc(external302URL(false))}" style="text-decoration:none">PotPlayer 302 打开</a>` : '';
         setOverlay(overlayHTML('err', '302 直连未建立 · 已保护 NAS 上行带宽',
-          esc(why) + '<br>服务器没有接管视频流。推荐用外部播放器直接 302 播 115 原画；若坚持网页内看，可手动选服务器转封装。',
+          esc(why) + (relayOK
+            ? '<br>服务器没有接管视频流。推荐用外部播放器直接 302 播 115 原画；若坚持网页内看，可手动选服务器转封装。'
+            : '<br>当前账号未开通 NAS 纯转发权限，服务器不会代传视频流；如需使用服务器转封装 / 转码请联系管理员开启权限。'),
           `<div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
             <button class="btn primary" id="errRetry">${ICON.refresh} 重试 302 直连</button>
-            <button class="btn" id="errExternal">外部播放器 302</button>
-            ${potBtn}
-            <button class="btn" id="errCopy">复制 302 地址</button>
-            <button class="btn" id="errRemux" style="background:rgba(255,255,255,.12);color:#fff;border-color:rgba(255,255,255,.25)">服务器转封装（耗 NAS 上行）</button>
+            ${hasExt ? `<button class="btn" id="errExternal">外部播放器 302</button>${potBtn}<button class="btn" id="errCopy">复制 302 地址</button>` : ''}
+            ${relayOK ? `<button class="btn" id="errRemux" style="background:rgba(255,255,255,.12);color:#fff;border-color:rgba(255,255,255,.25)">服务器转封装（耗 NAS 上行）</button>` : ''}
           </div>`));
         const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
         bind('#errRetry', () => { encOverride = ''; startPlayback(fallbackAt); });
@@ -2279,7 +2307,7 @@
         <span class="badge accent" id="libTotal"></span>
         <span class="kv-line" style="margin:0">STRM 目录 <code id="libStrmDir"></code></span>
         <span style="flex:1"></span>
-        <button class="btn sm" id="libMergeVersions" title="合并存量电影多版本的元数据（播放页可选择版本）">合并多版本</button>
+        ${isAdmin() ? `<button class="btn sm" id="libMergeVersions" title="合并存量电影多版本的元数据（播放页可选择版本）">合并多版本</button>` : ''}
         <button class="btn sm" id="libRefresh">${ICON.refresh} 刷新</button>
       </div>
       <div class="lib-layout">
@@ -2289,10 +2317,10 @@
             <div class="seg" id="libTypes"></div>
             <div class="lib-search">${ICON.search}<input id="libSearch" type="search" placeholder="搜索片名或文件名" autocomplete="off" value="${esc(L.q)}"></div>
             <span class="spacer" style="flex:1"></span>
-            <label class="lib-check-all"><input type="checkbox" id="libSelectAll"> 当页全选</label>
+            ${isAdmin() ? `<label class="lib-check-all"><input type="checkbox" id="libSelectAll"> 当页全选</label>
             <label class="lib-check-all" title="删除时同时把视频及其所在影片文件夹移入 115 网盘回收站"><input type="checkbox" id="libDeletePan" ${L.deletePan ? 'checked' : ''}> 联动删除网盘</label>
             <span class="lib-sel-count" id="libSelCount"></span>
-            <button class="btn sm danger" id="libDeleteSel" disabled>${ICON.trash} 删除所选</button>
+            <button class="btn sm danger" id="libDeleteSel" disabled>${ICON.trash} 删除所选</button>` : ''}
           </div>
           <div id="libGridHost"></div>
           <div class="lib-pager" id="libPager"></div>
@@ -2342,7 +2370,8 @@
       $('#libTypes').innerHTML = types.map(([k, label, n]) => `<button data-type="${k}" class="${L.type === k ? 'active' : ''}">${label} <small>${n || 0}</small></button>`).join('');
       $('#libTotal').textContent = `共 ${counts.all} 部`;
       $('#libStrmDir').textContent = L.strmDir || '未设置';
-      $('#libSelectAll').checked = false;
+      const selAllEl = $('#libSelectAll');
+      if (selAllEl) selAllEl.checked = false;
       renderFilter();
       const host = $('#libGridHost');
       if (!L.items.length) {
@@ -2364,7 +2393,7 @@
           if (it.vote > 0) metaTags.push(`<span class="lib-tag rate">★ ${Number(it.vote).toFixed(1)}</span>`);
           if (it.genres && it.genres.length) metaTags.push(`<span class="lib-tag">${esc(it.genres[0])}</span>`);
           return `<article class="lib-card ${L.selected.has(it.id) ? 'selected' : ''}" data-id="${esc(it.id)}">
-            <div class="lib-cover" data-play="${esc(it.id)}" title="${esc(it.fileName)}">
+            <div class="lib-cover" ${canPlay() ? `data-play="${esc(it.id)}"` : ''} title="${esc(it.fileName)}">
               ${art ? `<img src="${esc(art)}" loading="lazy" alt="${esc(it.title)}">` : `<div class="lib-cover-empty">${ICON.film}</div>`}
               <div class="lib-cover-shade"></div>
               <div class="lib-cover-top">
@@ -2373,8 +2402,8 @@
                 ${it.versionCount > 1 ? `<span class="lib-tag accent">${it.versionCount} 个版本</span>` : ''}
                 ${it.strmPath ? '<span class="lib-tag ok">STRM</span>' : '<span class="lib-tag warn">未生成</span>'}
               </div>
-              <label class="lib-select" data-select="${esc(it.id)}" title="选择此${isSeries ? '剧集' : '文件'}"><input type="checkbox" ${L.selected.has(it.id) ? 'checked' : ''}></label>
-              <div class="lib-play-orb">${ICON.play}</div>
+              ${isAdmin() ? `<label class="lib-select" data-select="${esc(it.id)}" title="选择此${isSeries ? '剧集' : '文件'}"><input type="checkbox" ${L.selected.has(it.id) ? 'checked' : ''}></label>` : ''}
+              ${canPlay() ? `<div class="lib-play-orb">${ICON.play}</div>` : ''}
               <div class="lib-cover-bottom">
                 <div class="lib-title" title="${esc(it.title)}">${esc(it.title)}</div>
                 ${metaTags.length ? `<div class="lib-metatags">${metaTags.join('')}</div>` : ''}
@@ -2383,10 +2412,10 @@
               ${pct > 0 ? `<div class="lib-progress" title="${esc(progTitle)}"><i style="width:${pct}%"></i></div>` : ''}
             </div>
             <div class="lib-actions">
-              <button class="lib-btn primary" data-play="${esc(it.id)}">${ICON.play}<span>${isSeries ? '继续播放' : '播放'}</span></button>
-              <button class="lib-btn" data-strm="${esc(it.id)}" title="${isSeries ? '生成 / 更新全剧 STRM' : '生成 / 更新 STRM'}">${ICON.download}</button>
+              ${canPlay() ? `<button class="lib-btn primary" data-play="${esc(it.id)}">${ICON.play}<span>${isSeries ? '继续播放' : '播放'}</span></button>` : `<span class="badge" style="padding:7px 10px">访客仅浏览</span>`}
+              ${isAdmin() ? `<button class="lib-btn" data-strm="${esc(it.id)}" title="${isSeries ? '生成 / 更新全剧 STRM' : '生成 / 更新 STRM'}">${ICON.download}</button>
               <button class="lib-btn" data-copy-path="${esc(it.strmPath || '')}" title="复制 STRM 路径">${ICON.copy}</button>
-              <button class="lib-btn danger" data-del="${esc(it.id)}" title="${isSeries ? '从影视库移除整部剧集' : it.versionCount > 1 ? '从影视库移除全部 ' + it.versionCount + ' 个版本' : '从影视库移除'}">${ICON.trash}</button>
+              <button class="lib-btn danger" data-del="${esc(it.id)}" title="${isSeries ? '从影视库移除整部剧集' : it.versionCount > 1 ? '从影视库移除全部 ' + it.versionCount + ' 个版本' : '从影视库移除'}">${ICON.trash}</button>` : ''}
             </div>
           </article>`;
         }).join('')}</div>`;
@@ -2713,6 +2742,7 @@
   }
 
   async function viewSettings(view, r) {
+    if (!isAdmin()) { renderProfileSettings(view); return; }
     const b = S.boot;
     const tab = r.params.tab || 'appearance';
     const tabs = [
@@ -2723,10 +2753,12 @@
       ['play', '播放与硬件加速', ICON.chip],
       ['dirs', '目录与分类', ICON.folder],
       ['autoplan', '自动计划转存', ICON.download],
+      ['accounts', '账号管理', ICON.shield],
       ['security', '访问安全', ICON.shield],
       ['logs', '日志中心', ICON.list],
       ['about', '关于', ICON.info],
     ];
+    const accData = await api('/api/accounts').catch(() => ({ users: [], selfId: '' }));
     const meta = S.meta || {};
     const tm = b.tmdb || {}, jy = b.jying || {}, pl = b.play || {};
     const selOpt = (opts, val) => opts.map(([v, l]) => `<option value="${v}" ${v === val ? 'selected' : ''}>${esc(l)}</option>`).join('');
@@ -2863,7 +2895,7 @@
 
         <!-- 访问安全 -->
         <section class="pane ${tab === 'security' ? '' : 'hidden'}" data-pane="security">
-          <div class="pane-head"><div class="ico">${ICON.shield}</div><div><h3>访问密码与登录会话</h3><p>设置访问密码后，局域网内其他设备必须输入密码才能访问影视库、播放接口与设置。会话 Cookie 有效期 30 天。</p></div></div>
+          <div class="pane-head"><div class="ico">${ICON.shield}</div><div><h3>我的账号密码与播放方式</h3><p>修改当前登录管理员账号的密码；管理员改密后全部设备（含旧版单密码会话与 STRM 播放密钥）都会失效，需重新登录。其它账号由管理员在「账号管理」中重置密码。</p></div></div>
           <div class="form-grid">
             <div class="field"><label>当前密码</label>
               <div class="input-wrap"><input class="input" id="setPwOld" type="password" placeholder="输入当前访问密码" autocomplete="current-password"><button class="reveal" data-reveal="setPwOld">${ICON.eye}</button></div></div>
@@ -2876,6 +2908,21 @@
             <button class="btn primary" id="btnPwSave">${ICON.check} 修改访问密码</button>
             <button class="btn ghost" id="btnPwLogout">${ICON.logout} 退出当前登录</button>
             <span id="pwResult"></span>
+          </div>
+          <hr class="hr">
+          <div class="fb-title" style="font-size:12.5px;font-weight:700;margin-bottom:8px">我的默认播放方式</div>
+          <div class="form-grid">
+            <div class="field full"><label>默认起播方式（仅影响当前登录账号）</label>
+              <select class="select" id="setMyPlayMode">
+                <option value="302" ${authUser().playMode !== 'relay' ? 'selected' : ''}>302 直连（推荐：视频流由 115 CDN 直发，不经过 NAS 上行）</option>
+                <option value="relay" ${authUser().playMode === 'relay' ? 'selected' : ''}>NAS 纯转发（不走 302，视频流经 NAS 转发）</option>
+              </select>
+              <div class="hint">管理员账号始终允许两种方式；在播放器内仍可手动切换。NAS 纯转发会占用服务器上传带宽。</div>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button class="btn sm primary" id="btnMyPlaySave">${ICON.check} 保存播放方式</button>
+            <span id="myPlayResult"></span>
           </div>
           <hr class="hr">
           <div class="kv-line" style="margin-bottom:0">连续 5 次密码错误将临时锁定 30 秒；修改密码后其它已登录设备的会话会立即失效。</div>
@@ -2910,6 +2957,12 @@
         <section class="pane ${tab === 'logs' ? '' : 'hidden'}" data-pane="logs">
           <div class="pane-head"><div class="ico">${ICON.list}</div><div><h3>企业级日志中心</h3><p>结构化记录 HTTP 请求、安全审计、聚影访问、115 转存与播放事件；支持请求 ID 追踪、级别/模块筛选、敏感字段脱敏、JSONL 轮转与导出。</p></div></div>
           <div id="logCenterHost">${window.MSLogCenter ? window.MSLogCenter.html(false) : ''}</div>
+        </section>
+
+        <!-- 账号管理 -->
+        <section class="pane ${tab === 'accounts' ? '' : 'hidden'}" data-pane="accounts">
+          <div class="pane-head"><div class="ico">${ICON.shield}</div><div><h3>账号与权限管理</h3><p>三级角色：管理员可配置全部后台与账号；成员可浏览、播放，并按开关授权添加/转存资源与 NAS 纯转发；访客仅可浏览影视库与发现页，不能播放。所有账号共享同一份影视库、115 网盘与配置。</p></div></div>
+          ${accountsPaneHTML(accData)}
         </section>
 
         <!-- 关于 -->
@@ -3331,12 +3384,203 @@
     $('#btnPwLogout').addEventListener('click', async () => {
       if (!confirm('确定退出当前登录？')) return;
       try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch (e) {}
-      S.boot = null; S.auth = { configured: true, authenticated: false };
+      S.boot = null; S.auth = { configured: true, authenticated: false, user: null };
       leaveView();
       renderAuthScreen(false);
     });
 
+    /* ----- own playback preference (admin) ----- */
+    const myPlayBtn = $('#btnMyPlaySave');
+    if (myPlayBtn) myPlayBtn.addEventListener('click', async () => {
+      const box = $('#myPlayResult');
+      try {
+        const res = await api('/api/auth/prefs', { method: 'POST', body: { playMode: $('#setMyPlayMode').value } });
+        if (res.user) S.auth.user = res.user;
+        if (box) box.innerHTML = '<span class="test-result ok">已保存</span>';
+        toast('默认播放方式已保存', 'ok', 2200);
+      } catch (e) { if (box) box.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; toast(e.message, 'err'); }
+    });
+
+    /* ----- account management ----- */
+    bindAccountsPane(view);
+
     onLeave(() => { view.onclick = null; if (stopLogCenter) stopLogCenter(); if (stopAutoPlanCenter) stopAutoPlanCenter(); });
+  }
+
+  /* ============================================================
+     Accounts management & personal settings
+     ============================================================ */
+  function accountsPaneHTML(data) {
+    const users = data.users || [];
+    const roleSel = (u) => `<select class="select acc-role" data-uid="${esc(u.id)}" ${u.isSelf ? 'disabled' : ''}>
+      ${[['admin', '管理员'], ['member', '成员'], ['guest', '访客']].map(([k, l]) => `<option value="${k}" ${u.role === k ? 'selected' : ''}>${l}</option>`).join('')}
+    </select>`;
+    const rows = users.map((u) => {
+      const isGuest = u.role === 'guest';
+      const isAdminU = u.role === 'admin';
+      const canEdit = !u.isSelf && !isAdminU && !isGuest;
+      return `<div class="acc-row" data-uid="${esc(u.id)}" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);${u.disabled ? 'opacity:.6' : ''}">
+        <div style="min-width:150px;flex:1">
+          <div style="font-weight:700">${esc(u.username)} ${u.isSelf ? '<span class="badge accent">当前账号</span>' : ''} ${u.disabled ? '<span class="badge warn">已停用</span>' : ''}</div>
+          <div style="font-size:11.5px;color:var(--muted)">创建 ${esc(fmtDate(u.createdAt))}${u.lastLoginAt ? ' · 最近登录 ' + esc(fmtDate(u.lastLoginAt)) : ' · 从未登录'}</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span style="font-size:11.5px;color:var(--muted)">角色</span>${roleSel(u)}
+          <label title="成员可查找资源并转存 / 云下载；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-canadd" data-uid="${esc(u.id)}" ${u.canAdd ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 允许添加/转存资源</label>
+          <label title="成员可用非 302 的 NAS 纯转发播放；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-relay" data-uid="${esc(u.id)}" ${u.allowRelay ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 允许 NAS 纯转发</label>
+          <button class="btn sm" data-acc-pw="${esc(u.id)}">重置密码</button>
+          ${u.isSelf ? '' : `<button class="btn sm" data-acc-toggle="${esc(u.id)}" data-disabled="${u.disabled ? 1 : 0}">${u.disabled ? '启用' : '停用'}</button>`}
+          ${u.isSelf ? '' : `<button class="btn sm danger" data-acc-del="${esc(u.id)}" data-name="${esc(u.username)}">删除</button>`}
+        </div>
+      </div>`;
+    }).join('');
+    return `<div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);margin-bottom:14px">
+      <div style="font-weight:700;margin-bottom:10px">新建账号</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
+        <div class="field"><label>用户名</label><input class="input" id="accNewUser" placeholder="2–32 位字母/数字/中文" autocomplete="off"></div>
+        <div class="field"><label>初始密码</label><input class="input" id="accNewPw" type="password" placeholder="4–64 位" autocomplete="new-password"></div>
+        <div class="field"><label>角色</label><select class="select" id="accNewRole">
+          <option value="member">成员（可播放，可授权添加/纯转发）</option>
+          <option value="guest">访客（仅浏览，不能播放）</option>
+          <option value="admin">管理员（全部权限）</option>
+        </select></div>
+      </div>
+      <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;align-items:center">
+        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="accNewAdd" checked> 允许添加/转存资源（成员）</label>
+        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="accNewRelay"> 允许 NAS 纯转发（成员）</label>
+        <span style="flex:1"></span>
+        <button class="btn sm primary" id="accCreate">${ICON.check} 创建账号</button>
+      </div>
+      <div class="hint" style="margin-top:8px">成员默认不能进入任何后台配置；关闭「允许添加/转存资源」后只能浏览与 302 播放。访客不可播放、不可添加、不可配置。至少保留一个启用的管理员，且不能停用或删除当前登录账号。</div>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:8px">${rows || '<div class="hint">暂无账号</div>'}</div>`;
+  }
+
+  function bindAccountsPane(view) {
+    const pane = view.querySelector('[data-pane="accounts"]');
+    if (!pane) return;
+    const patch = async (id, body, okMsg) => {
+      try { await api('/api/accounts/' + encodeURIComponent(id), { method: 'PATCH', body }); toast(okMsg || '已保存', 'ok', 2200); go('settings?tab=accounts'); }
+      catch (e) { toast(e.message || '保存失败', 'err', 4200); go('settings?tab=accounts'); }
+    };
+    const createBtn = pane.querySelector('#accCreate');
+    if (createBtn) createBtn.addEventListener('click', async () => {
+      const username = (pane.querySelector('#accNewUser').value || '').trim();
+      const password = pane.querySelector('#accNewPw').value || '';
+      const role = pane.querySelector('#accNewRole').value;
+      if (!username || !password) { toast('请填写用户名和初始密码', 'err'); return; }
+      createBtn.disabled = true;
+      try {
+        await api('/api/accounts', { method: 'POST', body: { username, password, role, canAdd: pane.querySelector('#accNewAdd').checked, allowRelay: pane.querySelector('#accNewRelay').checked } });
+        toast('账号已创建：' + username, 'ok', 2400);
+        go('settings?tab=accounts');
+      } catch (e) { toast(e.message || '创建失败', 'err', 4200); createBtn.disabled = false; }
+    });
+    pane.addEventListener('change', (e) => {
+      const t = e.target;
+      if (t.classList.contains('acc-role')) { patch(t.dataset.uid, { role: t.value }, '角色已更新'); return; }
+      if (t.classList.contains('acc-canadd')) { patch(t.dataset.uid, { canAdd: t.checked }, '权限已更新'); return; }
+      if (t.classList.contains('acc-relay')) { patch(t.dataset.uid, { allowRelay: t.checked }, '权限已更新'); }
+    });
+    pane.addEventListener('click', async (e) => {
+      const pwBtn = e.target.closest('[data-acc-pw]');
+      if (pwBtn) {
+        const np = prompt('输入新密码（4–64 位）：');
+        if (!np) return;
+        await patch(pwBtn.dataset.accPw, { password: np }, '密码已重置，该账号其它登录已失效');
+        return;
+      }
+      const tg = e.target.closest('[data-acc-toggle]');
+      if (tg) { await patch(tg.dataset.accToggle, { disabled: tg.dataset.disabled !== '1' }, tg.dataset.disabled === '1' ? '账号已启用' : '账号已停用'); return; }
+      const dl = e.target.closest('[data-acc-del]');
+      if (dl) {
+        if (!confirm('确定删除账号「' + (dl.dataset.name || '') + '」？该账号会立即失效，历史数据不受影响。')) return;
+        try { await api('/api/accounts/' + encodeURIComponent(dl.dataset.accDel), { method: 'DELETE' }); toast('账号已删除', 'ok', 2200); go('settings?tab=accounts'); }
+        catch (err) { toast(err.message || '删除失败', 'err', 4200); }
+      }
+    });
+  }
+
+  function renderProfileSettings(view) {
+    const u = authUser();
+    const bool = (v) => (v ? '是' : '否');
+    view.innerHTML = `<div class="settings-layout fade-in">
+      <aside class="settings-nav" id="setNav"><button data-tab="profile" class="active">${ICON.shield}<span>个人设置</span></button></aside>
+      <div class="settings-panes">
+        <section class="pane">
+          <div class="pane-head"><div class="ico">${ICON.shield}</div><div><h3>我的账号</h3><p>当前登录账号与权限由管理员分配；后台配置仅管理员可见。</p></div></div>
+          <div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);margin-bottom:14px">
+            <div style="font-weight:700;font-size:16px;margin-bottom:8px">${esc(u.username || '')} <span class="badge accent">${esc(ROLE_LABEL[u.role] || '')}</span></div>
+            <div class="kv-line">浏览影视库与发现页：<b>${bool(true)}</b></div>
+            <div class="kv-line">播放视频：<b>${u.canPlay ? '是' : '否（访客仅浏览）'}</b></div>
+            <div class="kv-line">添加 / 转存资源：<b>${u.canAdd ? '是' : '否'}</b></div>
+            <div class="kv-line">NAS 纯转发播放：<b>${u.canRelay ? '是' : '否'}</b></div>
+            <div class="kv-line" style="margin-bottom:0">后台配置与自动计划：<b>${u.isAdmin ? '是（管理员）' : '否（仅管理员可配置）'}</b></div>
+          </div>
+          ${u.canPlay ? `<div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);margin-bottom:14px">
+            <div style="font-weight:700;margin-bottom:8px">我的默认播放方式</div>
+            <div class="field">
+              <select class="select" id="pfPlayMode" ${u.canRelay ? '' : 'disabled'}>
+                <option value="302" ${u.playMode !== 'relay' ? 'selected' : ''}>302 直连（推荐，视频流由 115 CDN 直发，不经 NAS）</option>
+                <option value="relay" ${u.playMode === 'relay' ? 'selected' : ''}>NAS 纯转发（不走 302，视频流经 NAS 转发）</option>
+              </select>
+              <div class="hint">${u.canRelay ? '在播放器内仍可手动切换；NAS 纯转发会占用服务器上传带宽。' : '当前账号未开通 NAS 纯转发权限，只能使用 302 直连；如需使用请联系管理员在「账号管理」中开启。'}</div>
+            </div>
+            <div class="form-actions"><button class="btn primary" id="pfPlaySave" ${u.canRelay ? '' : 'disabled'}>${ICON.check} 保存播放方式</button><span id="pfPlayResult"></span></div>
+          </div>` : `<div class="hint" style="margin-bottom:14px">访客账号仅可浏览影视库与发现页，不能播放或添加资源。</div>`}
+          <div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2)">
+            <div style="font-weight:700;margin-bottom:8px">修改我的密码</div>
+            <div class="form-grid">
+              <div class="field"><label>当前密码</label><div class="input-wrap"><input class="input" id="pfPwOld" type="password" autocomplete="current-password"><button class="reveal" type="button" data-reveal="pfPwOld">${ICON.eye}</button></div></div><div></div>
+              <div class="field"><label>新密码</label><div class="input-wrap"><input class="input" id="pfPwNew" type="password" placeholder="4–64 位新密码" autocomplete="new-password"><button class="reveal" type="button" data-reveal="pfPwNew">${ICON.eye}</button></div></div>
+              <div class="field"><label>确认新密码</label><input class="input" id="pfPwNew2" type="password" autocomplete="new-password"></div>
+            </div>
+            <div class="form-actions">
+              <button class="btn primary" id="pfPwSave">${ICON.check} 修改密码</button>
+              <button class="btn ghost" id="pfLogout">${ICON.logout} 退出登录</button>
+              <span id="pfPwResult"></span>
+            </div>
+            <div class="hint">修改密码后，其它设备上该账号的登录会失效；当前浏览器会保持登录。</div>
+          </div>
+        </section>
+      </div>
+    </div>`;
+    view.querySelectorAll('[data-reveal]').forEach((b) => b.addEventListener('click', () => {
+      const inp = document.getElementById(b.dataset.reveal);
+      if (!inp) return;
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      b.innerHTML = show ? ICON.eyeOff : ICON.eye;
+    }));
+    const pm = view.querySelector('#pfPlaySave');
+    if (pm) pm.addEventListener('click', async () => {
+      const box = view.querySelector('#pfPlayResult');
+      try {
+        const res = await api('/api/auth/prefs', { method: 'POST', body: { playMode: view.querySelector('#pfPlayMode').value } });
+        if (res.user) { S.auth.user = res.user; }
+        if (box) box.innerHTML = '<span class="test-result ok">已保存</span>';
+        toast('默认播放方式已保存', 'ok', 2200);
+      } catch (e) { if (box) box.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; toast(e.message, 'err'); }
+    });
+    view.querySelector('#pfPwSave').addEventListener('click', async () => {
+      const oldPw = view.querySelector('#pfPwOld').value, np = view.querySelector('#pfPwNew').value, np2 = view.querySelector('#pfPwNew2').value;
+      const box = view.querySelector('#pfPwResult');
+      if (np !== np2) { box.innerHTML = '<span class="test-result err">两次新密码不一致</span>'; return; }
+      try {
+        const res = await api('/api/auth/password', { method: 'POST', body: { oldPassword: oldPw, newPassword: np } });
+        if (res.user) S.auth.user = res.user;
+        ['pfPwOld', 'pfPwNew', 'pfPwNew2'].forEach((id) => { const el = view.querySelector('#' + id); if (el) el.value = ''; });
+        box.innerHTML = '<span class="test-result ok">密码已修改</span>';
+        toast('密码已修改，其它设备上的该账号登录已失效', 'ok', 3000);
+      } catch (e) { box.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; }
+    });
+    view.querySelector('#pfLogout').addEventListener('click', async () => {
+      if (!confirm('确定退出当前登录？')) return;
+      try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch (e) {}
+      S.boot = null; S.auth = { configured: true, authenticated: false, user: null };
+      leaveView();
+      renderAuthScreen(true);
+    });
   }
 
   /* ============================================================
@@ -3359,47 +3603,52 @@
       <div class="auth-card">
         <div class="auth-brand"><div class="brand-mark">M</div><div><div class="brand-name">MetaStream</div><div class="brand-sub" id="brandSub">115 影视 · v${esc((S.boot && S.boot.version) || '')}</div></div></div>
         <div class="auth-icon">${ICON.lock}</div>
-        <h1>${setup ? '设置访问密码' : '欢迎回来'}</h1>
-        <p>${setup ? '首次使用需设置访问密码，只有输入密码的设备才能访问影视库与播放服务。' : (expired ? '登录状态已过期，请重新输入访问密码。' : '请输入访问密码以进入 MetaStream。')}</p>
+        <h1>${setup ? '创建管理员账号' : '欢迎回来'}</h1>
+        <p>${setup ? '首次使用需创建管理员账号，之后可在「账号管理」中为家人或朋友创建成员、访客账号并分配权限。' : (expired ? '登录状态已过期，请重新登录。' : '请输入账号与密码进入 MetaStream。')}</p>
         <form id="authForm" autocomplete="off">
-          <div class="field"><label>访问密码</label>
-            <div class="input-wrap"><input class="input" id="authPw" type="password" placeholder="${setup ? '设置 4–64 位密码' : '输入访问密码'}" autocomplete="${setup ? 'new-password' : 'current-password'}">
+          <div class="field"><label>${setup ? '管理员用户名' : '用户名'}</label>
+            <input class="input" id="authUser" value="${setup ? 'admin' : ''}" placeholder="${setup ? '默认 admin' : '输入用户名'}" autocomplete="username">
+          </div>
+          <div class="field"><label>${setup ? '密码' : '密码'}</label>
+            <div class="input-wrap"><input class="input" id="authPw" type="password" placeholder="${setup ? '设置 4–64 位密码' : '输入密码'}" autocomplete="${setup ? 'new-password' : 'current-password'}">
             <button class="reveal" type="button" id="authReveal">${ICON.eye}</button></div>
           </div>
           ${setup ? `<div class="field"><label>确认密码</label><input class="input" id="authPw2" type="password" placeholder="再次输入密码" autocomplete="new-password"></div>` : ''}
           <div class="auth-err hidden" id="authErr"></div>
-          <button class="btn primary lg" id="authSubmit" type="submit" style="width:100%;margin-top:6px">${setup ? '设置密码并进入' : '登录'}</button>
+          <button class="btn primary lg" id="authSubmit" type="submit" style="width:100%;margin-top:6px">${setup ? '创建管理员并进入' : '登录'}</button>
         </form>
-        <div class="auth-foot">${ICON.shield} 密码以加盐哈希保存在本地，会话签名有效期 30 天</div>
+        <div class="auth-foot">${ICON.shield} ${setup ? '密码以 PBKDF2 加盐哈希保存在本地，会话签名有效期 30 天' : '账号由管理员在后台创建；会话 Cookie 有效期 30 天'}</div>
       </div>
     </div>`;
-    const err = $('#authErr'), btn = $('#authSubmit'), pw = $('#authPw');
+    const err = $('#authErr'), btn = $('#authSubmit'), pw = $('#authPw'), un = $('#authUser');
     $('#authReveal').addEventListener('click', (e) => {
       const show = pw.type === 'password';
       pw.type = show ? 'text' : 'password';
       e.currentTarget.innerHTML = show ? ICON.eyeOff : ICON.eye;
     });
-    setTimeout(() => pw.focus(), 80);
+    setTimeout(() => { (setup ? un : (un.value ? pw : un)).focus(); }, 80);
     $('#authForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const username = (un.value || '').trim();
       const val = pw.value;
-      if (!val) { err.textContent = '请输入访问密码'; err.classList.remove('hidden'); return; }
+      if (!username) { err.textContent = '请输入用户名'; err.classList.remove('hidden'); return; }
+      if (!val) { err.textContent = '请输入密码'; err.classList.remove('hidden'); return; }
       if (setup) {
         const val2 = $('#authPw2').value;
         if (val !== val2) { err.textContent = '两次输入的密码不一致'; err.classList.remove('hidden'); return; }
       }
-      btn.disabled = true; btn.textContent = setup ? '正在设置…' : '正在验证…';
+      btn.disabled = true; btn.textContent = setup ? '正在创建…' : '正在登录…';
       err.classList.add('hidden');
       try {
-        await api(setup ? '/api/auth/setup' : '/api/auth/login', { method: 'POST', body: { password: val } });
+        const res = await api(setup ? '/api/auth/setup' : '/api/auth/login', { method: 'POST', body: { username, password: val } });
         S.authScreen = false;
-        S.auth = { configured: true, authenticated: true };
+        S.auth = { configured: true, authenticated: true, user: res.user || null };
         await bootApp();
       } catch (ex) {
         err.textContent = ex.message;
         err.classList.remove('hidden');
         btn.disabled = false;
-        btn.textContent = setup ? '设置密码并进入' : '登录';
+        btn.textContent = setup ? '创建管理员并进入' : '登录';
         pw.select();
       }
     });
@@ -3457,7 +3706,7 @@
      ============================================================ */
   async function logoutToAuth() {
     try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch (e) {}
-    S.boot = null; S.auth = { configured: true, authenticated: false }; S.authScreen = false;
+    S.boot = null; S.auth = { configured: true, authenticated: false, user: null }; S.authScreen = false;
     leaveView();
     renderAuthScreen(false);
   }
