@@ -1,0 +1,1577 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MetaStream — 把 115 网盘变成你的私人影视中心</title>
+<meta name="description" content="MetaStream：纯 Go 单文件 Web 影视中心。MoviePilot 风格发现页（TMDB / 豆瓣）、聚影资源防风控查找、115 分享转存与云下载、302 直链播放、全格式硬解转码、自动计划转存、多版本合并、桌面 / 手机 / TV 三端一致。" />
+<meta property="og:title" content="MetaStream — 115 网盘 302 影视中心" />
+<meta property="og:description" content="发现、转存、播放、管理，一套纯 Go 单文件影视中心。支持 Docker 部署、手机 / TV / Android 客户端与硬件加速。" />
+<meta property="og:type" content="website" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2300c8a0'/%3E%3Cpath d='M16 44V20h7l9 13 9-13h7v24h-7V31l-7 10h-4l-7-10v13z' fill='%23001a15'/%3E%3C/svg%3E" />
+<style>
+/* ===== MetaStream project skin (mirrors web/style.css) ===== */
+:root {
+  --accent: #00c8a0;
+  --accent-ink: #001a15;
+  --radius: 16px;
+  --radius-sm: 11px;
+  --font: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  --header-h: 68px;
+}
+html[data-theme="dark"] {
+  --bg: #0c0e13;
+  --bg-grad: radial-gradient(1100px 540px at 16% -12%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 62%),
+             radial-gradient(900px 500px at 92% 8%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 65%);
+  --panel: #141821;
+  --panel-2: #1b2130;
+  --panel-3: #232a3c;
+  --border: rgba(255, 255, 255, .08);
+  --border-strong: rgba(255, 255, 255, .16);
+  --text: #eef2f9;
+  --text-2: #b3bccd;
+  --muted: #8390a5;
+  --topbar-bg: rgba(12, 14, 19, .72);
+  --input-bg: #0f131b;
+  --shadow: 0 22px 60px rgba(0, 0, 0, .48);
+  --shadow-sm: 0 8px 24px rgba(0, 0, 0, .34);
+  --poster-bg: linear-gradient(150deg, #202739, #161b27);
+  --ok: #35d39a;
+  --warn: #ffb648;
+  --danger: #ff5d6c;
+  --code-bg: #0a0d13;
+  --glass: color-mix(in srgb, var(--panel) 68%, transparent);
+  --glass-strong: color-mix(in srgb, var(--panel) 86%, transparent);
+  --glow: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+html[data-theme="light"] {
+  --bg: #f1f3f8;
+  --bg-grad: radial-gradient(1100px 540px at 16% -12%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 62%),
+             radial-gradient(900px 500px at 92% 8%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 65%);
+  --panel: #ffffff;
+  --panel-2: #f4f6fb;
+  --panel-3: #e9edf5;
+  --border: rgba(15, 23, 42, .09);
+  --border-strong: rgba(15, 23, 42, .17);
+  --text: #131a26;
+  --text-2: #3d4a5f;
+  --muted: #68768e;
+  --topbar-bg: rgba(241, 243, 248, .76);
+  --input-bg: #ffffff;
+  --shadow: 0 22px 60px rgba(15, 23, 42, .14);
+  --shadow-sm: 0 8px 24px rgba(15, 23, 42, .09);
+  --poster-bg: linear-gradient(150deg, #dde3ef, #eef1f8);
+  --ok: #0e9f6e;
+  --warn: #c77a12;
+  --danger: #e0394a;
+  --code-bg: #0f1520;
+  --glass: color-mix(in srgb, var(--panel) 70%, transparent);
+  --glass-strong: color-mix(in srgb, var(--panel) 88%, transparent);
+  --glow: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: calc(var(--header-h) + 16px); }
+body {
+  margin: 0;
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.7;
+  color: var(--text);
+  background-color: var(--bg);
+  background-image: var(--bg-grad);
+  background-attachment: fixed;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+  transition: background-color .25s, color .25s;
+}
+body::before {
+  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: -1;
+  background-image: radial-gradient(rgba(255,255,255,.035) 1px, transparent 1px);
+  background-size: 26px 26px;
+  opacity: .5;
+}
+a { color: inherit; text-decoration: none; }
+button, input { font: inherit; color: inherit; }
+img, svg { display: block; }
+::selection { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--panel-3); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-track { background: transparent; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+.ic { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+.wrap { width: min(1180px, calc(100% - 40px)); margin: 0 auto; }
+.section { padding: 92px 0; position: relative; }
+.section.tight { padding: 64px 0; }
+.eyebrow {
+  display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px;
+  font-size: 12px; font-weight: 700; letter-spacing: 1.6px; text-transform: uppercase;
+  color: var(--accent);
+}
+.eyebrow::before { content: ""; width: 22px; height: 2px; background: var(--accent); border-radius: 2px; }
+h1, h2, h3, h4 { margin: 0; line-height: 1.22; letter-spacing: -.02em; }
+.sec-head { max-width: 720px; margin-bottom: 46px; }
+.sec-head h2 { font-size: clamp(28px, 4vw, 42px); font-weight: 800; }
+.sec-head p { margin: 14px 0 0; color: var(--text-2); font-size: 16px; line-height: 1.75; }
+.sec-head.center { margin-left: auto; margin-right: auto; text-align: center; }
+.sec-head.center .eyebrow { justify-content: center; }
+.grad-text { background: linear-gradient(100deg, var(--accent), color-mix(in srgb, var(--accent) 55%, #6ea8ff)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+
+/* ===== Header ===== */
+.site-header {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 80; height: var(--header-h);
+  background: var(--topbar-bg);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  border-bottom: 1px solid var(--border);
+}
+.header-inner { height: 100%; display: flex; align-items: center; gap: 22px; }
+.brand { display: flex; align-items: center; gap: 10px; flex: none; }
+.brand-mark {
+  width: 36px; height: 36px; border-radius: 11px;
+  display: grid; place-items: center; font-weight: 900; font-size: 19px; color: var(--accent-ink);
+  background: linear-gradient(140deg, var(--accent), color-mix(in srgb, var(--accent) 58%, #4f46e5));
+  box-shadow: 0 8px 20px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.brand-name { font-weight: 800; font-size: 17px; letter-spacing: .1px; }
+.brand-sub { font-size: 10.5px; color: var(--muted); letter-spacing: .6px; margin-top: -3px; }
+.nav { display: flex; align-items: center; gap: 4px; margin-left: 10px; }
+.nav a {
+  padding: 8px 13px; border-radius: 9px; color: var(--text-2); font-size: 13.5px; font-weight: 600;
+  transition: background .18s, color .18s;
+}
+.nav a:hover, .nav a.active { color: var(--text); background: var(--panel-2); }
+.header-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.ver-chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 9px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--accent); font-size: 12px; font-weight: 700; font-family: var(--mono);
+}
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 40px; padding: 0 16px; border-radius: 11px; font-weight: 650; font-size: 13.5px;
+  border: 1px solid var(--border-strong); background: var(--panel-2); color: var(--text);
+  cursor: pointer; white-space: nowrap; transition: transform .14s, background .18s, border-color .18s, box-shadow .18s;
+}
+.btn:hover { background: var(--panel-3); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+.btn:active { transform: translateY(1px); }
+.btn.primary {
+  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 76%, #0ea5e9));
+  color: var(--accent-ink); border-color: transparent;
+  box-shadow: 0 10px 26px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.btn.primary:hover { filter: brightness(1.06); background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 76%, #0ea5e9)); }
+.btn.ghost { background: transparent; }
+.btn.lg { height: 46px; padding: 0 22px; font-size: 14.5px; border-radius: 13px; }
+.btn.sm { height: 32px; padding: 0 11px; font-size: 12px; border-radius: 9px; }
+.icon-btn {
+  width: 38px; height: 38px; display: grid; place-items: center; border-radius: 11px;
+  border: 1px solid var(--border); background: var(--panel-2); color: var(--text-2); cursor: pointer;
+  transition: background .18s, color .18s, border-color .18s;
+}
+.icon-btn:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: var(--panel-3); }
+.icon-btn.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.menu-btn { display: none; }
+
+/* ===== Appearance popover ===== */
+.appearance {
+  position: fixed; top: calc(var(--header-h) + 10px); right: max(20px, calc((100vw - 1180px) / 2)); z-index: 90;
+  width: 316px; padding: 18px; border-radius: 18px;
+  background: var(--glass-strong); border: 1px solid var(--border-strong);
+  backdrop-filter: blur(26px) saturate(170%); -webkit-backdrop-filter: blur(26px) saturate(170%);
+  box-shadow: var(--shadow);
+  opacity: 0; visibility: hidden; transform: translateY(-8px) scale(.98); transform-origin: top right;
+  transition: opacity .18s, transform .18s, visibility .18s;
+}
+.appearance.open { opacity: 1; visibility: visible; transform: none; }
+.app-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.app-head strong { font-size: 13.5px; }
+.app-head span { font-size: 11px; color: var(--muted); }
+.app-block { margin-top: 14px; }
+.app-label { font-size: 11.5px; color: var(--muted); font-weight: 650; letter-spacing: .4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+.app-label code { font-family: var(--mono); font-size: 10.5px; color: var(--text-2); }
+.seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 4px; border-radius: 11px; background: var(--panel-2); border: 1px solid var(--border); }
+.seg button {
+  height: 30px; border: none; background: transparent; border-radius: 8px; cursor: pointer;
+  font-size: 12px; font-weight: 650; color: var(--text-2); display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+}
+.seg button .ic { width: 14px; height: 14px; }
+.seg button.active { background: var(--accent); color: var(--accent-ink); box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 26%, transparent); }
+.swatches { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.swatch {
+  width: 24px; height: 24px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0;
+  box-shadow: 0 0 0 1px var(--border-strong) inset, 0 3px 8px rgba(0,0,0,.16);
+  transition: transform .14s;
+}
+.swatch:hover { transform: scale(1.1); }
+.swatch.active { border-color: var(--text); }
+.swatch.bg-default { background: repeating-linear-gradient(135deg, var(--panel-3) 0 4px, var(--panel-2) 4px 8px); position: relative; }
+.swatch.bg-default::after { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: var(--text-2); opacity: .55; }
+.color-pick {
+  width: 28px; height: 28px; padding: 0; border: 1px dashed var(--border-strong); border-radius: 9px; background: transparent; cursor: pointer; overflow: hidden;
+}
+.color-pick::-webkit-color-swatch-wrapper { padding: 2px; }
+.color-pick::-webkit-color-swatch { border: none; border-radius: 6px; }
+.app-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.app-foot small { color: var(--muted); font-size: 11px; line-height: 1.5; }
+.link-btn { border: none; background: transparent; color: var(--accent); font-size: 12px; font-weight: 650; cursor: pointer; padding: 4px 2px; }
+.link-btn:hover { text-decoration: underline; }
+
+/* ===== Hero ===== */
+.hero { padding: calc(var(--header-h) + 66px) 0 64px; position: relative; overflow: hidden; }
+.hero::before {
+  content: ""; position: absolute; width: 720px; height: 720px; right: -280px; top: -260px; border-radius: 50%;
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 22%, transparent), transparent 68%);
+  pointer-events: none;
+}
+.hero-grid { display: grid; grid-template-columns: 1.06fr .94fr; gap: 52px; align-items: center; }
+.hero-copy, .hero-visual { min-width: 0; }
+.hero-badge {
+  display: inline-flex; align-items: center; gap: 9px; padding: 6px 12px 6px 8px; border-radius: 999px;
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--text-2); font-size: 12.5px; font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.hero-badge .pill { padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); font-family: var(--mono); font-size: 11px; font-weight: 700; }
+.hero h1 { margin: 22px 0 18px; font-size: clamp(38px, 4.8vw, 56px); font-weight: 850; letter-spacing: -.03em; line-height: 1.1; }
+.hero-sub { color: var(--text-2); font-size: clamp(16px, 1.6vw, 18px); line-height: 1.8; max-width: 560px; margin: 0 0 30px; }
+.hero-cta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 26px; }
+.hero-tags { display: flex; flex-wrap: wrap; gap: 8px; }
+.tag {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 65%, transparent); border: 1px solid var(--border); color: var(--text-2); font-size: 12px; font-weight: 550;
+}
+.tag .ic { width: 14px; height: 14px; color: var(--accent); }
+
+/* mock browser */
+.mock-shell { position: relative; }
+.mock-glow { position: absolute; inset: 12% -8% -10% -4%; background: radial-gradient(ellipse at center, var(--glow), transparent 66%); filter: blur(30px); z-index: 0; }
+.mock-window {
+  position: relative; z-index: 1; border-radius: 20px; overflow: hidden;
+  border: 1px solid var(--border-strong); background: var(--panel);
+  box-shadow: 0 32px 80px rgba(0, 0, 0, .42), 0 0 0 1px rgba(255,255,255,.03) inset;
+  transform: perspective(1400px) rotateY(-5deg) rotateX(1.5deg);
+  transition: transform .5s cubic-bezier(.2,.7,.2,1);
+}
+.mock-shell:hover .mock-window { transform: perspective(1400px) rotateY(-1.5deg) rotateX(0); }
+.mock-bar { height: 38px; display: flex; align-items: center; gap: 7px; padding: 0 14px; background: var(--panel-2); border-bottom: 1px solid var(--border); }
+.mock-bar i { width: 9px; height: 9px; border-radius: 50%; background: var(--panel-3); }
+.mock-bar i:nth-child(1) { background: #ff6b6b; opacity: .8; }
+.mock-bar i:nth-child(2) { background: #ffbf47; opacity: .8; }
+.mock-bar i:nth-child(3) { background: #34d399; opacity: .8; }
+.mock-url {
+  margin: 0 auto; padding: 3px 26px; border-radius: 7px; background: var(--input-bg); border: 1px solid var(--border);
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted); display: flex; align-items: center; gap: 7px;
+}
+.mock-url .dot-live { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 18%, transparent); }
+.mock-app { display: grid; grid-template-columns: 120px 1fr; min-height: 352px; font-size: 11px; }
+.mock-side { padding: 14px 10px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
+.mock-brand { display: flex; align-items: center; gap: 7px; padding: 0 6px 12px; }
+.mock-brand b { width: 22px; height: 22px; border-radius: 7px; background: linear-gradient(140deg, var(--accent), color-mix(in srgb, var(--accent) 55%, #4f46e5)); color: var(--accent-ink); display: grid; place-items: center; font-size: 12px; }
+.mock-brand span { font-weight: 800; font-size: 12px; }
+.mock-nav { display: flex; align-items: center; gap: 7px; padding: 7px 8px; border-radius: 8px; color: var(--text-2); font-weight: 600; }
+.mock-nav .ic { width: 14px; height: 14px; opacity: .85; }
+.mock-nav.active { color: var(--text); background: color-mix(in srgb, var(--accent) 15%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent) inset; }
+.mock-nav.active .ic { color: var(--accent); }
+.mock-side-foot { margin-top: auto; padding: 8px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--border); display: flex; align-items: center; gap: 7px; }
+.mock-side-foot .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+.mock-side-foot small { color: var(--muted); font-size: 10px; }
+.mock-main { padding: 14px 16px; min-width: 0; background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 4%, transparent), transparent 42%); }
+.mock-top { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+.mock-top-title { font-weight: 800; font-size: 14px; }
+.mock-search { flex: 1; height: 28px; border-radius: 8px; border: 1px solid var(--border); background: var(--input-bg); display: flex; align-items: center; gap: 6px; padding: 0 9px; color: var(--muted); font-size: 10.5px; }
+.mock-search .ic { width: 12px; height: 12px; }
+.mock-avatar { width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(140deg, var(--accent), color-mix(in srgb, var(--accent) 50%, #6366f1)); opacity: .9; }
+.mock-chips { display: flex; gap: 5px; margin-bottom: 12px; flex-wrap: wrap; }
+.mock-chip { padding: 3px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); font-size: 9.5px; color: var(--text-2); font-weight: 600; }
+.mock-chip.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.mock-section { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 9px; }
+.mock-section b { font-size: 12px; }
+.mock-section span { font-size: 9.5px; color: var(--muted); }
+.mock-posters { display: grid; grid-template-columns: repeat(4, 1fr); gap: 9px; }
+.mock-poster { position: relative; aspect-ratio: 2 / 2.85; border-radius: 10px; overflow: hidden; border: 1px solid var(--border); box-shadow: 0 8px 18px rgba(0,0,0,.22); }
+.mock-poster::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, transparent 38%, rgba(4,8,14,.82)); }
+.mock-poster span { position: absolute; left: 7px; right: 7px; bottom: 6px; z-index: 1; color: #fff; font-size: 9px; font-weight: 700; text-shadow: 0 1px 4px rgba(0,0,0,.5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mock-poster .quality { position: absolute; top: 6px; left: 6px; z-index: 1; padding: 1px 5px; border-radius: 5px; background: rgba(0,0,0,.55); backdrop-filter: blur(6px); color: #fff; font-size: 8px; font-weight: 700; font-family: var(--mono); }
+.p1 { background: linear-gradient(155deg, #28354f 0%, #1a2338 42%, #0d1320 100%), radial-gradient(circle at 70% 25%, color-mix(in srgb, #38bdf8 55%, transparent), transparent 50%); background-blend-mode: screen; }
+.p2 { background: radial-gradient(circle at 28% 26%, #f59e0b 0%, #b45309 26%, #3b1d0b 58%, #120b08 100%); }
+.p3 { background: radial-gradient(circle at 70% 30%, #34d399 0%, #0f766e 32%, #082f2b 62%, #05100f 100%); }
+.p4 { background: radial-gradient(circle at 30% 32%, #a78bfa 0%, #6d28d9 30%, #2a155e 60%, #0d0820 100%); }
+.mock-float {
+  position: absolute; z-index: 3; display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-radius: 12px;
+  background: var(--glass-strong); border: 1px solid var(--border-strong); box-shadow: var(--shadow-sm);
+  backdrop-filter: blur(18px) saturate(160%); -webkit-backdrop-filter: blur(18px) saturate(160%);
+  font-size: 11.5px; font-weight: 650; animation: float 5.5s ease-in-out infinite;
+}
+.mock-float .ic { width: 15px; height: 15px; color: var(--accent); }
+.mock-float small { display: block; font-size: 9.5px; color: var(--muted); font-weight: 550; }
+.mf-1 { top: 42px; right: -18px; animation-delay: -1s; }
+.mf-2 { bottom: 52px; left: -24px; animation-delay: -3s; }
+@keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
+
+/* stats strip */
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 54px; }
+.stat { padding: 18px 20px; border-radius: var(--radius); background: var(--glass); border: 1px solid var(--border); backdrop-filter: blur(16px); }
+.stat b { display: block; font-size: 24px; font-weight: 850; letter-spacing: -.02em; line-height: 1.2; }
+.stat span { color: var(--muted); font-size: 12.5px; }
+
+/* ===== Features ===== */
+.features-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+.feature {
+  position: relative; padding: 24px 22px; border-radius: var(--radius);
+  background: var(--glass); border: 1px solid var(--border);
+  backdrop-filter: blur(16px) saturate(150%); -webkit-backdrop-filter: blur(16px) saturate(150%);
+  transition: transform .22s, border-color .22s, box-shadow .22s, background .22s;
+  overflow: hidden;
+}
+.feature::before {
+  content: ""; position: absolute; inset: 0 0 auto 0; height: 1px;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 55%, transparent), transparent);
+  opacity: 0; transition: opacity .22s;
+}
+.feature:hover { transform: translateY(-4px); border-color: color-mix(in srgb, var(--accent) 32%, var(--border)); box-shadow: var(--shadow-sm); }
+.feature:hover::before { opacity: 1; }
+.feature .fic {
+  width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; margin-bottom: 16px;
+  background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.feature .fic .ic { width: 21px; height: 21px; }
+.feature h3 { font-size: 17px; font-weight: 750; margin-bottom: 8px; }
+.feature p { margin: 0; color: var(--text-2); font-size: 13.5px; line-height: 1.72; }
+.feature .fmeta { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px; }
+.mini-tag { font-size: 10.5px; font-weight: 650; padding: 3px 8px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); }
+
+/* ===== Flow ===== */
+.flow-wrap { position: relative; }
+.flow-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+.flow-step {
+  position: relative; padding: 22px 20px; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+.flow-step .num {
+  width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; font-family: var(--mono); font-weight: 800; font-size: 12.5px;
+  color: var(--accent-ink); background: var(--accent); margin-bottom: 14px;
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.flow-step h3 { font-size: 15.5px; margin-bottom: 7px; }
+.flow-step p { margin: 0; color: var(--text-2); font-size: 13px; line-height: 1.68; }
+.flow-step:not(:last-child)::after {
+  content: "→"; position: absolute; right: -15px; top: 50%; transform: translateY(-50%); z-index: 2;
+  width: 26px; height: 26px; display: grid; place-items: center; border-radius: 50%;
+  background: var(--panel-2); border: 1px solid var(--border-strong); color: var(--accent); font-size: 13px; font-weight: 800;
+}
+
+/* ===== Playback split ===== */
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 44px; align-items: center; }
+.pipeline { display: flex; flex-direction: column; gap: 10px; margin-top: 24px; }
+.pipe-item {
+  display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px; border-radius: 13px;
+  background: var(--glass); border: 1px solid var(--border);
+}
+.pipe-item .pi-ic { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; flex: none; background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent); }
+.pipe-item b { display: block; font-size: 14px; margin-bottom: 2px; }
+.pipe-item span { color: var(--text-2); font-size: 12.8px; line-height: 1.6; }
+.pipe-item code { font-family: var(--mono); font-size: 11.5px; padding: 1px 5px; border-radius: 5px; background: var(--panel-3); color: var(--text); }
+.device-stage { position: relative; }
+.device-stage::before { content: ""; position: absolute; inset: 8% 6%; background: radial-gradient(ellipse, var(--glow), transparent 70%); filter: blur(28px); }
+.tv-frame {
+  position: relative; z-index: 1; margin: 0 auto; width: 88%; aspect-ratio: 16 / 9.4; border-radius: 14px; overflow: hidden;
+  border: 6px solid #0b0e14; background: #080b11; box-shadow: 0 26px 60px rgba(0,0,0,.46);
+}
+html[data-theme="light"] .tv-frame { border-color: #1a2232; }
+.tv-screen { position: absolute; inset: 0; background: radial-gradient(circle at 30% 20%, #2c3f63, #111827 42%, #06090f 100%); display: flex; flex-direction: column; justify-content: flex-end; }
+.tv-hero { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(6,9,15,.92) 0%, rgba(6,9,15,.55) 46%, transparent 80%); }
+.tv-copy { position: relative; z-index: 1; padding: 8% 7%; color: #fff; max-width: 74%; }
+.tv-copy small { font-family: var(--mono); color: #7ff3da; font-size: 9px; letter-spacing: 1px; }
+.tv-copy b { display: block; font-size: clamp(15px, 2vw, 22px); margin: 4px 0 5px; line-height: 1.2; }
+.tv-copy p { margin: 0 0 9px; font-size: 9.5px; opacity: .72; line-height: 1.55; }
+.tv-btns { display: flex; gap: 6px; }
+.tv-btns span { padding: 4px 10px; border-radius: 5px; font-size: 8.5px; font-weight: 700; background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.16); }
+.tv-btns span:first-child { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.tv-controls { position: relative; z-index: 1; margin: 0 6% 4.5%; padding: 7px 9px; border-radius: 9px; background: rgba(8,11,17,.62); border: 1px solid rgba(255,255,255,.13); backdrop-filter: blur(10px); color: #fff; }
+.tv-progress { height: 3px; border-radius: 3px; background: rgba(255,255,255,.18); margin-bottom: 6px; position: relative; }
+.tv-progress::after { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 38%; border-radius: 3px; background: var(--accent); }
+.tv-progress i { position: absolute; left: 38%; top: 50%; width: 8px; height: 8px; border-radius: 50%; background: #fff; transform: translate(-50%, -50%); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 30%, transparent); }
+.tv-meta { display: flex; justify-content: space-between; font-size: 8px; opacity: .78; font-family: var(--mono); }
+.phone-frame {
+  position: absolute; z-index: 2; right: 0; bottom: -34px; width: 27%; aspect-ratio: 9 / 17; border-radius: 18px; padding: 5px;
+  background: #0b0e14; border: 1px solid rgba(255,255,255,.15); box-shadow: 0 22px 50px rgba(0,0,0,.5); transform: rotate(4deg);
+}
+.phone-screen { width: 100%; height: 100%; border-radius: 13px; overflow: hidden; background: #070a10; position: relative; display: flex; align-items: center; justify-content: center; }
+.phone-screen::before { content: ""; position: absolute; inset: 0; background: radial-gradient(circle at 50% 35%, color-mix(in srgb, var(--accent) 55%, #0b1020), #05070c 72%); }
+.phone-play { position: relative; z-index: 1; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.26); color: #fff; backdrop-filter: blur(8px); }
+.phone-play .ic { width: 15px; height: 15px; fill: currentColor; stroke: none; margin-left: 2px; }
+.phone-badge { position: absolute; z-index: 2; left: 6%; right: 6%; bottom: 12%; color: #fff; }
+.phone-badge b { display: block; font-size: 8px; margin-bottom: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.phone-badge i { display: block; height: 2px; border-radius: 2px; background: rgba(255,255,255,.2); position: relative; }
+.phone-badge i::after { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 44%; background: var(--accent); border-radius: 2px; }
+.device-caption { text-align: center; margin-top: 48px; color: var(--muted); font-size: 12.5px; }
+
+/* ===== Deploy ===== */
+.deploy-grid { display: grid; grid-template-columns: 1.08fr .92fr; gap: 22px; align-items: start; }
+.code-card { border-radius: var(--radius); overflow: hidden; border: 1px solid var(--border-strong); background: var(--code-bg); box-shadow: var(--shadow); color: #dfe7f4; }
+.code-head { display: flex; align-items: center; gap: 8px; padding: 11px 14px; background: rgba(255,255,255,.045); border-bottom: 1px solid rgba(255,255,255,.08); }
+.code-head .fname { font-family: var(--mono); font-size: 11.5px; color: #9fb0c8; }
+.code-head .copy-btn {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px; border-radius: 7px;
+  border: 1px solid rgba(255,255,255,.12); background: rgba(255,255,255,.05); color: #c7d2e2; font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.code-head .copy-btn:hover { background: rgba(255,255,255,.1); color: #fff; }
+.code-head .copy-btn .ic { width: 13px; height: 13px; }
+pre { margin: 0; padding: 18px 18px 20px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.85; color: #d4deec; }
+pre .c { color: #7f8ea6; }
+pre .k { color: #7ff3da; }
+pre .s { color: #ffcf87; }
+pre .p { color: #8fb4ff; }
+.deploy-cards { display: grid; gap: 12px; }
+.deploy-card { padding: 18px 18px; border-radius: 14px; background: var(--glass); border: 1px solid var(--border); display: flex; gap: 14px; align-items: flex-start; }
+.deploy-card .dc-ic { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; flex: none; background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent); }
+.deploy-card b { display: block; font-size: 14.5px; margin-bottom: 4px; }
+.deploy-card p { margin: 0; color: var(--text-2); font-size: 12.8px; line-height: 1.65; }
+.deploy-card code { font-family: var(--mono); font-size: 11px; padding: 1px 5px; border-radius: 5px; background: var(--panel-3); color: var(--text); }
+
+/* ===== Wiki ===== */
+.wiki-section { background: color-mix(in srgb, var(--panel) 36%, transparent); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); backdrop-filter: blur(8px); }
+.wiki-layout { display: grid; grid-template-columns: 252px minmax(0, 1fr); gap: 26px; align-items: start; }
+.wiki-side { position: sticky; top: calc(var(--header-h) + 18px); display: flex; flex-direction: column; gap: 12px; }
+.wiki-search { position: relative; }
+.wiki-search .ic { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); width: 15px; height: 15px; color: var(--muted); pointer-events: none; }
+.wiki-search input {
+  width: 100%; height: 38px; padding: 0 12px 0 34px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--input-bg); outline: none; font-size: 13px; transition: border-color .18s, box-shadow .18s;
+}
+.wiki-search input:focus { border-color: color-mix(in srgb, var(--accent) 60%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.wiki-toc { display: flex; flex-direction: column; gap: 2px; padding: 8px; border-radius: 14px; background: var(--glass); border: 1px solid var(--border); max-height: calc(100vh - var(--header-h) - 130px); overflow-y: auto; }
+.wiki-toc a {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; color: var(--text-2); font-size: 12.8px; font-weight: 600;
+  transition: background .16s, color .16s;
+}
+.wiki-toc a:hover { background: var(--panel-2); color: var(--text); }
+.wiki-toc a .n { font-family: var(--mono); font-size: 10px; color: var(--muted); width: 18px; flex: none; }
+.wiki-toc a.active { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); }
+.wiki-toc a.active .n { color: var(--accent); }
+.wiki-side-note { padding: 11px 13px; border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent); font-size: 11.8px; color: var(--text-2); line-height: 1.65; }
+.wiki-side-note b { color: var(--accent); }
+.wiki-content { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.wiki-article {
+  border-radius: var(--radius); background: var(--glass); border: 1px solid var(--border); overflow: hidden;
+  backdrop-filter: blur(16px) saturate(150%); -webkit-backdrop-filter: blur(16px) saturate(150%);
+  transition: border-color .2s;
+}
+.wiki-article[open] { border-color: color-mix(in srgb, var(--accent) 24%, var(--border)); background: var(--panel); }
+.wiki-article summary {
+  list-style: none; cursor: pointer; padding: 18px 22px; display: flex; align-items: center; gap: 12px;
+  font-size: 16px; font-weight: 750; user-select: none;
+}
+.wiki-article summary::-webkit-details-marker { display: none; }
+.wiki-article summary .w-idx { font-family: var(--mono); font-size: 11px; color: var(--accent); width: 26px; flex: none; }
+.wiki-article summary .chev { margin-left: auto; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); transition: transform .2s, background .2s; flex: none; }
+.wiki-article summary .chev .ic { width: 14px; height: 14px; }
+.wiki-article[open] summary .chev { transform: rotate(180deg); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.wiki-body { padding: 0 22px 22px 60px; color: var(--text-2); font-size: 13.8px; line-height: 1.82; }
+.wiki-body p { margin: 0 0 12px; }
+.wiki-body p:last-child { margin-bottom: 0; }
+.wiki-body h4 { font-size: 14px; color: var(--text); margin: 18px 0 7px; letter-spacing: 0; }
+.wiki-body ul, .wiki-body ol { margin: 0 0 12px; padding-left: 20px; }
+.wiki-body li { margin-bottom: 5px; }
+.wiki-body li::marker { color: var(--accent); }
+.wiki-body code { font-family: var(--mono); font-size: 12px; padding: 1.5px 6px; border-radius: 5px; background: var(--panel-3); color: var(--text); word-break: break-word; }
+.wiki-body a { color: var(--accent); font-weight: 600; }
+.wiki-body a:hover { text-decoration: underline; }
+.wiki-body strong { color: var(--text); font-weight: 700; }
+.wiki-note { padding: 12px 14px; border-radius: 11px; background: var(--panel-2); border: 1px solid var(--border); font-size: 12.8px; margin: 12px 0; }
+.wiki-note.accent { background: color-mix(in srgb, var(--accent) 8%, transparent); border-color: color-mix(in srgb, var(--accent) 22%, transparent); }
+.wiki-table { width: 100%; border-collapse: collapse; margin: 10px 0 14px; font-size: 12.8px; }
+.wiki-table th, .wiki-table td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.wiki-table th { color: var(--text); font-weight: 700; background: var(--panel-2); white-space: nowrap; }
+.wiki-table tr:last-child td { border-bottom: none; }
+.wiki-empty { display: none; padding: 26px; text-align: center; color: var(--muted); font-size: 13px; border: 1px dashed var(--border-strong); border-radius: var(--radius); }
+.wiki-empty.show { display: block; }
+
+/* ===== Footer ===== */
+.site-footer { padding: 42px 0 36px; color: var(--muted); font-size: 12.5px; }
+.footer-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 28px; flex-wrap: wrap; padding-bottom: 24px; border-bottom: 1px solid var(--border); }
+.footer-brand { max-width: 380px; }
+.footer-brand .brand { margin-bottom: 10px; }
+.footer-brand p { margin: 0; line-height: 1.7; }
+.footer-links { display: flex; gap: 42px; flex-wrap: wrap; }
+.footer-col b { display: block; color: var(--text-2); font-size: 12px; margin-bottom: 8px; letter-spacing: .3px; }
+.footer-col a { display: block; padding: 3px 0; color: var(--muted); transition: color .16s; }
+.footer-col a:hover { color: var(--accent); }
+.footer-bottom { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding-top: 18px; font-size: 12px; }
+.footer-bottom .note { max-width: 720px; line-height: 1.65; }
+
+/* reveal */
+.reveal { opacity: 0; transform: translateY(18px); transition: opacity .6s cubic-bezier(.2,.7,.2,1), transform .6s cubic-bezier(.2,.7,.2,1); }
+.reveal.in { opacity: 1; transform: none; }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition-duration: .01ms !important; }
+  .reveal { opacity: 1; transform: none; }
+}
+
+/* ===== Responsive ===== */
+@media (max-width: 1040px) {
+  .hero-grid { gap: 34px; }
+  .mock-app { grid-template-columns: 102px 1fr; }
+  .features-grid { grid-template-columns: repeat(2, 1fr); }
+  .flow-grid { grid-template-columns: repeat(2, 1fr); gap: 18px; }
+  .flow-step:nth-child(2)::after { display: none; }
+  .wiki-layout { grid-template-columns: 220px minmax(0, 1fr); }
+}
+@media (max-width: 860px) {
+  :root { --header-h: 62px; }
+  .nav { display: none; position: fixed; top: var(--header-h); left: 0; right: 0; flex-direction: column; align-items: stretch; gap: 4px; padding: 12px 20px 16px; background: var(--topbar-bg); backdrop-filter: blur(22px); border-bottom: 1px solid var(--border); }
+  .nav.open { display: flex; }
+  .nav a { padding: 11px 12px; }
+  .menu-btn { display: grid; }
+  .ver-chip { display: none; }
+  .hero { padding-top: calc(var(--header-h) + 42px); }
+  .hero-grid { grid-template-columns: 1fr; gap: 42px; }
+  .hero-sub { max-width: none; }
+  .mock-window { transform: none; }
+  .mock-shell:hover .mock-window { transform: none; }
+  .mf-1 { right: 6px; top: 32px; }
+  .mf-2 { left: 6px; bottom: 26px; }
+  .stats { grid-template-columns: repeat(2, 1fr); }
+  .split { grid-template-columns: 1fr; gap: 38px; }
+  .deploy-grid { grid-template-columns: 1fr; }
+  .wiki-layout { grid-template-columns: 1fr; }
+  .wiki-side { position: static; }
+  .wiki-toc { flex-direction: row; overflow-x: auto; max-height: none; padding: 6px; }
+  .wiki-toc a { flex: none; white-space: nowrap; }
+  .wiki-side-note { display: none; }
+  .wiki-body { padding: 0 18px 20px; }
+  .wiki-article summary { padding: 16px 18px; }
+  .appearance { right: 16px; left: 16px; width: auto; }
+}
+@media (max-width: 560px) {
+  .wrap { width: calc(100% - 28px); }
+  .section { padding: 66px 0; }
+  .features-grid { grid-template-columns: 1fr; }
+  .flow-grid { grid-template-columns: 1fr; }
+  .flow-step:not(:last-child)::after { display: none; }
+  .hero h1 { font-size: clamp(32px, 9.4vw, 44px); }
+  .hero-cta .btn { flex: 1 1 auto; }
+  .header-actions .btn { display: none; }
+  .brand-sub { display: none; }
+  .mock-app { grid-template-columns: 1fr; }
+  .mock-side { display: none; }
+  .mock-posters { grid-template-columns: repeat(2, 1fr); }
+  .stat { padding: 14px 15px; }
+  .stat b { font-size: 20px; }
+  .tv-frame { width: 94%; }
+  .phone-frame { width: 29%; bottom: -26px; }
+  .footer-links { gap: 26px; }
+}
+</style>
+</head>
+<body>
+
+<!-- inline icon sprite -->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <symbol id="i-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.6 3 8 7 10 4-2 7-5.4 7-10V6z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></symbol>
+  <symbol id="i-devices" viewBox="0 0 24 24"><rect x="2" y="4" width="14" height="10" rx="2"/><path d="M6 18h6M9 14v4"/><rect x="16" y="8" width="6" height="12" rx="1.6"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8z"/></symbol>
+  <symbol id="i-captions" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10 10.5c-.6-.5-1.3-.7-2-.7-1.6 0-2.8 1-2.8 2.2s1.2 2.2 2.8 2.2c.7 0 1.4-.2 2-.7"/><path d="M17.5 10.5c-.6-.5-1.3-.7-2-.7-1.6 0-2.8 1-2.8 2.2s1.2 2.2 2.8 2.2c.7 0 1.4-.2 2-.7"/></symbol>
+  <symbol id="i-log" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 12h7M9 16h5"/></symbol>
+  <symbol id="i-docker" viewBox="0 0 24 24"><path d="M4 12h13v4a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"/><path d="M7 12V9h3v3M10 9V6h3v3M13 9h3v3M16 9h3M4 12c-1.2 0-2 .5-2.5 1.5"/></symbol>
+  <symbol id="i-android" viewBox="0 0 24 24"><path d="m6 10 1.5-2.8M18 10l-1.5-2.8"/><path d="M7 10h10a1 1 0 0 1 1 1v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4v-5a1 1 0 0 1 1-1z"/><path d="M9 12v3M15 12v3"/></symbol>
+  <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 0 0 0 18h1.4a2 2 0 0 0 1.4-3.4c-.7-.7-.2-1.9.8-1.9H18a3 3 0 0 0 3-3A9 9 0 0 0 12 3z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7.2" r="1"/><circle cx="14.5" cy="7.5" r="1"/><circle cx="17" cy="11" r="1"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12.5 5 5L20 6.5"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path d="M9 19c-4.5 1.5-4.5-2.3-6-2.8m12 5v-3.6c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.7 4.7 0 0 0-1.3-3.3 4.4 4.4 0 0 0-.1-3.3s-1.4-.5-4.6 1.7a13 13 0 0 0-6.8 0C4.9.5 3.5 1 3.5 1a4.4 4.4 0 0 0-.1 3.3A4.7 4.7 0 0 0 2 7.6c0 4.6 2.7 5.7 5.5 6-.4.3-.7.8-.8 1.5-.7.3-2.6 1-3.7-1.1"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 15.5A8.5 8.5 0 0 1 8.5 4a8.5 8.5 0 1 0 11.5 11.5z"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8M16 7l2 2M13 10l2 2"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v2M15 3v2M9 19v2M15 19v2M3 9h2M3 15h2M19 9h2M19 15h2"/></symbol>
+  <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6M4 11.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></symbol>
+</svg>
+
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="#top" aria-label="MetaStream 首页">
+      <span class="brand-mark">M</span>
+      <span>
+        <span class="brand-name">MetaStream</span>
+        <span class="brand-sub">115 网盘 302 影视中心</span>
+      </span>
+    </a>
+    <nav class="nav" id="mainNav" aria-label="主导航">
+      <a href="#features">特性</a>
+      <a href="#flow">工作流</a>
+      <a href="#playback">播放</a>
+      <a href="#deploy">部署</a>
+      <a href="#wiki">Wiki</a>
+    </nav>
+    <div class="header-actions">
+      <span class="ver-chip">v0.3.4</span>
+      <button class="icon-btn" id="appearanceBtn" type="button" aria-label="外观与主题色" aria-expanded="false" aria-controls="appearancePanel">
+        <svg class="ic"><use href="#i-palette"/></svg>
+      </button>
+      <a class="btn ghost" href="https://github.com/cvpia/MetaStream" target="_blank" rel="noopener">
+        <svg class="ic"><use href="#i-github"/></svg> GitHub
+      </a>
+      <a class="btn primary" href="#deploy">快速开始</a>
+      <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="打开导航" aria-expanded="false">
+        <svg class="ic"><use href="#i-menu"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<!-- 外观面板：与项目系统设置同款皮肤调节 -->
+<div class="appearance" id="appearancePanel" role="dialog" aria-label="外观与主题色设置">
+  <div class="app-head">
+    <strong>外观与主题色</strong>
+    <span>与 MetaStream 同款皮肤</span>
+  </div>
+  <div class="app-block">
+    <div class="app-label"><span>主题</span></div>
+    <div class="seg" id="themeSeg" role="group" aria-label="主题">
+      <button type="button" data-theme-pref="dark"><svg class="ic"><use href="#i-moon"/></svg>深色</button>
+      <button type="button" data-theme-pref="light"><svg class="ic"><use href="#i-sun"/></svg>浅色</button>
+      <button type="button" data-theme-pref="system"><svg class="ic"><use href="#i-monitor"/></svg>系统</button>
+    </div>
+  </div>
+  <div class="app-block">
+    <div class="app-label"><span>主题色</span><code id="accentHex">#00C8A0</code></div>
+    <div class="swatches" id="accentSwatches" role="group" aria-label="主题色预设">
+      <button type="button" class="swatch" data-accent="#00c8a0" style="background:#00c8a0" title="默认青绿"></button>
+      <button type="button" class="swatch" data-accent="#38bdf8" style="background:#38bdf8" title="天空蓝"></button>
+      <button type="button" class="swatch" data-accent="#8b7cff" style="background:#8b7cff" title="暮紫"></button>
+      <button type="button" class="swatch" data-accent="#f59e0b" style="background:#f59e0b" title="琥珀"></button>
+      <button type="button" class="swatch" data-accent="#ff5d6c" style="background:#ff5d6c" title="珊瑚红"></button>
+      <button type="button" class="swatch" data-accent="#35d39a" style="background:#35d39a" title="薄荷"></button>
+      <button type="button" class="swatch" data-accent="#e879f9" style="background:#e879f9" title="霓虹粉"></button>
+      <input type="color" class="color-pick" id="accentPicker" value="#00c8a0" title="自定义主题色" aria-label="自定义主题色" />
+    </div>
+  </div>
+  <div class="app-block">
+    <div class="app-label"><span>页面背景色</span><code id="bgHex">默认</code></div>
+    <div class="swatches" id="bgSwatches" role="group" aria-label="背景色预设">
+      <button type="button" class="swatch bg-default active" data-bg="" title="默认背景"></button>
+      <button type="button" class="swatch" data-bg="#0f172a" style="background:#0f172a" title="夜蓝"></button>
+      <button type="button" class="swatch" data-bg="#14110f" style="background:#14110f" title="曜石"></button>
+      <button type="button" class="swatch" data-bg="#0d1a17" style="background:#0d1a17" title="深松"></button>
+      <button type="button" class="swatch" data-bg="#f5f1ea" style="background:#f5f1ea" title="暖米白"></button>
+      <button type="button" class="swatch" data-bg="#e8f1f4" style="background:#e8f1f4" title="雾蓝"></button>
+      <input type="color" class="color-pick" id="bgPicker" value="#10141c" title="自定义背景色" aria-label="自定义背景色" />
+    </div>
+  </div>
+  <div class="app-foot">
+    <small>设置仅保存在当前浏览器<br/>与软件内「设置 → 外观皮肤」一致</small>
+    <button type="button" class="link-btn" id="resetAppearance">恢复默认</button>
+  </div>
+</div>
+
+<main id="top">
+  <!-- ================= HERO ================= -->
+  <section class="hero">
+    <div class="wrap">
+      <div class="hero-grid">
+        <div class="hero-copy reveal">
+          <div class="hero-badge">
+            <span class="pill">v0.3.4</span>
+            <span>纯 Go 单文件 · 115 网盘 302 影视中心</span>
+          </div>
+          <h1>把 115 网盘，<br/>变成你的<span class="grad-text">私人影视中心</span></h1>
+          <p class="hero-sub">从发现、查资源、转存、整理到播放，一套跑在浏览器里的完整影视工作流。MoviePilot 风格分类、聚影防风控查找、115 云下载与 302 原画直连，桌面 / 手机 / TV 三端一致。</p>
+          <div class="hero-cta">
+            <a class="btn primary lg" href="#deploy"><svg class="ic"><use href="#i-play"/></svg> 快速部署</a>
+            <a class="btn lg" href="#wiki"><svg class="ic"><use href="#i-log"/></svg> 阅读 Wiki</a>
+            <a class="btn ghost lg" href="https://github.com/cvpia/MetaStream" target="_blank" rel="noopener"><svg class="ic"><use href="#i-github"/></svg> 查看源码</a>
+          </div>
+          <div class="hero-tags">
+            <span class="tag"><svg class="ic"><use href="#i-check"/></svg> 零外部运行时依赖</span>
+            <span class="tag"><svg class="ic"><use href="#i-check"/></svg> SQLite 持久化</span>
+            <span class="tag"><svg class="ic"><use href="#i-check"/></svg> Docker / NAS 硬解</span>
+            <span class="tag"><svg class="ic"><use href="#i-check"/></svg> 液态玻璃外观</span>
+          </div>
+        </div>
+
+        <div class="hero-visual reveal">
+          <div class="mock-shell">
+            <div class="mock-glow"></div>
+            <div class="mock-window" aria-hidden="true">
+              <div class="mock-bar">
+                <i></i><i></i><i></i>
+                <div class="mock-url"><span class="dot-live"></span> localhost:8080/#/discover</div>
+                <span style="width:24px"></span>
+              </div>
+              <div class="mock-app">
+                <aside class="mock-side">
+                  <div class="mock-brand"><b>M</b><span>MetaStream</span></div>
+                  <div class="mock-nav active"><svg class="ic"><use href="#i-compass"/></svg> 发现</div>
+                  <div class="mock-nav"><svg class="ic"><use href="#i-folder"/></svg> 影视库</div>
+                  <div class="mock-nav"><svg class="ic"><use href="#i-clock"/></svg> 自动计划</div>
+                  <div class="mock-nav"><svg class="ic"><use href="#i-log"/></svg> 日志中心</div>
+                  <div class="mock-nav"><svg class="ic"><use href="#i-palette"/></svg> 外观设置</div>
+                  <div class="mock-side-foot"><span class="dot"></span><small>115 已连接</small></div>
+                </aside>
+                <div class="mock-main">
+                  <div class="mock-top">
+                    <span class="mock-top-title">发现</span>
+                    <div class="mock-search"><svg class="ic"><use href="#i-search"/></svg> 搜索电影、剧集…</div>
+                    <span class="mock-avatar"></span>
+                  </div>
+                  <div class="mock-chips">
+                    <span class="mock-chip on">热门</span><span class="mock-chip">高分</span><span class="mock-chip">正在热映</span><span class="mock-chip">华语</span><span class="mock-chip">欧美</span><span class="mock-chip">日韩</span><span class="mock-chip">动画</span>
+                  </div>
+                  <div class="mock-section"><b>本周热门</b><span>TMDB · 豆瓣双源</span></div>
+                  <div class="mock-posters">
+                    <div class="mock-poster p1"><span class="quality">2160p</span><span>沙丘 2</span></div>
+                    <div class="mock-poster p2"><span class="quality">4K</span><span>奥本海默</span></div>
+                    <div class="mock-poster p3"><span class="quality">WEB</span><span>繁花</span></div>
+                    <div class="mock-poster p4"><span class="quality">HDR</span><span>三体</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="mock-float mf-1"><svg class="ic"><use href="#i-bolt"/></svg><span>302 原画直连<small>浏览器秒开不占带宽</small></span></div>
+            <div class="mock-float mf-2"><svg class="ic"><use href="#i-shield"/></svg><span>查找 0 次 Access<small>仅转存时按条解析</small></span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="stats reveal">
+        <div class="stat"><b>1 个可执行文件</b><span>Go 静态编译，内嵌全部前端与 Windows ffmpeg</span></div>
+        <div class="stat"><b>3 端一致</b><span>桌面浏览器 / 手机版 / TV 大屏遥控器操作</span></div>
+        <div class="stat"><b>8 大设置分区</b><span>外观、115、聚影、TMDB、播放、分类、自动计划、日志</span></div>
+        <div class="stat"><b>0 外部依赖</b><span>SQLite 纯 Go 驱动，Docker 镜像开箱即用</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= FEATURES ================= -->
+  <section class="section" id="features">
+    <div class="wrap">
+      <div class="sec-head center reveal">
+        <span class="eyebrow">Features</span>
+        <h2>一套系统，打通影视全流程</h2>
+        <p>不是又一个播放器，而是把「发现想看什么」到「打开就能播」之间所有繁琐步骤收进浏览器里的影视中心。</p>
+      </div>
+      <div class="features-grid">
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-compass"/></svg></div>
+          <h3>发现页 · 双源聚合</h3>
+          <p>MoviePilot 风格发现页，同时接入 TMDB 与豆瓣。热门、高分、正在热映、华语、欧美、日韩、动画、纪录等分类，叠加年度、类型、地区、评分与排序筛选。</p>
+          <div class="fmeta"><span class="mini-tag">TMDB</span><span class="mini-tag">豆瓣</span><span class="mini-tag">分类筛选</span><span class="mini-tag">详情页</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-shield"/></svg></div>
+          <h3>聚影资源 · 防风控查找</h3>
+          <p>查找阶段严格只做 1 次 search + 1 次 Resources，列表内 0 次 Access；5 分钟缓存、3 秒冷却、Access 单飞与 ≥1.2 秒间隔，把真实链接解析严格延后到点击那一刻。</p>
+          <div class="fmeta"><span class="mini-tag">115 分享</span><span class="mini-tag">磁力</span><span class="mini-tag">电驴 ed2k</span><span class="mini-tag">云下载</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-bolt"/></svg></div>
+          <h3>转存 + 302 直连播放</h3>
+          <p>115 分享一键转存、磁力 / 电驴推送 115 云下载，按 MoviePilot 规则自动建目录并生成 STRM。非 ISO 且音轨兼容时直接 302 跳转 115 CDN 原画。</p>
+          <div class="fmeta"><span class="mini-tag">MoviePilot 分类</span><span class="mini-tag">STRM</span><span class="mini-tag">302</span><span class="mini-tag">续播</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-clock"/></svg></div>
+          <h3>发现页自动计划转存</h3>
+          <p>把发现页筛选一键加入自动转存规则。双源列表先合并去重，再逐部访问聚影；跳过已入库、不占配额。支持秒级转存间隔、试运行、立即执行与随时停止。</p>
+          <div class="fmeta"><span class="mini-tag">规则可编辑</span><span class="mini-tag">优先选源</span><span class="mini-tag">失败重等间隔</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-layers"/></svg></div>
+          <h3>电影多版本合并</h3>
+          <p>同一部电影的 4K REMUX、1080P WEB、原盘 ISO 在影视库只展示一张卡片；自动识别分辨率、盘型、音轨、HDR 等标签并评分排序，播放页随时切换版本。</p>
+          <div class="fmeta"><span class="mini-tag">版本标签</span><span class="mini-tag">自动归并</span><span class="mini-tag">手动合并</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-devices"/></svg></div>
+          <h3>桌面 / 手机 / TV 三端一致</h3>
+          <p>手机版全屏手势播放：双击快进、滑动调亮度音量、长按倍速、选集面板。TV 版完整遥控器焦点与虚拟键盘，另提供 Android WebView 壳与手机 / TV 安装包。</p>
+          <div class="fmeta"><span class="mini-tag">手势播放</span><span class="mini-tag">遥控器</span><span class="mini-tag">Android 壳</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-open"/></svg></div>
+          <h3>全格式硬解与无声修复</h3>
+          <p>NVENC / QSV / AMF 硬件转码，失败自动回退软件编码；浏览器不兼容 AC3 / DTS 音轨自动 remux 转 AAC，静音看门狗实测无声自动切换。HDR / 杜比视界支持色调映射正色。</p>
+          <div class="fmeta"><span class="mini-tag">remux</span><span class="mini-tag">ISO 缓存</span><span class="mini-tag">libplacebo</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-captions"/></svg></div>
+          <h3>三端字幕系统</h3>
+          <p>OpenSubtitles 在线搜索（按 TMDB ID + 集数智能匹配），或直接挂载本地 .srt / .ass / .vtt、字幕直链与 ZIP 包。支持时间轴偏移微调，字幕选择按影片自动记忆。</p>
+          <div class="fmeta"><span class="mini-tag">在线搜索</span><span class="mini-tag">本地 / ZIP</span><span class="mini-tag">偏移记忆</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-log"/></svg></div>
+          <h3>企业级日志与访问安全</h3>
+          <p>结构化 JSON 日志、请求 ID、审计记录、敏感字段脱敏；按大小与跨天 JSONL 轮转 gzip 归档并写入 SQLite。三端内置日志中心，支持筛选、导出、轮转与配置。</p>
+          <div class="fmeta"><span class="mini-tag">审计</span><span class="mini-tag">脱敏</span><span class="mini-tag">分页查询</span></div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= FLOW ================= -->
+  <section class="section tight" id="flow">
+    <div class="wrap">
+      <div class="sec-head center reveal">
+        <span class="eyebrow">Workflow</span>
+        <h2>四步，从片单到播放</h2>
+        <p>整个流程都在一个 Web 界面里完成：查找、选择、转存、播放，所有中间状态都看得见。</p>
+      </div>
+      <div class="flow-grid reveal">
+        <div class="flow-step">
+          <div class="num">01</div>
+          <h3>发现与筛选</h3>
+          <p>在发现页按分类与筛选逛片单，或直接搜索 TMDB / 豆瓣双源结果，进入详情页看简介、演员与相似推荐。</p>
+        </div>
+        <div class="flow-step">
+          <div class="num">02</div>
+          <h3>查找 115 资源</h3>
+          <p>点击「查找 115 资源」，列出 115 分享、磁力与电驴链接，并按你的优先设置（分辨率 / 格式 / 音轨 / 链接类型）排序标出「优先」。</p>
+        </div>
+        <div class="flow-step">
+          <div class="num">03</div>
+          <h3>转存并自动整理</h3>
+          <p>115 分享「转存并播放」，磁力 / 电驴「115 云下载」。自动创建 MoviePilot 分类目录，递归扫描视频并生成分类好的 STRM。</p>
+        </div>
+        <div class="flow-step">
+          <div class="num">04</div>
+          <h3>302 原画播放</h3>
+          <p>打开播放页，音轨兼容时直接 302 跳转 115 CDN；不兼容自动转封装或硬件转码，电影多版本可随时切换，进度三端同步保存。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= PLAYBACK ================= -->
+  <section class="section" id="playback">
+    <div class="wrap">
+      <div class="split">
+        <div class="reveal">
+          <span class="eyebrow">Playback</span>
+          <h2 style="font-size:clamp(28px,4vw,40px);font-weight:800;">能直连就直连，<br/>不能直连也能播</h2>
+          <p style="color:var(--text-2);margin:14px 0 0;font-size:15.5px;line-height:1.8;">播放策略层层兜底，但不悄悄消耗你的 NAS 上传带宽：302 失败默认只提示外部播放，自动回退由你决定是否开启。</p>
+          <div class="pipeline">
+            <div class="pipe-item">
+              <div class="pi-ic"><svg class="ic"><use href="#i-bolt"/></svg></div>
+              <div><b>302 直链优先</b><span>非 ISO 且浏览器可解码 AAC / MP3 等音轨时，直接跳转 115 CDN；按播放端 UA 取链缓存，关闭 Referer。</span></div>
+            </div>
+            <div class="pipe-item">
+              <div class="pi-ic"><svg class="ic"><use href="#i-open"/></svg></div>
+              <div><b>无声自动修复</b><span>识别 AC3 / DTS / TrueHD 等不兼容音轨，自动 <code>remux</code> 为 AAC 音轨、视频原画直拷；静音看门狗实测无声后从当前位置无缝切换。</span></div>
+            </div>
+            <div class="pipe-item">
+              <div class="pi-ic"><svg class="ic"><use href="#i-cpu"/></svg></div>
+              <div><b>硬件转码与 ISO</b><span>NVENC / QSV / AMF 自动选择，失败回退软件编码；ISO 光盘镜像先缓存再由 ffmpeg 读取，HDR / 杜比视界可色调映射转 SDR。</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="device-stage reveal">
+          <div class="tv-frame" aria-hidden="true">
+            <div class="tv-screen">
+              <div class="tv-hero"></div>
+              <div class="tv-copy">
+                <small>NOW PLAYING · 4K HDR</small>
+                <b>把客厅大屏<br/>也交给 MetaStream</b>
+                <p>遥控器方向键选片、OK 确认、返回逐级退出；虚拟键盘搜索、选集抽屉与字幕偏移全程可遥控。</p>
+                <div class="tv-btns"><span>▶ 继续播放</span><span>选集</span><span>字幕</span></div>
+              </div>
+              <div class="tv-controls">
+                <div class="tv-progress"><i></i></div>
+                <div class="tv-meta"><span>01:12:36</span><span>TV 版 · 遥控器操作</span><span>03:04:12</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="phone-frame" aria-hidden="true">
+            <div class="phone-screen">
+              <div class="phone-play"><svg class="ic"><use href="#i-play"/></svg></div>
+              <div class="phone-badge"><b>手机版 · 全屏手势播放</b><i></i></div>
+            </div>
+          </div>
+          <p class="device-caption">同一套播放内核 · 手机手势 / TV 遥控器 / 桌面快捷键</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= DEPLOY ================= -->
+  <section class="section" id="deploy" style="padding-top:52px;">
+    <div class="wrap">
+      <div class="sec-head center reveal">
+        <span class="eyebrow">Quick Start</span>
+        <h2>部署，只要几分钟</h2>
+        <p>有 Docker 的 NAS 直接拉镜像；Windows 下载单文件可执行程序即可运行。首次启动会自动解压内置 ffmpeg 并打开密码设置向导。</p>
+      </div>
+      <div class="deploy-grid">
+        <div class="code-card reveal">
+          <div class="code-head">
+            <span class="fname">docker-compose.yml</span>
+            <button class="copy-btn" type="button" data-copy="compose"><svg class="ic"><use href="#i-copy"/></svg> 复制</button>
+          </div>
+          <pre id="composeCode"><span class="c"># 新建目录并保存为 docker-compose.yml，然后执行 docker compose up -d</span>
+<span class="k">services</span>:
+  <span class="k">metastream</span>:
+    <span class="k">image</span>: <span class="s">xxoo520zls/metastream:latest</span>
+    <span class="k">pull_policy</span>: <span class="s">always</span>
+    <span class="k">container_name</span>: <span class="s">metastream</span>
+    <span class="k">restart</span>: <span class="s">unless-stopped</span>
+    <span class="k">ports</span>:
+      - <span class="s">"8080:8080"</span>
+    <span class="k">volumes</span>:
+      - <span class="s">./data:/data</span>
+    <span class="c"># Intel 核显硬解（N6005 / N5105 / N100 / UHD630）：按需取消注释</span>
+    <span class="c"># devices:</span>
+    <span class="c">#   - /dev/dri:/dev/dri</span>
+
+<span class="c"># 更新版本</span>
+<span class="p">$</span> docker compose pull &amp;&amp; docker compose up -d
+
+<span class="c"># 打开浏览器访问</span>
+<span class="p">$</span> http://&lt;NAS-IP&gt;:8080</pre>
+        </div>
+        <div class="deploy-cards">
+          <div class="deploy-card reveal">
+            <div class="dc-ic"><svg class="ic"><use href="#i-docker"/></svg></div>
+            <div>
+              <b>Docker / NAS</b>
+              <p>镜像已内置 Intel QSV 硬件加速运行时（iHD VAAPI、oneVPL / Media SDK、libplacebo Vulkan），飞牛等 NAS 可直接套用仓库内 <code>docker-compose.fnos.yml</code>。</p>
+            </div>
+          </div>
+          <div class="deploy-card reveal">
+            <div class="dc-ic"><svg class="ic"><use href="#i-cpu"/></svg></div>
+            <div>
+              <b>Windows / 单文件</b>
+              <p>Windows 版内嵌 <code>ffmpeg.exe</code> 与 <code>ffprobe.exe</code>，启动自动解压到 <code>data/bin</code>，无需单独安装或填写路径。</p>
+            </div>
+          </div>
+          <div class="deploy-card reveal">
+            <div class="dc-ic"><svg class="ic"><use href="#i-android"/></svg></div>
+            <div>
+              <b>手机 / TV 客户端</b>
+              <p>浏览器直接访问 <code>/m</code> 或 <code>/tv</code>；也可用仓库 <code>android/</code> 壳应用打包 APK，支持 universal 与各 CPU ABI 分包，TV 版可与手机版同机共存。</p>
+            </div>
+          </div>
+          <div class="deploy-card reveal">
+            <div class="dc-ic"><svg class="ic"><use href="#i-key"/></svg></div>
+            <div>
+              <b>首次启动</b>
+              <p>打开页面先设置访问密码（未设置前接口全部返回 401），之后在「系统设置」依次配置 115 网盘、聚影账号、TMDB 与播放项，即可开始发现与转存。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= WIKI ================= -->
+  <section class="section wiki-section" id="wiki">
+    <div class="wrap">
+      <div class="sec-head center reveal">
+        <span class="eyebrow">Wiki · 使用文档</span>
+        <h2>从配置到排错，一页读懂</h2>
+        <p>整理自项目 README 与 v0.3.4 实际功能，按主题分篇。支持搜索关键词，点击左侧目录自动展开对应章节。</p>
+      </div>
+      <div class="wiki-layout">
+        <aside class="wiki-side">
+          <div class="wiki-search">
+            <svg class="ic"><use href="#i-search"/></svg>
+            <input type="search" id="wikiSearch" placeholder="搜索 Wiki，例如：Access、QSV…" aria-label="搜索 Wiki" />
+          </div>
+          <nav class="wiki-toc" id="wikiToc" aria-label="Wiki 目录">
+            <a href="#w-start"><span class="n">01</span> 快速开始与部署</a>
+            <a href="#w-setup"><span class="n">02</span> 首次配置向导</a>
+            <a href="#w-115"><span class="n">03</span> 115 网盘与转存</a>
+            <a href="#w-jying"><span class="n">04</span> 聚影资源与防风控</a>
+            <a href="#w-autoplan"><span class="n">05</span> 自动计划转存</a>
+            <a href="#w-library"><span class="n">06</span> 影视库与多版本</a>
+            <a href="#w-play"><span class="n">07</span> 播放、转码与 ISO</a>
+            <a href="#w-sub"><span class="n">08</span> 字幕系统</a>
+            <a href="#w-storage"><span class="n">09</span> 目录、数据库与分类</a>
+            <a href="#w-devices"><span class="n">10</span> 手机 / TV / Android</a>
+            <a href="#w-logs"><span class="n">11</span> 日志中心与安全</a>
+            <a href="#w-docker"><span class="n">12</span> Docker 与核显 QSV</a>
+            <a href="#w-faq"><span class="n">13</span> FAQ 与已知限制</a>
+          </nav>
+          <div class="wiki-side-note"><b>小提示</b>：本站外观面板与软件内「设置 → 外观皮肤」保持同一套设计，可切换深色 / 浅色、调整主题色与页面背景色。</div>
+        </aside>
+
+        <div class="wiki-content" id="wikiContent">
+          <details class="wiki-article" id="w-start" open>
+            <summary><span class="w-idx">01</span> 快速开始与部署 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <p>MetaStream 是一个用纯 Go 编写的单文件 Web 影视应用，前端资源通过 <code>go:embed</code> 内嵌，运行时不需要额外数据库或缓存服务。</p>
+              <h4>方式一：Docker Compose（推荐 NAS 使用）</h4>
+              <p>使用上文 <a href="#deploy">docker-compose.yml</a> 启动后访问 <code>http://&lt;NAS-IP&gt;:8080</code>。容器内数据目录为 <code>/data</code>，请务必挂载到宿主机持久化；升级时执行 <code>docker compose pull &amp;&amp; docker compose up -d</code>。</p>
+              <h4>方式二：直接运行二进制</h4>
+              <ul>
+                <li>Windows：下载后运行 <code>meta.exe -data ./data</code>，默认监听 <code>:8080</code>，也可用 <code>-addr 127.0.0.1:8080</code> 指定地址。</li>
+                <li>Linux / macOS：构建需 Go 1.25+，运行期系统需自行安装 <code>ffmpeg</code>（Docker 镜像已内置）。</li>
+              </ul>
+              <div class="wiki-note accent"><strong>首次启动：</strong>必须先设置访问密码，未设置前除 <code>/api/auth/*</code> 外所有接口返回 401。会话 Cookie 有效期 30 天，连续 5 次输错密码锁定 30 秒。</div>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-setup">
+            <summary><span class="w-idx">02</span> 首次配置向导 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <p>登录后进入「系统设置」，桌面端共 8 个标签页（Android 应用内额外有「服务器地址」页）：</p>
+              <table class="wiki-table">
+                <thead><tr><th>页面</th><th>作用</th></tr></thead>
+                <tbody>
+                  <tr><td>外观皮肤</td><td>深色 / 浅色 / 跟随系统；自定义主题色（默认 <code>#00c8a0</code>）；页面背景色（11 个预设 + 任意取色）；上传 ≤12MB 的 JPG / PNG / WebP / GIF 背景图后全站自动切换为液态玻璃主题。</td></tr>
+                  <tr><td>115 网盘</td><td>扫码登录（自动保存 Cookie）或手动粘贴 Cookie；展示头像、昵称、容量与到期时间。</td></tr>
+                  <tr><td>聚影账号</td><td>配置 <code>jying.top</code> 站点地址与账号密码，仅保存在本机；保存本身不会访问聚影。</td></tr>
+                  <tr><td>TMDB 与代理</td><td>API Key / Access Token、专属 HTTP 代理、语言、API 与图片地址，支持 Ping 测试；豆瓣不走代理。</td></tr>
+                  <tr><td>播放与硬件加速</td><td>内置 ffmpeg 路径、编码器（auto / nvenc / qsv / amf / software）、画质、OpenSubtitles Key、STRM / 缓存目录、外网访问地址与一键硬件检测。</td></tr>
+                  <tr><td>目录与分类</td><td>115 挂载目录名（默认 <code>MetaStream</code>）与分类模式（MoviePilot 分类 / 平铺），可一键整理存量 STRM。</td></tr>
+                  <tr><td>自动计划转存</td><td>启用开关、转存间隔、扫描间隔、每轮上限、跳过已有、试运行、优先转存设置与规则管理。</td></tr>
+                  <tr><td>日志中心</td><td>按级别 / 模块 / 时间 / 关键词查询日志，导出 JSONL、手动轮转、清空索引与轮转文件下载。</td></tr>
+                  <tr><td>访问安全</td><td>修改访问密码、退出登录、错误锁定策略。</td></tr>
+                </tbody>
+              </table>
+              <p>「关于」页可查看版本号、Go 版本、运行平台、SQLite 路径与大小、最近转存记录等信息。</p>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-115">
+            <summary><span class="w-idx">03</span> 115 网盘与转存 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <h4>登录与凭证</h4>
+              <p>支持 115 扫码登录并自动保存 Cookie；Cookie 只保存在本机 SQLite 配置中，日志会对敏感字段自动脱敏。</p>
+              <h4>115 分享转存</h4>
+              <ol>
+                <li>在详情页点击「查找 115 资源」，在 115 条目的菜单中选择「转存并播放」。</li>
+                <li>程序校验 115 登录状态、解析分享快照，按当前分类模式在网盘创建目标目录。</li>
+                <li>转存后等待文件稳定，递归列出视频文件、写入分类后的 STRM，并加入本地影视库。</li>
+              </ol>
+              <h4>磁力 / 电驴 · 115 云下载</h4>
+              <p>磁力与 <code>ed2k://</code> 链接推送到 115「云下载」，保存目录同样遵循 MoviePilot 分类。若触发 115 秒下且目录内已有视频，会立刻入库；否则服务端每 15 秒检查一次（最长 20 分钟），只有任务完成后才自动入库，避免抓到半成品。</p>
+              <div class="wiki-note">未登录 115 时，点击「转存并播放」或「115 云下载」会直接提示先登录，不会消耗任何聚影 Access。</div>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-jying">
+            <summary><span class="w-idx">04</span> 聚影资源与防风控 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <p>聚影（<code>jying.top</code>）只在两种场景访问：点击「查找 115 资源」时查询资源列表，以及点击某一条资源时换取真实链接。保存聚影账号、打开设置、逛发现页、播放都不会触发访问。</p>
+              <h4>查找阶段</h4>
+              <ul>
+                <li>严格 1 次 <code>search</code> + 1 次 <code>Resources</code>，共 2 次上游请求，<strong>0 次 Access</strong>；列表中未解析的条目显示「链接待解析」。</li>
+                <li>结果内存缓存 5 分钟（缓存内重复点击 0 请求）；查找冷却 3 秒，冷却期内返回 429。</li>
+                <li>列表自动过滤夸克等其他网盘，提供「全部 / 仅 115 / 仅磁力 / 仅电驴 / 仅云下载」筛选与优先排序。</li>
+              </ul>
+              <h4>Access 解析阶段</h4>
+              <ul>
+                <li>只有点击具体条目的「复制 / 转存并播放 / 115 云下载」才解析当前这一条资源。</li>
+                <li>真实链接服务端缓存 30 分钟：先复制再转存不会重复消耗 Access；同一资源并发点击通过 single-flight 合并成 1 次。</li>
+                <li>不同资源的 Access 请求强制间隔 ≥1.2 秒；<code>access_ticket</code> 由服务端保管，前端只传 <code>resourceId</code>。</li>
+              </ul>
+              <h4>优先转存设置</h4>
+              <p>可按分辨率（4K / 1080P / 720P）、最低分辨率、格式、盘型（原盘 / REMUX / WEB）、音轨、链接类型（115 / 磁力 / 电驴 / 云下载）及「同分优先 115」排序，同时作用于详情页列表与自动计划选源。</p>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-autoplan">
+            <summary><span class="w-idx">05</span> 发现页自动计划转存 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <p>在发现页设置好筛选条件后点击「加入自动转存」，即可把当前分类、年度、类型、地区、评分、排序等条件保存为一条规则；规则可在「系统设置 → 自动计划转存」中新建、编辑、启停与删除。</p>
+              <h4>扫描与执行两阶段</h4>
+              <ol>
+                <li><strong>扫描阶段：</strong>取回所有启用规则的豆瓣与 TMDB 发现列表，去重合并（同一部片两边都出现只保留一条，元数据优先用 TMDB 补全）。</li>
+                <li><strong>过滤：</strong>开启「跳过影视库已有」后，已入库影片在扫描阶段直接跳过，不进入队列、不占每规则扫描上限与每轮转存上限，也不访问聚影。</li>
+                <li><strong>执行阶段：</strong>按合并后的列表顺序逐部访问聚影，在全部候选中按优先设置选出全局最优版本，再解析链接、转存或云下载并生成 STRM。</li>
+              </ol>
+              <ul>
+                <li>转存间隔以秒为单位（1–3600 秒，默认 60 秒）；查找、取链或转存任一步失败后，都会从失败时刻重新等满间隔。</li>
+                <li><strong>试运行：</strong>只查找并记录命中决策，不取真实链接、不消耗 Access、不转存；命中数同样受每轮上限约束。</li>
+                <li>支持「立即执行」与「停止」，运行状态、当前动作与历史记录会在设置页实时刷新。</li>
+              </ul>
+              <div class="wiki-note accent">自动计划与手动查找共用 5 分钟查找缓存，同一标题 5 分钟内不会重复访问聚影。</div>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-library">
+            <summary><span class="w-idx">06</span> 影视库与多版本合并 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <p>所有转存 / 云下载入库的视频都在「影视库」统一管理：类型分段、搜索、分类 chips、筛选、排序、续播进度与分页；支持手动补生成 STRM、复制播放地址、多选批量删除与合并多版本元数据。</p>
+              <h4>多版本合并</h4>
+              <ul>
+                <li>同一部电影的不同版本（如 4K REMUX / 1080P WEB / 原盘 ISO）只展示一张卡片，并标注版本数量。</li>
+                <li>播放页（桌面「版本」菜单、手机面板、TV 选集抽屉）可切换任意版本；版本标签自动识别分辨率、格式、盘型、音轨与 HDR / 杜比视界并评分排序。</li>
+                <li>启动时与「影视库 → 合并多版本」会自动归并元数据（海报、评分、简介、分类），不删除任何文件或 STRM。</li>
+              </ul>
+              <h4>联动删除网盘</h4>
+              <p>批量删除时可勾选「联动删除网盘」：若该影片的全部版本 / 剧集都被删除，会把 115 中对应的影片文件夹整个移入回收站；如果仍有未选中的版本或剧集保留，则只删除所选视频，避免误删。</p>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-play">
+            <summary><span class="w-idx">07</span> 播放、转码与 ISO <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <h4>播放策略</h4>
+              <ul>
+                <li><strong>direct 302：</strong>非 ISO 且默认音轨浏览器可解码（AAC / MP3 等）时优先跳转 115 CDN；按请求方 UA 取链缓存，避免 CDN 校验不一致返回 403。</li>
+                <li><strong>无声自动修复：</strong>检测到 AC3 / EAC3 / DTS / TrueHD / AV3A 等默认音轨不兼容时自动 remux（视频 <code>-c:v copy</code>，音轨转 AAC）；302 起播后还用静音看门狗检测并自动切换。</li>
+                <li><strong>remux / transcode：</strong>remux 仅转封装为 fMP4，CPU 占用低；transcode 按硬件编码优先（NVENC &gt; QSV &gt; AMF），失败回退 libx264 软件编码。</li>
+                <li><strong>302 失败默认不自动回退：</strong>页面提示用外部播放器 302 原画，或手动开启「302 失败自动回退服务器转封装 / 转码」，避免 NAS 悄悄产生大量上传流量。</li>
+                <li><strong>HDR / 杜比视界：</strong>三端均可开启「直通偏色时转码正色」，使用 <code>libplacebo</code> 色调映射转 SDR。</li>
+                <li><strong>ISO 镜像：</strong>先缓存到 <code>data/cache/iso/&lt;id&gt;.iso</code> 并显示进度，再由 ffmpeg 以 dvdvideo / bluray 协议读取。</li>
+              </ul>
+              <h4>手机手势与 TV 遥控器</h4>
+              <p>手机版：单击显隐控件、双击左右快退 / 快进 15 秒、双击中间暂停、横向拖动预览进度、左半屏纵向调亮度 / 右半屏调音量、长按 3x 倍速、双指 1–3x 缩放、锁屏防误触、画中画 / 投屏 / 截图。TV 版：方向键导航、OK 确认、返回逐级退出，OSD 进度条支持暂停并步进定位（步长 10–90 秒可选），片尾自动连播。</p>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-sub">
+            <summary><span class="w-idx">08</span> 字幕系统 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <p>桌面端控制栏「字幕」按钮或快捷键 <code>C</code>，手机底部面板，TV 操作栏或设置抽屉均可进入字幕功能。</p>
+              <h4>方式一：OpenSubtitles 在线搜索</h4>
+              <ul>
+                <li>在 <a href="https://www.opensubtitles.com/" target="_blank" rel="noopener">opensubtitles.com</a> 注册账号，个人主页 API Consumers 创建 API Consumer 获取 Key。</li>
+                <li>在「系统设置 → 播放与硬件加速 → 字幕在线搜索 API Key」保存，或直接在字幕面板粘贴 Key。</li>
+                <li>默认按当前影片 TMDB ID + 集数智能匹配，也可按片名或手动关键词搜索；支持中文 + 英文 / 仅中文 / 仅英文 / 全部语言。</li>
+                <li>请求走 TMDB 专属代理；下载在服务端串行执行且间隔 ≥2 秒，内存缓存 6 小时。</li>
+              </ul>
+              <h4>方式二：本地 / 直链 / ZIP</h4>
+              <ul>
+                <li>本地字幕支持 <code>.srt / .ass / .ssa / .vtt</code>，自动识别 UTF-8 / GB18030 / UTF-16。</li>
+                <li>粘贴字幕直链或 ZIP 打包地址（优先挑简体中文 SRT）；不支持 RAR 压缩包。</li>
+              </ul>
+              <p>支持 <code>-0.5s / -5s / +0.5s / +5s / 归零</code> 偏移；所选字幕按影片 ID 保存在浏览器 <code>localStorage</code>，下次打开自动恢复；切换音轨或画质重启转码流后会重新对齐时间轴。</p>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-storage">
+            <summary><span class="w-idx">09</span> 目录、数据库与分类 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <h4>MoviePilot 分类目录</h4>
+              <p>规则对齐 MoviePilot <code>config/category.yaml</code>，按声明顺序首个命中生效：</p>
+              <ul>
+                <li><strong>电影</strong>（一级目录 电影）：动画电影（genre 含 16）→ 华语电影（zh / cn / bo / za 或地区回退）→ 外语电影（兜底）。</li>
+                <li><strong>剧集</strong>（一级目录 电视剧）：国漫 → 日番 → 纪录片 → 儿童 → 综艺 → 国产剧 → 欧美剧 → 日韩剧 → 未分类。</li>
+              </ul>
+              <p>网盘与 STRM 目录层级一致：电影为 <code>&lt;挂载目录&gt;/电影/&lt;二级分类&gt;/&lt;片名 (年份)&gt;/</code>；剧集为 <code>&lt;挂载目录&gt;/电视剧/&lt;二级分类&gt;/&lt;剧名 (年份)&gt;/</code>，STRM 剧集按 <code>Season XX</code> 分目录。也可在「目录与分类」切回平铺模式；一键整理存量 STRM 会自动迁移旧路径并清理空文件夹。</p>
+              <h4>SQLite 数据库</h4>
+              <ul>
+                <li>数据文件 <code>&lt;数据目录&gt;/meta.db</code>（WAL 模式），使用纯 Go 驱动 <code>modernc.org/sqlite</code>，保持 <code>CGO_ENABLED=0</code> 静态编译。</li>
+                <li>表：<code>kv_config</code> 配置、<code>library_items</code> 影视库与播放进度、<code>transfer_records</code> 转存记录、<code>logs</code> 日志索引、<code>meta</code> 版本迁移标记。</li>
+                <li>旧版 <code>data/config.json</code> 首次升级会自动导入并改名为 <code>config.json.bak</code> 备份。</li>
+                <li>自定义背景图保存在 <code>&lt;数据目录&gt;/ui/bg-&lt;token&gt;.&lt;ext&gt;</code>，仅保留最新一张。</li>
+              </ul>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-devices">
+            <summary><span class="w-idx">10</span> 手机 / TV / Android 客户端 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <h4>浏览器入口</h4>
+              <ul>
+                <li>桌面版：<code>http://&lt;host&gt;:8080/</code></li>
+                <li>手机版：<code>http://&lt;host&gt;:8080/m</code>（全屏手势播放，可直接添加到主屏幕）</li>
+                <li>TV 版：<code>http://&lt;host&gt;:8080/tv</code>（遥控器焦点管理、虚拟键盘）</li>
+                <li>根地址会按 User-Agent 自动识别 Android TV / SMART-TV / Tizen / Web0S 等跳转 TV 版，Mobi / Android / iPhone 跳转手机版。</li>
+              </ul>
+              <h4>Android WebView 壳</h4>
+              <p>仓库 <code>android/</code> 提供可离线打包的 Android 壳：手机版包名 <code>app.metastream.mobile</code> 加载 <code>/m</code>；TV 版独立包名 <code>app.metastream.tv</code> 加载 <code>/tv</code>，可与手机版同机共存并带 Leanback 电视桌面入口。首次启动填写服务器地址，也支持 <code>adb reverse tcp:8080 tcp:8080</code> 回退。</p>
+              <p>应用内「系统设置 → 服务器地址」可随时修改并重连；网页侧还支持原生状态栏配色、全屏沉浸播放、截图保存到相册 <code>Pictures/MetaStream</code>。</p>
+              <div class="wiki-note">发布包需 Android 6.0（API 23）及以上。TV 版通过 <code>lib/&lt;abi&gt;/libmetastream_abi.so</code> 标记库让系统识别 ABI，该库不会被加载执行。</div>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-logs">
+            <summary><span class="w-idx">11</span> 日志中心与访问安全 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <h4>结构化日志</h4>
+              <ul>
+                <li>JSON 结构化输出：级别（DEBUG / INFO / WARN / ERROR / FATAL）、模块、请求 ID（<code>X-Request-ID</code>）、HTTP 方法 / 路径 / 状态码 / 耗时 / IP、结构化字段与 panic 堆栈。</li>
+                <li>登录、改密、配置变更写入 <code>audit</code> 审计日志；密码、Cookie、Token、API Key、CSRF、<code>access_ticket</code> 以及 URL 查询参数中的敏感字段自动脱敏为 <code>***</code>。</li>
+                <li>三路输出：控制台、内存 Ring Buffer、<code>&lt;数据目录&gt;/logs/meta.log</code>（按大小或跨天轮转为 <code>.log.gz</code> 归档并保留清理），同时写入 SQLite <code>logs</code> 表。</li>
+              </ul>
+              <h4>日志中心与接口</h4>
+              <p>桌面与手机 / TV 共用「系统设置 → 日志中心」：统计卡片、筛选分页、关键词搜索、JSONL 导出、手动轮转、清空索引，以及记录级别 / 保留天数 / 单文件上限 / SQLite 最大条数配置和轮转文件下载。对应 API：<code>/api/logs</code>、<code>/api/logs/stats</code>、<code>/api/logs/config</code>、<code>/api/logs/export</code>、<code>/api/logs/rotate</code>。</p>
+              <h4>访问安全</h4>
+              <p>所有 <code>/api/*</code> 需要登录会话（除认证接口）；连续 5 次密码错误锁定 30 秒；外网播放 302 链接可带 <code>key</code> 参数免登录 Cookie（请勿公开分享含密钥的播放地址）。</p>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-docker">
+            <summary><span class="w-idx">12</span> Docker 与 NAS 核显 QSV <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <p>Docker 镜像已内置 Intel 硬解转码运行时：<code>intel-media-driver</code>（iHD，支持 N6005 / Jasper Lake 与 Gen8+）、<code>libva-intel-driver</code>（i965 老核显兜底）、<code>intel-media-sdk</code>（QSV 运行时）、<code>mesa-vulkan-intel</code> + <code>vulkan-loader</code>（libplacebo HDR 色调映射）与 <code>pciutils</code>。</p>
+              <h4>启用步骤</h4>
+              <ol>
+                <li>宿主机确认 <code>ls -l /dev/dri</code> 存在 <code>renderD128</code>（部分机器还有 <code>card0</code>）。</li>
+                <li>compose 中挂载 <code>/dev/dri:/dev/dri</code>（飞牛模板已默认挂载）；非 root 运行还需把用户加入宿主机 <code>render</code> / <code>video</code> 组。</li>
+                <li>重建容器：<code>docker compose pull &amp;&amp; docker compose up -d</code>。</li>
+                <li>到「系统设置 → 播放与硬件加速」点击「一键硬件检测」，确认 Intel Quick Sync 打勾并带推荐角标。</li>
+              </ol>
+              <h4>版本与发布</h4>
+              <p>根目录 <code>VERSION</code> 为唯一版本源；构建镜像时通过 <code>-ldflags "-X meta/internal/server.Version=..."</code> 注入二进制。仓库脚本 <code>scripts/docker-release.sh</code> 会自动递增版本并推送 <code>:版本号</code> 与 <code>:latest</code> 标签，Windows 可使用 <code>scripts\docker-release.bat</code>。</p>
+            </div>
+          </details>
+
+          <details class="wiki-article" id="w-faq">
+            <summary><span class="w-idx">13</span> FAQ 与已知限制 <span class="chev"><svg class="ic"><use href="#i-chev"/></svg></span></summary>
+            <div class="wiki-body">
+              <h4>常见问题</h4>
+              <ul>
+                <li><strong>为什么 TMDB 没数据 / 图片加载慢？</strong> TMDB 走「TMDB 与代理」中配置的代理，请确认代理可用并点击 Ping 测试；豆瓣源不需要代理。</li>
+                <li><strong>为什么列表里显示「链接待解析」？</strong> 这是有意的防风控设计：查找阶段不取真实链接，点击复制或转存时才会解析当前资源。</li>
+                <li><strong>播放到一半切换画质导致字幕不同步？</strong> 字幕模块会在转码流重启时按 <code>-ss</code> 偏移自动重新对齐；若仍偏差可用字幕偏移微调。</li>
+                <li><strong>磁力 / 电驴云下载一直不入库？</strong> 只有 115 任务状态为「已完成」才会自动入库；超过 20 分钟可到 115 App 查看，完成后在影视库点「补生成 STRM」。</li>
+                <li><strong>如何重置全部数据？</strong> 停止程序后删除数据目录（默认 <code>data/</code>），包含 <code>meta.db</code>、STRM、缓存与配置。</li>
+              </ul>
+              <h4>说明与限制</h4>
+              <ul>
+                <li>115 完整流程（扫码 → 账号 → 转存 → 302 播放）依赖你自己的 115 账号；仓库不包含任何账号凭据。</li>
+                <li>豆瓣接口为非官方接口，触发风控时可能暂时不可用，可切换到 TMDB 源。</li>
+                <li>聚影 Access 解析次数受账号策略与资源站限制，请合理设置转存间隔并优先使用试运行调试规则。</li>
+                <li>手机 / TV / 桌面播放进度保存在浏览器 localStorage，并回写服务端 SQLite <code>library_items</code>。</li>
+              </ul>
+            </div>
+          </details>
+
+          <div class="wiki-empty" id="wikiEmpty">没有找到匹配的章节，换个关键词试试，例如「转存」「字幕」「QSV」。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-top">
+      <div class="footer-brand">
+        <a class="brand" href="#top">
+          <span class="brand-mark">M</span>
+          <span>
+            <span class="brand-name">MetaStream</span>
+            <span class="brand-sub">115 网盘 302 影视中心</span>
+          </span>
+        </a>
+        <p>纯 Go 单文件 Web 影视应用：发现、查找、转存、整理、播放，一套流程全部在浏览器完成。</p>
+      </div>
+      <div class="footer-links">
+        <div class="footer-col">
+          <b>产品</b>
+          <a href="#features">功能特性</a>
+          <a href="#playback">播放与转码</a>
+          <a href="#deploy">快速部署</a>
+        </div>
+        <div class="footer-col">
+          <b>资源</b>
+          <a href="#wiki">使用 Wiki</a>
+          <a href="https://github.com/cvpia/MetaStream" target="_blank" rel="noopener">GitHub 仓库</a>
+          <a href="https://github.com/cvpia/MetaStream/releases" target="_blank" rel="noopener">发布版本</a>
+        </div>
+        <div class="footer-col">
+          <b>镜像</b>
+          <a href="https://hub.docker.com/r/xxoo520zls/metastream" target="_blank" rel="noopener">Docker Hub</a>
+          <a href="#w-docker">NAS 核显 QSV</a>
+          <a href="#w-devices">Android 壳</a>
+        </div>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© 2026 MetaStream · 开源项目</span>
+      <span class="note">内容依据 MetaStream v0.3.4 仓库 README 与功能整理；首页界面和设备画面为纯 CSS 示意，非实际截图；外观主题色与背景色可在右上角调色盘中实时调节。</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ===== Appearance: same skin variables and behavior as project app ===== */
+  var STORAGE_KEY = 'ms-site-ui';
+  var DEFAULTS = { theme: 'dark', accent: '#00c8a0', bgColor: '' };
+  var ui = Object.assign({}, DEFAULTS);
+  try {
+    var saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+    if (saved && typeof saved === 'object') {
+      if (['dark', 'light', 'system'].indexOf(saved.theme) >= 0) ui.theme = saved.theme;
+      if (/^#[0-9a-f]{6}$/i.test(saved.accent || '')) ui.accent = saved.accent.toLowerCase();
+      if (/^#[0-9a-f]{6}$/i.test(saved.bgColor || '')) ui.bgColor = saved.bgColor.toLowerCase();
+    }
+  } catch (e) {}
+  var root = document.documentElement;
+  var media = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+  function clamp(v) { return Math.max(0, Math.min(255, Math.round(v))); }
+  function hexToRgb(hex) {
+    return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+  }
+  function rgbToHex(r, g, b) {
+    return '#' + [r, g, b].map(function (v) { return clamp(v).toString(16).padStart(2, '0'); }).join('');
+  }
+  function luminance(hex) {
+    var c = hexToRgb(hex);
+    return (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
+  }
+  function inkFor(hex) {
+    return luminance(hex) > 0.58 ? '#04120f' : '#ffffff';
+  }
+  function mixHex(a, b, weight) {
+    var ca = hexToRgb(a), cb = hexToRgb(b);
+    return rgbToHex(
+      ca[0] + (cb[0] - ca[0]) * weight,
+      ca[1] + (cb[1] - ca[1]) * weight,
+      ca[2] + (cb[2] - ca[2]) * weight
+    );
+  }
+  function rgbaOfHex(hex, alpha) {
+    var c = hexToRgb(hex);
+    return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + alpha + ')';
+  }
+  var TINT_KEYS = ['--bg', '--panel', '--panel-2', '--panel-3', '--input-bg', '--topbar-bg', '--text', '--text-2', '--muted', '--border', '--border-strong', '--poster-bg', '--shadow', '--shadow-sm', '--glass', '--glass-strong'];
+
+  function resolvedTheme() {
+    if (ui.theme === 'system') return (media && media.matches) ? 'dark' : 'light';
+    return ui.theme;
+  }
+
+  function applyAppearance() {
+    var resolved = resolvedTheme();
+    root.dataset.theme = resolved;
+    root.style.setProperty('--accent', ui.accent);
+    root.style.setProperty('--accent-ink', inkFor(ui.accent));
+    TINT_KEYS.forEach(function (k) { root.style.removeProperty(k); });
+    if (ui.bgColor) {
+      root.style.setProperty('--bg', ui.bgColor);
+      var lum = luminance(ui.bgColor);
+      if (lum > 0.52) {
+        var light = {
+          '--panel': mixHex(ui.bgColor, '#ffffff', 0.72),
+          '--panel-2': mixHex(ui.bgColor, '#f1f4f9', 0.55),
+          '--panel-3': mixHex(ui.bgColor, '#e7ecf4', 0.42),
+          '--input-bg': mixHex(ui.bgColor, '#ffffff', 0.82),
+          '--topbar-bg': rgbaOfHex(mixHex(ui.bgColor, '#f4f6fb', 0.35), 0.82),
+          '--text': '#131a26', '--text-2': '#3d4a5f', '--muted': '#64718a',
+          '--border': 'rgba(15, 23, 42, .09)', '--border-strong': 'rgba(15, 23, 42, .18)',
+          '--poster-bg': 'linear-gradient(150deg, #dde3ef, #eef1f8)',
+          '--shadow': '0 18px 48px rgba(15, 23, 42, .16)', '--shadow-sm': '0 6px 18px rgba(15, 23, 42, .10)',
+          '--glass': 'color-mix(in srgb, var(--panel) 74%, transparent)',
+          '--glass-strong': 'color-mix(in srgb, var(--panel) 90%, transparent)'
+        };
+        Object.keys(light).forEach(function (k) { root.style.setProperty(k, light[k]); });
+      } else {
+        var dark = {
+          '--panel': mixHex(ui.bgColor, '#141821', 0.55),
+          '--panel-2': mixHex(ui.bgColor, '#1b2130', 0.55),
+          '--panel-3': mixHex(ui.bgColor, '#232a3c', 0.5),
+          '--input-bg': mixHex(ui.bgColor, '#0f131b', 0.45),
+          '--topbar-bg': rgbaOfHex(mixHex(ui.bgColor, '#0c0e13', 0.45), 0.84),
+          '--text': '#eef2f9', '--text-2': '#b3bccd', '--muted': '#8390a5',
+          '--border': 'rgba(255, 255, 255, .085)', '--border-strong': 'rgba(255, 255, 255, .16)',
+          '--poster-bg': 'linear-gradient(150deg, #202739, #161b27)',
+          '--shadow': '0 18px 48px rgba(0, 0, 0, .5)', '--shadow-sm': '0 6px 18px rgba(0, 0, 0, .35)',
+          '--glass': 'color-mix(in srgb, var(--panel) 68%, transparent)',
+          '--glass-strong': 'color-mix(in srgb, var(--panel) 88%, transparent)'
+        };
+        Object.keys(dark).forEach(function (k) { root.style.setProperty(k, dark[k]); });
+      }
+    }
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(ui)); } catch (e) {}
+    syncAppearanceUI();
+  }
+
+  function syncAppearanceUI() {
+    var resolved = resolvedTheme();
+    document.querySelectorAll('[data-theme-pref]').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.themePref === ui.theme);
+      b.setAttribute('aria-pressed', b.dataset.themePref === ui.theme ? 'true' : 'false');
+    });
+    var aHex = document.getElementById('accentHex');
+    if (aHex) aHex.textContent = ui.accent.toUpperCase();
+    var ap = document.getElementById('accentPicker');
+    if (ap) ap.value = ui.accent;
+    document.querySelectorAll('[data-accent]').forEach(function (b) {
+      b.classList.toggle('active', (b.dataset.accent || '').toLowerCase() === ui.accent.toLowerCase());
+    });
+    var bHex = document.getElementById('bgHex');
+    if (bHex) bHex.textContent = ui.bgColor ? ui.bgColor.toUpperCase() : '默认';
+    var bp = document.getElementById('bgPicker');
+    if (bp) bp.value = ui.bgColor || (resolved === 'light' ? '#f1f3f8' : '#0c0e13');
+    document.querySelectorAll('[data-bg]').forEach(function (b) {
+      b.classList.toggle('active', (b.dataset.bg || '').toLowerCase() === (ui.bgColor || '').toLowerCase());
+    });
+  }
+
+  var appearanceBtn = document.getElementById('appearanceBtn');
+  var appearancePanel = document.getElementById('appearancePanel');
+  function closeAppearance() {
+    appearancePanel.classList.remove('open');
+    appearanceBtn.classList.remove('active');
+    appearanceBtn.setAttribute('aria-expanded', 'false');
+  }
+  function toggleAppearance() {
+    var open = !appearancePanel.classList.contains('open');
+    appearancePanel.classList.toggle('open', open);
+    appearanceBtn.classList.toggle('active', open);
+    appearanceBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  appearanceBtn.addEventListener('click', function (e) { e.stopPropagation(); toggleAppearance(); });
+  document.addEventListener('click', function (e) {
+    if (appearancePanel.classList.contains('open') && !appearancePanel.contains(e.target) && e.target !== appearanceBtn && !appearanceBtn.contains(e.target)) closeAppearance();
+  });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeAppearance(); });
+  appearancePanel.addEventListener('click', function (e) { e.stopPropagation(); });
+
+  document.querySelectorAll('[data-theme-pref]').forEach(function (btn) {
+    btn.addEventListener('click', function () { ui.theme = btn.dataset.themePref; applyAppearance(); });
+  });
+  document.querySelectorAll('[data-accent]').forEach(function (btn) {
+    btn.addEventListener('click', function () { ui.accent = (btn.dataset.accent || DEFAULTS.accent).toLowerCase(); applyAppearance(); });
+  });
+  var accentPicker = document.getElementById('accentPicker');
+  if (accentPicker) accentPicker.addEventListener('input', function () { ui.accent = accentPicker.value.toLowerCase(); applyAppearance(); });
+  document.querySelectorAll('[data-bg]').forEach(function (btn) {
+    btn.addEventListener('click', function () { ui.bgColor = (btn.dataset.bg || '').toLowerCase(); applyAppearance(); });
+  });
+  var bgPicker = document.getElementById('bgPicker');
+  if (bgPicker) bgPicker.addEventListener('input', function () { ui.bgColor = bgPicker.value.toLowerCase(); applyAppearance(); });
+  var resetBtn = document.getElementById('resetAppearance');
+  if (resetBtn) resetBtn.addEventListener('click', function () {
+    ui = Object.assign({}, DEFAULTS);
+    applyAppearance();
+  });
+  if (media) {
+    var onMedia = function () { if (ui.theme === 'system') applyAppearance(); };
+    if (media.addEventListener) media.addEventListener('change', onMedia); else if (media.addListener) media.addListener(onMedia);
+  }
+  applyAppearance();
+
+  /* ===== Mobile nav ===== */
+  var menuBtn = document.getElementById('menuBtn');
+  var mainNav = document.getElementById('mainNav');
+  if (menuBtn) {
+    menuBtn.addEventListener('click', function () {
+      var open = mainNav.classList.toggle('open');
+      menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      menuBtn.setAttribute('aria-label', open ? '关闭导航' : '打开导航');
+    });
+    mainNav.querySelectorAll('a').forEach(function (a) {
+      a.addEventListener('click', function () { mainNav.classList.remove('open'); menuBtn.setAttribute('aria-expanded', 'false'); });
+    });
+  }
+
+  /* ===== Copy code button ===== */
+  document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var el = document.getElementById(btn.dataset.copy + 'Code');
+      if (!el) return;
+      var text = el.innerText;
+      var done = function () {
+        var old = btn.innerHTML;
+        btn.innerHTML = '<svg class="ic"><use href="#i-check"/></svg> 已复制';
+        setTimeout(function () { btn.innerHTML = old; }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(function () { fallbackCopy(text, done); });
+      } else fallbackCopy(text, done);
+    });
+  });
+  function fallbackCopy(text, cb) {
+    var ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); cb(); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  /* ===== Reveal on scroll ===== */
+  var revealEls = Array.prototype.slice.call(document.querySelectorAll('.reveal'));
+  if ('IntersectionObserver' in window) {
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (en.isIntersecting) { en.target.classList.add('in'); io.unobserve(en.target); }
+      });
+    }, { threshold: 0.08, rootMargin: '0px 0px -40px 0px' });
+    revealEls.forEach(function (el) { io.observe(el); });
+  } else {
+    revealEls.forEach(function (el) { el.classList.add('in'); });
+  }
+
+  /* ===== Nav active section ===== */
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll('#mainNav a'));
+  var sections = navLinks.map(function (a) { return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+  if ('IntersectionObserver' in window && sections.length) {
+    var navIO = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (!en.isIntersecting) return;
+        navLinks.forEach(function (a) {
+          a.classList.toggle('active', a.getAttribute('href') === '#' + en.target.id);
+        });
+      });
+    }, { rootMargin: '-45% 0px -50% 0px' });
+    sections.forEach(function (s) { navIO.observe(s); });
+  }
+
+  /* ===== Wiki: TOC open details & search filter ===== */
+  var wikiArticles = Array.prototype.slice.call(document.querySelectorAll('.wiki-article'));
+  document.querySelectorAll('#wikiToc a').forEach(function (a) {
+    a.addEventListener('click', function () {
+      var target = document.querySelector(a.getAttribute('href'));
+      if (target && target.tagName === 'DETAILS') target.open = true;
+    });
+  });
+  var searchInput = document.getElementById('wikiSearch');
+  var emptyEl = document.getElementById('wikiEmpty');
+  if (searchInput) {
+    var applyFilter = function () {
+      var q = searchInput.value.trim().toLowerCase();
+      var shown = 0;
+      wikiArticles.forEach(function (art) {
+        if (!q) {
+          art.style.display = '';
+          art.classList.remove('search-hit');
+          shown++;
+          return;
+        }
+        var hit = art.textContent.toLowerCase().indexOf(q) >= 0;
+        art.style.display = hit ? '' : 'none';
+        art.classList.toggle('search-hit', hit);
+        if (hit) { art.open = true; shown++; }
+      });
+      if (emptyEl) emptyEl.classList.toggle('show', shown === 0);
+      document.querySelectorAll('#wikiToc a').forEach(function (a) {
+        var target = document.querySelector(a.getAttribute('href'));
+        a.style.display = target && target.style.display === 'none' ? 'none' : '';
+      });
+    };
+    searchInput.addEventListener('input', applyFilter);
+  }
+
+  /* ===== Wiki TOC active state ===== */
+  var tocLinks = Array.prototype.slice.call(document.querySelectorAll('#wikiToc a'));
+  if ('IntersectionObserver' in window && tocLinks.length) {
+    var tocIO = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (!en.isIntersecting) return;
+        tocLinks.forEach(function (a) {
+          a.classList.toggle('active', a.getAttribute('href') === '#' + en.target.id);
+        });
+      });
+    }, { rootMargin: '-30% 0px -55% 0px' });
+    wikiArticles.forEach(function (a) { tocIO.observe(a); });
+  }
+})();
+</script>
+</body>
+</html>
