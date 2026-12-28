@@ -747,8 +747,18 @@ struct PlayerScreen: View {
     private func switchToItem(_ nextId: String) {
         guard !nextId.isEmpty else { return }
         activeSheet = nil
+        if landscapeMode { landscapeMode = false; OrientationHelper.setLandscape(false) }
         controller.saveProgress(force: true)
-        state.playingRequest = PlayRequest(id: nextId)
+        controller.destroy()
+        // Dismiss the current fullScreenCover first and present a fresh one afterwards,
+        // instead of swapping a different .id inside an already-presented modal.
+        state.playingRequest = nil
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if state.playingRequest == nil {
+                state.playingRequest = PlayRequest(id: nextId)
+            }
+        }
     }
 
     private func closePlayer() {

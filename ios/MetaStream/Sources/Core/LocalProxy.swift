@@ -239,9 +239,13 @@ final class LocalProxy {
             }
             let chunks = state.pendingData
             state.pendingData.removeAll(keepingCapacity: true)
+            let chunkBytes = chunks.reduce(0) { $0 + $1.count }
+            state.bufferedBytes = max(0, state.bufferedBytes - chunkBytes)
             let finished = state.done
-            let shouldResume = state.suspended
-            if shouldResume { state.bufferedBytes = 0 }
+            let shouldResume = state.suspended && state.bufferedBytes < 2 * 1024 * 1024
+            if shouldResume {
+                state.suspended = false
+            }
             state.cond.unlock()
 
             for chunk in chunks {

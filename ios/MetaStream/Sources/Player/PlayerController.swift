@@ -65,6 +65,14 @@ final class PlayerPrefs {
     }
 }
 
+/// Prevents URLSession from following 302 itself or downloading any video bytes,
+/// so we can read the signed `Location` header and hand it straight to native VLC.
+private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 @MainActor
 final class PlayerController: NSObject, ObservableObject {
     let id: String
@@ -132,6 +140,13 @@ final class PlayerController: NSObject, ObservableObject {
     private var watchdogTask: Task<Void, Never>?
     private var timer: Timer?
     private var loadTask: Task<Void, Never>?
+    private var directResolveTask: Task<Void, Never>?
+    private var sourceGen = 0
+    private var mediaGeneration = 0
+    private var lastErrorHandledGen = 0
+    private var playStartedAt: Date = .distantPast
+    private var expectedMediaURL = ""
+    private var silentRecoveries = 0
     private var appliedSubKey: String = ""
     private var resumeNoticeShown = false
     private var backgroundObserver: NSObjectProtocol?
@@ -283,36 +298,82 @@ final class PlayerController: NSObject, ObservableObject {
 
     private func playURL(_ urlString: String, startAt: Int) {
         guard !destroyed, let url = URL(string: urlString) else { return }
+        mediaGeneration += 1
+        playStartedAt = Date()
+        expectedMediaURL = urlString
         hasRendered = false
         appliedSubKey = ""
         let media = VLCMedia(url: url)
         media.addOption(":http-user-agent=\(Fmt.userAgent)")
-        media.addOption(":network-caching=2500")
+        media.addOption(":network-caching=3500")
         media.addOption(":http-reconnect=true")
+        // Pass resume offset directly to demuxer so VLC seeks via native Range at open time.
+        if startAt > 0 {
+            media.addOption(":start-time=\(startAt)")
+        }
         if let host = URL(string: api.server)?.host, !host.isEmpty {
             let cookieVal = api.sessionCookieValue()
             if !cookieVal.isEmpty {
                 _ = media.storeCookie("ms_session=\(cookieVal)", forHost: host, path: "/")
-                _ = media.storeCookie("ms_session=\(cookieVal)", forHost: "127.0.0.1", path: "/")
             }
         }
         player.media = media
         player.rate = Float(rate)
-        if startAt > 0 {
-            // Apply initial position once media opens (watch position in tick via pendingSeekMs)
-            pendingSeekMs = Int32(startAt * 1000)
-        } else {
-            pendingSeekMs = 0
-        }
+        pendingSeekMs = nil
         player.play()
-        applySubtitleMode(force: true)
+        applySubtitleMode(force: false)
+    }
+
+    /// Fetches the 302 Location from our server's /direct endpoint without downloading
+    /// video bytes. Server signs downurl with the exact UA we send here, and VLC will
+    /// use the same UA for the CDN stream, satisfying 115's strict UA check.
+    private func resolveDirectTarget(serverURL: String) async throws -> String {
+        guard let url = URL(string: serverURL) else {
+            throw ApiError(message: "服务器地址无效", code: 0)
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 12
+        cfg.waitsForConnectivity = false
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        let session = URLSession(configuration: cfg, delegate: RedirectBlocker(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "GET"
+        req.setValue(Fmt.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("video/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        let cookie = api.cookieHeader()
+        if !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
+
+        let (data, resp): (Data, URLResponse)
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch {
+            throw ApiError(message: "连接服务器获取 302 跳转失败：\(error.localizedDescription)", code: 0)
+        }
+        guard let http = resp as? HTTPURLResponse else {
+            throw ApiError(message: "服务器响应异常", code: 0)
+        }
+        if (300..<400).contains(http.statusCode), let loc = http.value(forHTTPHeaderField: "Location"), !loc.isEmpty {
+            if loc.hasPrefix("/"), let resolved = URL(string: loc, relativeTo: url)?.absoluteURL {
+                return resolved.absoluteString
+            }
+            return loc
+        }
+        if (200..<300).contains(http.statusCode) {
+            return serverURL
+        }
+        var msg = "获取 115 302 直链失败 (HTTP \(http.statusCode))"
+        if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let e = obj["error"] as? String, !e.isEmpty { msg = e }
+            else if let m = obj["message"] as? String, !m.isEmpty { msg = m }
+        }
+        throw ApiError(message: msg, code: http.statusCode)
     }
 
     private var pendingSeekMs: Int32? = nil
-
-    private func proxyWrap(_ remote: String) -> String {
-        LocalProxy.shared.localURL(pathOrRemote: remote) ?? remote
-    }
 
     private func tryDirect(at: Int, fresh: Bool) {
         manualServer = false
@@ -322,11 +383,36 @@ final class PlayerController: NSObject, ObservableObject {
         pendingResume = Double(at)
         lastPos = Double(at)
         position = Double(at)
+        hasRendered = false
         stateLabel = "115 CDN 302 直连"
         setBuffer(true, "正在 302 跳转 115 直链…", "视频流由 115 CDN 直发本设备，不经过服务器中转", true)
-        armWatchdog(seconds: 15)
-        playURL(proxyWrap(meta.directUrl(id: id, fresh: fresh)), startAt: at)
-        emitTime()
+        armWatchdog(seconds: 25)
+
+        sourceGen += 1
+        let gen = sourceGen
+        directResolveTask?.cancel()
+        player.stop()
+        let serverURL = meta.directUrl(id: id, fresh: fresh)
+        directResolveTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let target = try await self.resolveDirectTarget(serverURL: serverURL)
+                guard !self.destroyed, !Task.isCancelled, gen == self.sourceGen, self.streamKind == "direct" else { return }
+                self.playURL(target, startAt: at)
+                self.emitTime()
+            } catch let e as ApiError {
+                guard !self.destroyed, !Task.isCancelled, gen == self.sourceGen else { return }
+                if e.code > 0 {
+                    // Server rejected (e.g. 403 permission / 502 115 sign failure): report reason directly.
+                    self.fatal(message: e.message, at: at, directFailed: true)
+                } else {
+                    self.onPlaybackError(reason: "timeout", detail: e.message)
+                }
+            } catch {
+                guard !self.destroyed, !Task.isCancelled, gen == self.sourceGen else { return }
+                self.onPlaybackError(reason: "timeout", detail: error.localizedDescription)
+            }
+        }
     }
 
     private func tryProxy(at: Int) {
@@ -334,6 +420,8 @@ final class PlayerController: NSObject, ObservableObject {
             showToast("当前账号未开通 NAS 纯转发权限，不能使用服务器转发")
             return
         }
+        sourceGen += 1
+        directResolveTask?.cancel()
         streamKind = "proxy"
         streamMode = ""
         seekBase = 0
@@ -342,8 +430,8 @@ final class PlayerController: NSObject, ObservableObject {
         position = Double(at)
         stateLabel = "服务器转发"
         setBuffer(true, "正在切换服务器转发…", "不转码，仅转发原始数据", true)
-        armWatchdog(seconds: 12)
-        playURL(proxyWrap(meta.proxyUrl(id: id)), startAt: at)
+        armWatchdog(seconds: 15)
+        playURL(meta.proxyUrl(id: id), startAt: at)
         emitTime()
     }
 
@@ -354,6 +442,8 @@ final class PlayerController: NSObject, ObservableObject {
             return
         }
         manualServer = true
+        sourceGen += 1
+        directResolveTask?.cancel()
         let at = max(0, startAt)
         clearWatchdog()
         streamMode = mode
@@ -383,8 +473,8 @@ final class PlayerController: NSObject, ObservableObject {
             : "由 \(encName) 加速"
         setBuffer(true, title, desc, true)
 
-        let path = meta.streamURLPath(id: id, t: at, quality: quality, mode: mode, audioIndex: audioIndex, enc: encOverride)
-        playURL(proxyWrap(path), startAt: 0)
+        let path = meta.streamUrl(id: id, t: at, quality: quality, mode: mode, audioIndex: audioIndex, enc: encOverride)
+        playURL(path, startAt: 0)
         ensureDuration()
         emitTime()
     }
@@ -395,6 +485,7 @@ final class PlayerController: NSObject, ObservableObject {
         started = true
         manualServer = false
         directRetried = false
+        silentRecoveries = 0
         introChecked = false
         outroFired = false
         clearFatal()
@@ -422,6 +513,7 @@ final class PlayerController: NSObject, ObservableObject {
     func retryProxy() {
         clearFatal()
         clearWatchdog()
+        silentRecoveries = 0
         tryProxy(at: max(0, Int(displayTime())))
     }
 
@@ -435,13 +527,23 @@ final class PlayerController: NSObject, ObservableObject {
 
     // MARK: - Error recovery chain (mirrors Android onPlaybackError)
 
-    private func onPlaybackError(reason: String, detail: String = "") {
+    private func onPlaybackError(reason: String, detail: String = "", hadRendered: Bool = false) {
         clearWatchdog()
-        guard let j = info, !destroyed else { return }
+        guard let j = info, !destroyed, !fatal else { return }
+
+        // If video already played and dropped later (transient CDN reset), silently resume
+        // from the actual current position without flashing scary 302 toasts/popups.
+        if hadRendered && streamKind == "direct" && !manualServer && silentRecoveries < 2 {
+            silentRecoveries += 1
+            let resumePos = max(0, Int(floor(max(lastPos, position))))
+            tryDirect(at: resumePos, fresh: true)
+            return
+        }
+
         let fallbackAt = max(0, Int(floor(
-            streamKind == "direct" ? (pendingResume > 0 ? pendingResume : (lastPos > 0 ? lastPos : Double(seekBase)))
-            : streamKind == "proxy" ? (pendingResume > 0 ? pendingResume : Double(seekBase))
-            : Double(seekBase)
+            streamKind == "direct" || streamKind == "proxy"
+                ? (lastPos > 0 ? lastPos : (pendingResume > 0 ? pendingResume : Double(seekBase)))
+                : Double(seekBase)
         )))
 
         if j.toneMap && streamKind == "stream" {
@@ -527,10 +629,14 @@ final class PlayerController: NSObject, ObservableObject {
 
     private func armWatchdog(seconds: Double) {
         clearWatchdog()
+        let srcGen = sourceGen
         watchdogTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            guard let self, !Task.isCancelled, !self.destroyed else { return }
-            if !self.hasRendered { self.onPlaybackError(reason: "timeout") }
+            guard let self, !Task.isCancelled, !self.destroyed, srcGen == self.sourceGen else { return }
+            if !self.hasRendered {
+                self.lastErrorHandledGen = self.mediaGeneration
+                self.onPlaybackError(reason: "timeout")
+            }
         }
     }
 
@@ -620,6 +726,8 @@ final class PlayerController: NSObject, ObservableObject {
     func retryDirect() {
         guard info != nil else { return }
         encOverride = ""
+        directRetried = false
+        silentRecoveries = 0
         clearFatal()
         tryDirect(at: max(0, Int(floor(displayTime()))), fresh: true)
     }
@@ -859,7 +967,7 @@ final class PlayerController: NSObject, ObservableObject {
         guard let j = info, !(destroyed && !force) else { return }
         let pos = floor(displayTime())
         let dur = floor(effectiveDuration())
-        if pos < 1 && j.position <= 0 { return }
+        if pos < 1 { return }
         Task.detached { [meta] in
             try? await meta.saveProgress(id: j.id, pos: pos, duration: dur)
         }
@@ -934,17 +1042,10 @@ final class PlayerController: NSObject, ObservableObject {
 
     private func tick() {
         if destroyed { return }
-        if pendingSeekMs != nil {
-            // Apply initial resume position once player has a clock
-            let t = Double(player.time.value?.int64Value ?? 0)
-            if player.state.rawValue == 5 || t > 0 {
-                if let ms = pendingSeekMs, ms > 0 {
-                    player.time = VLCTime(int: ms)
-                    pendingSeekMs = nil
-                } else {
-                    pendingSeekMs = nil
-                }
-            }
+        // Once clock starts advancing, initial resume offset is consumed.
+        if player.state.rawValue == 5, let t = player.time.value?.int64Value, t > 1000 {
+            pendingResume = 0
+            pendingSeekMs = nil
         }
         let pos = displayTime()
         let dur = effectiveDuration()
@@ -1043,6 +1144,9 @@ final class PlayerController: NSObject, ObservableObject {
             if isIso { try? await meta.isoCancel(currentId) }
         }
 
+        sourceGen += 1
+        directResolveTask?.cancel()
+        loadTask?.cancel()
         player.delegate = nil
         player.stop()
         player.drawable = nil
@@ -1062,7 +1166,6 @@ extension PlayerController: VLCMediaPlayerDelegate {
                     let d = self.effectiveDuration()
                     if self.totalDuration <= 0 && d > 0 { self.totalDuration = d }
                 }
-                self.pendingSeekMsApplyIfNeeded()
                 self.emitTime()
             case 2, 1:
                 if self.started && self.hasRendered && !self.fatal && !self.isoWaiting {
@@ -1076,8 +1179,19 @@ extension PlayerController: VLCMediaPlayerDelegate {
                 self.emitTime()
                 self.onEndedInternal()
             case 4:
+                let wasRendered = self.hasRendered
+                // Dedupe multiple Error notifications belonging to the same media load.
+                // Also ignore early error callbacks that race with a freshly started media.
+                guard self.mediaGeneration != self.lastErrorHandledGen,
+                      self.started, !self.fatal, !self.streamKind.isEmpty,
+                      Date().timeIntervalSince(self.playStartedAt) > 1.0 else {
+                    self.emitTime()
+                    return
+                }
+                self.lastErrorHandledGen = self.mediaGeneration
                 self.hasRendered = false
-                self.onPlaybackError(reason: "decoder", detail: "VLC 解码器报错")
+                self.onPlaybackError(reason: "decoder", detail: "VLC 解码器报错", hadRendered: wasRendered)
+                return
             case 6, 0:
                 self.saveProgress()
                 self.emitTime()
@@ -1090,21 +1204,6 @@ extension PlayerController: VLCMediaPlayerDelegate {
 
     nonisolated func mediaPlayerTimeChanged(_ aNotification: Notification) {
         // 0.5s timer already handles position/subtitles smoothly.
-    }
-
-    private func pendingSeekMsApplyIfNeeded() {
-        if let ms = pendingSeekMs, ms > 0 {
-            // Wait for player position clock to be ready on first frame
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                Task { @MainActor in
-                    guard let self, !self.destroyed, let ms2 = self.pendingSeekMs else { return }
-                    self.player.time = VLCTime(int: ms2)
-                    self.pendingSeekMs = nil
-                }
-            }
-        } else {
-            pendingSeekMs = nil
-        }
     }
 
     private func bufferDescriptionText() -> String {
