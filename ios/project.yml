@@ -58,6 +58,7 @@ targets:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
         NSCameraUsageDescription: "用于扫描 TV 端登录二维码并授权登录"
+        NSLocalNetworkUsageDescription: "用于连接局域网内的 MetaStream 服务器（NAS / 家庭影院主机）"
         NSPhotoLibraryAddUsageDescription: "用于将播放器截图保存到相册"
         UIBackgroundModes:
           - audio

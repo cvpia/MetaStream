@@ -211,7 +211,7 @@ final class LocalProxy {
             fixedLength = clNum
         }
         let proto = fixedLength != nil ? "HTTP/1.1" : "HTTP/1.0"
-        var headerLines: [String] = ["\(proto) \(code) \(reason)"]
+        var headerLines: [String] = ["\(proto) \(code) \(HTTPURLResponse.localizedString(forStatusCode: code))"]
         if let ct = resp.value(forHTTPHeaderField: "Content-Type") { headerLines.append("Content-Type: \(ct)") }
         else { headerLines.append("Content-Type: video/mp4") }
         if let clNum = fixedLength { headerLines.append("Content-Length: \(clNum)") }
