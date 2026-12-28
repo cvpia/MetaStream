@@ -1362,7 +1362,7 @@
         const host = el.querySelector('#dsAutoPlanHost');
         if (host) {
           host.innerHTML = window.MSAutoPlan.html(true);
-          stopSharedPanes = window.MSAutoPlan.mount(host, api, toast, sh().meta || {});
+          stopSharedPanes = window.MSAutoPlan.mount(host, api, toast, (sh().S && sh().S.meta) || {});
         }
       }
     }
