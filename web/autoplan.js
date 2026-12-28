@@ -174,7 +174,7 @@
       $('#apBasic').innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
         ${num('apInterval', '资源转存间隔（秒）', c.intervalSec, 1, 3600)}
         ${num('apScanInterval', '扫描间隔（秒）', c.scanIntervalSec, 30, 86400)}
-        ${num('apMaxPerRun', '每轮最多转存（不设上限）', c.maxPerRun, 1, '')}
+        ${num('apMaxPerRun', '每轮最多转存部数（上限保护）', c.maxPerRun, 1, '')}
       </div>
       <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">
         <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apDryRun" ${c.dryRun ? 'checked' : ''}> 试运行（不取链接、不转存）</label>
@@ -224,7 +224,7 @@
         ${sel('apNRating', '评分', M.ratings || [['', '不限评分']], r ? r.rating : '')}
         ${sel('apNSort', '排序', (M.sorts && M.sorts[typ]) || [['popularity.desc', '热度降序']], r ? r.sort : 'popularity.desc')}
         ${sel('apNKind', '链接类型', KIND, r ? r.kind : 'any')}
-        ${num('apNMax', '每规则最多扫描', r ? (r.maxItems || 5) : 5, 1, 30)}
+        ${num('apNMax', '每规则最多查询聚影（1–1000 部）', r ? (r.maxItems || 5) : 5, 1, 1000)}
       </div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
         <input class="input" id="apNName" style="flex:1;min-width:140px" placeholder="规则名称（留空自动生成）" value="${esc(r ? (r.name || '') : '')}">
@@ -288,7 +288,7 @@
         <input type="checkbox" class="apREna" data-i="${i}" ${r.enabled ? 'checked' : ''} title="启用规则">
         <div style="flex:1;min-width:180px">
           <div style="font-weight:700">${esc(r.name || ruleDesc(r, M))}</div>
-          <div style="color:var(--muted);font-size:11.5px">${esc(ruleDesc(r, M))} · 扫描 ${r.maxItems || 5} 条${r.kind && r.kind !== 'any' ? ' · 仅 ' + esc(r.kind) : ''}</div>
+          <div style="color:var(--muted);font-size:11.5px">${esc(ruleDesc(r, M))} · 每轮最多查 ${r.maxItems || 5} 部${r.kind && r.kind !== 'any' ? ' · 仅 ' + esc(r.kind) : ''} · 失效链接自动换备选</div>
         </div>
         <button class="btn sm" data-edit="${i}">编辑</button>
         <button class="btn sm danger" data-del="${i}">删除</button>

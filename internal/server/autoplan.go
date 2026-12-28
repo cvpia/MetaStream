@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"meta/internal/jying"
+	"meta/internal/pan115"
 	"meta/internal/store"
 )
 
@@ -407,7 +409,259 @@ func failBackoff(attempts int) time.Duration {
 const (
 	autoSkipTTL  = 7 * 24 * time.Hour
 	autoExistTTL = 7 * 24 * time.Hour
+
+	// autoRuleScanMax caps per-rule 聚影 lookups per run. The old hard limit of 30
+	// silently stopped large runs ("每轮只存 20 多部就结束") even when the user
+	// configured MaxItems=100 / MaxPerRun=100.
+	autoRuleScanMax = 1000
+	// autoMaxTryPerTitle limits how many ranked alternative resources are tried
+	// for one film before giving up (each link resolution may cost a 聚影 Access).
+	autoMaxTryPerTitle = 5
+	// autoBadTTL remembers dead share links / resources so future rounds skip them.
+	autoBadTTL = 7 * 24 * time.Hour
 )
+
+func autoRuleScanLimit(maxItems int) int {
+	if maxItems < 1 {
+		return 5
+	}
+	if maxItems > autoRuleScanMax {
+		return autoRuleScanMax
+	}
+	return maxItems
+}
+
+// rankAutoCandidates flattens all checked candidates' resources and orders them
+// by priority score descending (tie-break by ID) so alternatives are available
+// immediately when the top share link turns out to be dead.
+func rankAutoCandidates(found *jying.FindResult, pref store.AutoPriority, kind string) []jying.Resource {
+	if found == nil {
+		return nil
+	}
+	type scoredRes struct {
+		score int
+		r     jying.Resource
+	}
+	out := []scoredRes{}
+	for ci := range found.Candidates {
+		c := &found.Candidates[ci]
+		if !c.Checked {
+			continue
+		}
+		for _, r := range rankResources(c.Resources, pref, kind) {
+			sc := 0
+			if r.Priority != nil {
+				sc = r.Priority.Score
+			}
+			out = append(out, scoredRes{score: sc, r: r})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].score != out[j].score {
+			return out[i].score > out[j].score
+		}
+		return out[i].r.ID < out[j].r.ID
+	})
+	res := make([]jying.Resource, 0, len(out))
+	for _, it := range out {
+		res = append(res, it.r)
+	}
+	return res
+}
+
+func (s *Server) autoIsBadRes(id int) bool {
+	if id <= 0 {
+		return false
+	}
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	until, ok := s.autoBadRes[id]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(s.autoBadRes, id)
+		return false
+	}
+	return true
+}
+
+func (s *Server) autoIsBadShare(shareCode string) bool {
+	if shareCode == "" {
+		return false
+	}
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	until, ok := s.autoBadShare[shareCode]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(s.autoBadShare, shareCode)
+		return false
+	}
+	return true
+}
+
+func (s *Server) autoMarkBadResource(id int, link string) {
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	if s.autoBadRes == nil {
+		s.autoBadRes = map[int]time.Time{}
+	}
+	if s.autoBadShare == nil {
+		s.autoBadShare = map[string]time.Time{}
+	}
+	until := time.Now().Add(autoBadTTL)
+	if id > 0 {
+		s.autoBadRes[id] = until
+	}
+	if sc, _ := pan115.ParseShareLink(link, ""); sc != "" {
+		s.autoBadShare[sc] = until
+	}
+}
+
+type autoTryResult struct {
+	action     string // transferred | failed | skipped | stopped
+	reason     string
+	resourceID int
+	kind       string
+	prio       string
+}
+
+type autoTryDeps struct {
+	resolveLink func(ctx context.Context, id int) (string, string, error)
+	transfer115 func(ctx context.Context, in transferReq) error
+	pushOffline func(ctx context.Context, in transferReq, link string) error
+	pace        func(ctx context.Context)
+	markAction  func()
+}
+
+func prioLabel(r jying.Resource) string {
+	if r.Priority == nil {
+		return ""
+	}
+	return strings.Join([]string{r.Priority.Resolution, r.Priority.Disc, r.Priority.Format, r.Priority.Audio}, "/")
+}
+
+func (s *Server) autoTryTitle(ctx context.Context, cfg store.AutoPlan, rn string, it unifiedItem, ranked []jying.Resource) autoTryResult {
+	deps := autoTryDeps{
+		resolveLink: func(c context.Context, id int) (string, string, error) {
+			l, code, _, err := s.resolveResourceLink(c, id)
+			return l, code, err
+		},
+		transfer115: func(c context.Context, in transferReq) error {
+			_, err := s.transferCore(c, nil, in)
+			return err
+		},
+		pushOffline: func(c context.Context, in transferReq, link string) error {
+			_, err := s.offlinePushCore(c, nil, in, link)
+			return err
+		},
+		pace:       func(c context.Context) { s.autoPace(c, cfg.IntervalSec) },
+		markAction: s.autoMarkAction,
+	}
+	return s.autoTryTitleWith(ctx, cfg, rn, it, ranked, deps)
+}
+
+// autoTryTitleWith walks ranked alternative resources for one film. A dead 115
+// share (4100068 receiver cap, 4100010 cancelled, 4100018 expired, ...) moves on
+// to the next resource instead of failing the whole film on the first share.
+func (s *Server) autoTryTitleWith(ctx context.Context, cfg store.AutoPlan, rn string, it unifiedItem, ranked []jying.Resource, deps autoTryDeps) autoTryResult {
+	tried := 0
+	skippedKnownBad := 0
+	deadCount := 0
+	lastErr := ""
+	lastKind := "115"
+	for i := range ranked {
+		if ctx.Err() != nil {
+			return autoTryResult{action: "stopped"}
+		}
+		if tried >= autoMaxTryPerTitle {
+			break
+		}
+		r := ranked[i]
+		if s.autoIsBadRes(r.ID) {
+			skippedKnownBad++
+			continue
+		}
+		deps.pace(ctx)
+		if ctx.Err() != nil {
+			return autoTryResult{action: "stopped"}
+		}
+		tried++
+		lctx, lcancel := context.WithTimeout(ctx, 30*time.Second)
+		link, code, lerr := deps.resolveLink(lctx, r.ID)
+		lcancel()
+		if lerr != nil {
+			deps.markAction()
+			lastErr = "取链接失败：" + lerr.Error()
+			s.log().Warn("autoplan", "候选资源取链接失败，尝试下一条", map[string]any{
+				"title": it.Title, "resourceId": r.ID, "attempt": tried, "error": lerr.Error(),
+			})
+			continue
+		}
+		if sc, _ := pan115.ParseShareLink(link, code); sc != "" && s.autoIsBadShare(sc) {
+			deps.markAction()
+			skippedKnownBad++
+			continue
+		}
+		in := transferReq{
+			ShareLink: link, ReceiveCode: code, Title: it.Title,
+			Poster: it.Poster, Backdrop: it.Backdrop, MediaType: it.MediaType,
+			TMDBID: it.ID, ResourceID: r.ID, ResourceDesc: r.Description,
+			Original: it.Original, Overview: it.Overview,
+			Year: atoiSafe(it.Year), ReleaseDate: it.Date,
+			Vote: it.Vote, VoteCount: it.VoteCount, GenreIDs: it.GenreIDs,
+		}
+		kind := resKind(r)
+		lastKind = kind
+		var terr error
+		if kind == "115" && linkKind(link) == "115" {
+			terr = deps.transfer115(ctx, in)
+		} else {
+			terr = deps.pushOffline(ctx, in, link)
+			if kind == "115" {
+				kind = linkKind(link)
+			}
+		}
+		deps.markAction()
+		if terr != nil {
+			lastErr = terr.Error()
+			if kind == "115" && pan115.IsDeadShareErr(terr) {
+				deadCount++
+				s.autoMarkBadResource(r.ID, link)
+				s.log().Warn("autoplan", "分享链接已失效，自动换备选资源", map[string]any{
+					"title": it.Title, "resourceId": r.ID, "attempt": tried, "error": terr.Error(),
+				})
+			} else {
+				s.log().Warn("autoplan", "候选资源转存失败，尝试下一条", map[string]any{
+					"title": it.Title, "resourceId": r.ID, "attempt": tried, "error": terr.Error(),
+				})
+			}
+			continue
+		}
+		reason := "已转存并生成 STRM"
+		if tried > 1 {
+			reason = fmt.Sprintf("已转存并生成 STRM（第 %d 条候选资源成功）", tried)
+		}
+		return autoTryResult{action: "transferred", reason: reason, resourceID: r.ID, kind: kind, prio: prioLabel(r)}
+	}
+	if tried == 0 && skippedKnownBad > 0 {
+		return autoTryResult{action: "skipped", reason: fmt.Sprintf("候选分享资源均已失效（跳过 %d 个已知失效源）", skippedKnownBad)}
+	}
+	reason := lastErr
+	if tried == 0 {
+		reason = "没有可用候选资源"
+	} else if tried > 1 {
+		if deadCount > 0 {
+			reason = fmt.Sprintf("已尝试 %d 条候选资源均失败（其中 %d 个分享失效），最后错误：%s", tried, deadCount, lastErr)
+		} else {
+			reason = fmt.Sprintf("已尝试 %d 条候选资源均失败，最后错误：%s", tried, lastErr)
+		}
+	}
+	return autoTryResult{action: "failed", reason: reason, kind: lastKind}
+}
 
 // noteAutoSeen records a candidate outcome for the next scan round unless the
 // run is a dry run: dry runs are probes and must never poison the skip memory.
@@ -703,13 +957,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		s.autoStatus.Processed = qi + 1
 		s.autoStatus.Current = it.Title
 		s.autoMu.Unlock()
-		maxItems := rule.MaxItems
-		if maxItems < 1 {
-			maxItems = 5
-		}
-		if maxItems > 30 {
-			maxItems = 30
-		}
+		maxItems := autoRuleScanLimit(rule.MaxItems)
 		if ruleLookups[ri] >= maxItems {
 			continue
 		}
@@ -741,84 +989,50 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 			continue
 		}
 
-		// 在所有候选中按「优先转存设置」挑全局最优的一条，而不是只看第一个候选。
+		// 在所有已检查候选的全部资源中按「优先转存设置」排序，首选最优一条；
+		// 若首选分享已失效/取消/超出接收次数，再依次换后面的备选资源。
 		kind := firstNonEmpty(rule.Kind, cfg.Priority.Kind)
-		var best *jying.Resource
-		bestScore := -1
-		for ci := range found.Candidates {
-			c := &found.Candidates[ci]
-			if !c.Checked {
-				continue
-			}
-			ranked := rankResources(c.Resources, cfg.Priority, kind)
-			if len(ranked) == 0 {
-				continue
-			}
-			sc := scoreResource(ranked[0], cfg.Priority, kind)
-			if sc > bestScore {
-				cp := ranked[0]
-				best, bestScore = &cp, sc
-			}
-		}
-		if best == nil || bestScore < 0 {
+		ranked := rankAutoCandidates(found, cfg.Priority, kind)
+		if len(ranked) == 0 {
 			s.autoMarkAction()
 			s.noteAutoSeen(cfg.DryRun, it, rn, "skipped", "无符合优先条件的资源", time.Now().Add(autoSkipTTL))
 			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "skipped", Reason: "无符合优先条件的资源"})
 			continue
 		}
-		prioDesc := ""
-		if best.Priority != nil {
-			prioDesc = strings.Join([]string{best.Priority.Resolution, best.Priority.Disc, best.Priority.Format, best.Priority.Audio}, "/")
-		}
+		best := ranked[0]
+		prioDesc := prioLabel(best)
 		// Dry-run must never consume a 聚影 Access (real-link resolution),
 		// which is the most rate-limit-sensitive upstream call.
 		if cfg.DryRun {
 			s.autoMarkAction()
 			acted++
-			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "dryRun", Reason: "试运行，未取链接也未转存", ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "dryRun", Reason: "试运行，未取链接也未转存", ResourceID: best.ID, Kind: resKind(best), Priority: prioDesc})
 			s.log().Info("autoplan", "试运行命中资源", map[string]any{"title": it.Title, "resourceId": best.ID, "priority": prioDesc})
 			continue
 		}
-		lctx, lcancel := context.WithTimeout(ctx, 30*time.Second)
-		link, code, _, lerr := s.resolveResourceLink(lctx, best.ID)
-		lcancel()
-		if lerr != nil {
-			s.autoMarkAction()
-			s.noteAutoSeen(cfg.DryRun, it, rn, "failed", "取链接失败："+lerr.Error(), time.Time{})
-			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: "取链接失败：" + lerr.Error(), ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
-			s.log().Warn("autoplan", "自动转存取链接失败", map[string]any{"title": it.Title, "resourceId": best.ID, "error": lerr.Error()})
-			continue
+		res := s.autoTryTitle(ctx, cfg, rn, it, ranked)
+		if res.action == "stopped" || ctx.Err() != nil {
+			return s.autoStatusSnapshot(), nil
 		}
-		in := transferReq{
-			ShareLink: link, ReceiveCode: code, Title: it.Title,
-			Poster: it.Poster, Backdrop: it.Backdrop, MediaType: it.MediaType,
-			TMDBID: it.ID, ResourceID: best.ID, ResourceDesc: best.Description,
-			Original: it.Original, Overview: it.Overview,
-			Year: atoiSafe(it.Year), ReleaseDate: it.Date,
-			Vote: it.Vote, VoteCount: it.VoteCount, GenreIDs: it.GenreIDs,
+		switch res.action {
+		case "transferred":
+			acted++
+			s.noteAutoSeen(cfg.DryRun, it, rn, "transferred", res.reason, time.Time{})
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "transferred", Reason: res.reason, ResourceID: res.resourceID, Kind: res.kind, Priority: res.prio})
+			s.log().Info("autoplan", "自动转存成功", map[string]any{
+				"title": it.Title, "rule": rn, "resourceId": res.resourceID,
+				"kind": res.kind, "priority": res.prio,
+			})
+			idx = buildLibraryIndex(s.st)
+			s.ensureLibraryMeta()
+		case "skipped":
+			s.noteAutoSeen(cfg.DryRun, it, rn, "skipped", res.reason, time.Now().Add(autoSkipTTL))
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "skipped", Reason: res.reason})
+		default:
+			s.noteAutoSeen(cfg.DryRun, it, rn, "failed", res.reason, time.Time{})
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: res.reason, Kind: res.kind})
+			s.log().Warn("autoplan", "自动转存失败", map[string]any{"title": it.Title, "error": res.reason})
 		}
-		var terr error
-		if resKind(*best) == "115" {
-			_, terr = s.transferCore(ctx, nil, in)
-		} else {
-			_, terr = s.offlinePushCore(ctx, nil, in, link)
-		}
-		s.autoMarkAction()
-		if terr != nil {
-			s.noteAutoSeen(cfg.DryRun, it, rn, "failed", terr.Error(), time.Time{})
-			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: terr.Error(), ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
-			s.log().Warn("autoplan", "自动转存失败", map[string]any{"title": it.Title, "resourceId": best.ID, "error": terr.Error()})
-			continue
-		}
-		acted++
-		s.noteAutoSeen(cfg.DryRun, it, rn, "transferred", "已转存并生成 STRM", time.Time{})
-		s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "transferred", Reason: "已转存并生成 STRM", ResourceID: best.ID, Kind: resKind(*best), Priority: prioDesc})
-		s.log().Info("autoplan", "自动转存成功", map[string]any{
-			"title": it.Title, "rule": rn, "resourceId": best.ID,
-			"kind": resKind(*best), "priority": prioDesc,
-		})
-		idx = buildLibraryIndex(s.st)
-		s.ensureLibraryMeta()
 	}
 	return s.autoStatusSnapshot(), nil
 }
@@ -918,9 +1132,7 @@ func (s *Server) handleAutoPlanSave(w http.ResponseWriter, r *http.Request) {
 			if rules[i].Category == "" {
 				rules[i].Category = "all"
 			}
-			if rules[i].MaxItems < 1 {
-				rules[i].MaxItems = 5
-			}
+			rules[i].MaxItems = autoRuleScanLimit(rules[i].MaxItems)
 		}
 		cur.Rules = rules
 	}
@@ -964,9 +1176,7 @@ func (s *Server) handleAutoPlanAddRule(w http.ResponseWriter, r *http.Request) {
 	if rule.Category == "" {
 		rule.Category = "all"
 	}
-	if rule.MaxItems < 1 {
-		rule.MaxItems = 5
-	}
+	rule.MaxItems = autoRuleScanLimit(rule.MaxItems)
 	if rule.Sort == "" && rule.Source == "tmdb" {
 		rule.Sort = "popularity.desc"
 	}

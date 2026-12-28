@@ -325,6 +325,10 @@ func (s *Server) transferCore(baseCtx context.Context, r *http.Request, in trans
 
 	snap, err := client.ShareSnap(ctx, shareCode, pwd)
 	if err != nil {
+		fe := pan115.FriendlyShareErr(err)
+		if fe.Error() != err.Error() {
+			return nil, fmt.Errorf("读取分享失败：%w", fe)
+		}
 		return nil, fmt.Errorf("读取分享失败（链接失效或访问码错误）：%w", err)
 	}
 	fileIDs := []string{}
@@ -357,7 +361,7 @@ func (s *Server) transferCore(baseCtx context.Context, r *http.Request, in trans
 		rec.Status, rec.Message = "failed", err.Error()
 		_ = s.st.RecordTransfer(rec)
 		s.log().Error("transfer", "115 转存失败", err, map[string]any{"title": tf.Title, "shareCode": shareCode})
-		return nil, fmt.Errorf("115 转存失败：%w", err)
+		return nil, fmt.Errorf("115 转存失败：%w", pan115.FriendlyShareErr(err))
 	}
 
 	items, err := s.importTargetFolder(ctx, client, r, tf, in)

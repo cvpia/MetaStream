@@ -1,71 +1,80 @@
 #!/usr/bin/env bash
-# 一键构建手机版与 TV 版的 universal + 各 ABI 分包，输出到 dist/release-<版本>/android/
+# 构建 MetaStream 原生 Android 双端 Release APK（手机端 + TV 端），输出到 dist/release-<版本>/android/。
 #
-# 注意：MetaStream 安卓端是纯 Java WebView 壳，本身不含原生代码，universal 包可在任何
-# Android 6.0+（minSdk 23）支持的 CPU 上运行。ABI 分包会打入对应架构的无依赖 ELF 标记
-# 库（App 从不加载它），使 PackageManager 按 ABI 过滤安装；ARMv5/v6 老盒子若系统低于
-# Android 6.0 仍无法安装 armeabi 分包。
+# 用法：
+#   bash android/build-release.sh               # 默认先跑 :core/:mobile/:tv 单元测试，再构建 release APK
+#   bash android/build-release.sh --skip-tests  # 跳过单元测试直接构建
+#   DEFAULT_SERVER=http://192.168.1.10:8080 bash android/build-release.sh
+#   PROXY=http://127.0.0.1:7890 bash android/build-release.sh
+#   OUT_DIR=/path/to/out bash android/build-release.sh
 #
-# ABI 标记库用 Zig cc 交叉编译（免下载庞大 NDK）。可用 ZIG_BIN 或 ZIG_PYTHONPATH 指定。
+# 说明：
+#   - 发布目录版本号取自仓库根目录 VERSION；APK 内部 versionName/versionCode 见 android/mobile|tv/build.gradle
+#   - 默认使用 android/debug.keystore 签名以便直接安装；正式分发请在 build.gradle 的 signingConfigs.release 替换为自己的 keystore
+#   - 环境变量 GRADLE / PROXY / ANDROID_HOME 含义同 build.sh
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+cd "$(dirname "$0")"
+ROOT="$(cd .. && pwd)"
+# shellcheck source=gradle-common.sh
+. ./gradle-common.sh
 
-APP_VERSION="${APP_VERSION:-1.0.5}"
-SERVER_VERSION="$(tr -d '[:space:]' < VERSION)"
-OUT_DIR="${OUT_DIR:-$ROOT/dist/release-${SERVER_VERSION}}"
-APK_OUT="$OUT_DIR/android"
-MARKER_DIR="$OUT_DIR/.abi-markers"
-mkdir -p "$APK_OUT" "$MARKER_DIR" "$OUT_DIR/.zig-cache" "$OUT_DIR/.zig-tmp"
-export ZIG_GLOBAL_CACHE_DIR="$OUT_DIR/.zig-cache/global"
-export ZIG_LOCAL_CACHE_DIR="$OUT_DIR/.zig-cache/local"
-export TMP="$OUT_DIR/.zig-tmp" TEMP="$OUT_DIR/.zig-tmp" TMPDIR="$OUT_DIR/.zig-tmp"
+RUN_TESTS=1
+for arg in "$@"; do
+  case "$arg" in
+    --skip-tests) RUN_TESTS=0 ;;
+    --test) RUN_TESTS=1 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    *) echo "未知参数: $arg（可用: --skip-tests / --test / --help）" >&2; exit 1 ;;
+  esac
+done
 
-if [ -n "${ZIG_BIN:-}" ]; then
-  ZIG=("$ZIG_BIN")
-elif [ -n "${ZIG_PYTHONPATH:-}" ]; then
-  ZIG=(env "PYTHONPATH=$ZIG_PYTHONPATH" python -m ziglang)
-elif python -c 'import ziglang' >/dev/null 2>&1; then
-  ZIG=(python -m ziglang)
-else
-  echo "未找到 Zig：请设置 ZIG_BIN=/path/to/zig 或 ZIG_PYTHONPATH=/path/to/python-ziglang" >&2
-  exit 1
+GRADLE_BIN="$(ms_pick_gradle || true)"
+[ -n "$GRADLE_BIN" ] || { echo "未找到 Gradle：请设置 GRADLE=/path/to/gradle，或安装 Gradle 8.13 并加入 PATH" >&2; exit 1; }
+ms_ensure_local_properties
+ms_ensure_keystore
+GRADLE_OPTS="$(ms_gradle_opts)"
+export GRADLE_OPTS
+
+ARGS=(--no-daemon)
+[ -n "${DEFAULT_SERVER:-}" ] && ARGS+=("-PDEFAULT_SERVER=$DEFAULT_SERVER")
+TASKS=()
+if [ "$RUN_TESTS" = 1 ]; then
+  TASKS+=(:core:testDebugUnitTest :mobile:testDebugUnitTest :tv:testDebugUnitTest)
 fi
+TASKS+=(:mobile:assembleRelease :tv:assembleRelease)
 
-echo "生成无依赖 ELF ABI 标记库…"
-printf 'int metastream_abi_marker(void) { return 1; }\n' > "$MARKER_DIR/marker.c"
-build_marker() {
-  local abi="$1"; shift
-  if [ ! -f "$MARKER_DIR/$abi.so" ]; then
-    "${ZIG[@]}" cc "$@" -shared -nostdlib -fno-stack-protector -Wl,--strip-all -O2 \
-      "$MARKER_DIR/marker.c" -o "$MARKER_DIR/$abi.so"
+echo "Gradle: $GRADLE_BIN"
+echo "任务: ${TASKS[*]}"
+"$GRADLE_BIN" "${ARGS[@]}" "${TASKS[@]}"
+
+APP_VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null || true)"
+[ -n "$APP_VERSION" ] || APP_VERSION="$(grep -m1 "versionName" mobile/build.gradle | sed -E "s/.*versionName[[:space:]]*'([^']+)'.*/\1/")"
+OUT_DIR="${OUT_DIR:-$ROOT/dist/release-${APP_VERSION}/android}"
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
+
+copy_apis() {
+  local mod="$1" label="$2" dir="$1/build/outputs/apk/release" f base abi
+  shopt -s nullglob
+  for f in "$dir/${mod}-"*-release.apk; do
+    base="$(basename "$f" .apk)"       # e.g. mobile-arm64-v8a-release
+    abi="${base#${mod}-}"              # arm64-v8a | universal
+    abi="${abi%-release}"
+    cp -f "$f" "$OUT_DIR/MetaStream-${label}-${APP_VERSION}-${abi}.apk"
+  done
+  shopt -u nullglob
+  if ! ls "$OUT_DIR/MetaStream-${label}-${APP_VERSION}-"*.apk >/dev/null 2>&1; then
+    cp -f "$dir/${mod}-release.apk" "$OUT_DIR/MetaStream-${label}-${APP_VERSION}-universal.apk"
   fi
 }
-build_marker armeabi      -target arm-linux-musleabi     -mcpu=arm926ej_s
-build_marker armeabi-v7a  -target arm-linux-musleabihf   -mcpu=cortex_a9
-build_marker arm64-v8a    -target aarch64-linux-musl
-build_marker x86          -target x86-linux-musl
-build_marker x86_64       -target x86_64-linux-musl
-
-build_one() {
-  local mode="$1" abi="$2" label="$3" out="$4"
-  echo ""
-  echo "=== 构建 $label ($mode / $abi) ==="
-  (cd android && APP_MODE="$mode" ABI="$abi" ABI_MARKER_DIR="$MARKER_DIR" \
-    APP_VERSION="$APP_VERSION" VERSION_NAME="$APP_VERSION" OUT="$out" \
-    SERVER_URL="${SERVER_URL:-http://192.168.31.178:8080}" bash build.sh)
-}
-
-build_one mobile universal "手机版全兼容包" "$APK_OUT/MetaStream-Android-${APP_VERSION}-universal.apk"
-for abi in arm64-v8a armeabi-v7a armeabi x86 x86_64; do
-  build_one mobile "$abi" "手机版 $abi" "$APK_OUT/MetaStream-Android-${APP_VERSION}-${abi}.apk"
-done
-
-build_one tv universal "TV 版全兼容包" "$APK_OUT/MetaStream-TV-${APP_VERSION}-universal.apk"
-for abi in armeabi armeabi-v7a arm64-v8a; do
-  build_one tv "$abi" "TV 版 $abi" "$APK_OUT/MetaStream-TV-${APP_VERSION}-${abi}.apk"
-done
-
-(cd "$APK_OUT" && sha256sum ./*.apk > SHA256SUMS.txt)
+copy_apis mobile Mobile
+copy_apis tv TV
+(
+  cd "$OUT_DIR"
+  rm -f SHA256SUMS.txt
+  sha256sum ./*.apk > SHA256SUMS.txt
+)
 echo ""
-echo "全部 APK 构建完成：$APK_OUT"
+echo "Release APK 已输出到：$OUT_DIR"
+ls -lh "$OUT_DIR"
+echo "默认服务器: ${DEFAULT_SERVER:-(build.gradle 默认值)}"

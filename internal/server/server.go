@@ -23,6 +23,9 @@ type Server struct {
 	qrMu sync.Mutex
 	qr   map[string]*pan115.QRSession
 
+	qrLoginMu sync.Mutex
+	qrLogins  map[string]*qrLoginSession
+
 	probeMu       sync.Mutex
 	probes        map[string]*probeEntry
 	probing       map[string]chan struct{}
@@ -68,6 +71,9 @@ type Server struct {
 	autoCancel     context.CancelFunc
 	autoLastAction time.Time
 	autoStatus     AutoPlanStatus
+	// Dead resources / share codes remembered so auto-plan stops re-picking them.
+	autoBadRes   map[int]time.Time
+	autoBadShare map[string]time.Time
 }
 
 type probeEntry struct {
@@ -89,6 +95,7 @@ func New(st *store.Store) *Server {
 		st:              st,
 		mux:             http.NewServeMux(),
 		qr:              map[string]*pan115.QRSession{},
+		qrLogins:        map[string]*qrLoginSession{},
 		probes:          map[string]*probeEntry{},
 		probing:         map[string]chan struct{}{},
 		downs:           map[string]map[string]*downEntry{},
@@ -145,6 +152,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("POST /api/auth/password", s.handleAuthPassword)
 	s.mux.HandleFunc("POST /api/auth/prefs", s.handleAuthPrefs)
+	s.mux.HandleFunc("POST /api/auth/qr/start", s.handleQRLoginStart)
+	s.mux.HandleFunc("GET /api/auth/qr/status", s.handleQRLoginStatus)
+	s.mux.HandleFunc("POST /api/auth/qr/approve", s.handleQRLoginApprove)
+	s.mux.HandleFunc("POST /api/auth/qr/claim", s.handleQRLoginClaim)
 
 	s.mux.HandleFunc("GET /api/accounts", s.handleAccountsList)
 	s.mux.HandleFunc("POST /api/accounts", s.handleAccountCreate)

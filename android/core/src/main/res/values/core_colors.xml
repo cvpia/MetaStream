@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ms_bg_dark">#FF0B0F14</color>
+    <color name="ms_panel_dark">#FF131A22</color>
+    <color name="ms_text_dark">#FFE9EEF4</color>
+    <color name="ms_muted_dark">#FF8A97A6</color>
+    <color name="ms_accent">#FF00C8A0</color>
+</resources>

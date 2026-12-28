@@ -374,7 +374,8 @@ func clearLoginFails(ip string) {
 func isPublicPath(p string) bool {
 	switch p {
 	case "/", "/index.html", "/style.css", "/app.js", "/favicon.ico",
-		"/api/auth/status", "/api/auth/setup", "/api/auth/login", "/api/auth/logout":
+		"/api/auth/status", "/api/auth/setup", "/api/auth/login", "/api/auth/logout",
+		"/api/auth/qr/start", "/api/auth/qr/status", "/api/auth/qr/claim":
 		return true
 	}
 	return false
@@ -395,7 +396,7 @@ func authorizeAPI(r *http.Request, id *authIdentity) (bool, string) {
 	m := r.Method
 	seg := strings.Split(strings.Trim(p, "/"), "/")
 
-	if m == http.MethodPost && p == "/api/auth/password" {
+	if m == http.MethodPost && (p == "/api/auth/password" || p == "/api/auth/qr/approve") {
 		return true, ""
 	}
 	if m == http.MethodGet {

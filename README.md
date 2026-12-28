@@ -11,7 +11,9 @@ go build -o meta.exe .
 
 打开 http://127.0.0.1:8080 。**首次运行必须先在向导中创建管理员账号**（默认用户名 `admin`）：未创建账号前所有 `/api/*` 接口均返回 401（仅放行 `/api/auth/*`），浏览器只能看到初始化向导。之后每次访问都需要输入**用户名 + 密码**登录（会话 Cookie 30 天，连续 5 次错误锁定 30 秒）。老版本的单访问密码会在启动时自动迁移为 `admin` 管理员账号（旧会话 Cookie 也继续有效）。首页即发现页（`#/discover`）。详见下文「账号与权限」。
 
-### 手机版 / TV 版
+### 手机版 / TV 版（浏览器设备页面）
+
+> 除桌面版外，服务端还提供面向手机 / TV 浏览器的网页设备页面；**原生 Android 手机端与 TV 端 App** 见下方「原生 Android 应用」。
 
 - 手机版：`http://<host>:8080/m`（`#/m`，全屏手势播放 `#/m/play/:id`）
 - TV 版：`http://<host>:8080/tv`（`#/tv`，遥控器播放 `#/tv/play/:id`）
@@ -41,38 +43,49 @@ go build -o meta.exe .
 
 手机版与 TV 版共用 `web/player-core.js` 播放内核（302 直连优先 → 失败提示外部播放器/手动服务器兜底（可配置自动回退 remux/transcode），ISO 缓存流程、断点续播、进度保存），设备偏好分别保存在 `localStorage` 的 `ms-player-mobile` / `ms-player-tv`，跳过片头片尾按影片保存在 `ms-skip-<id>`。
 
-**Android 安装包（WebView 壳）**
+**原生 Android 应用（手机端 + TV 端，Gradle 多模块）**
 
-仓库不包含原生 Android 工程，`android/` 是把网页版装进 Android WebView 的壳应用：手机版包加载 `/m`（包名 `app.metastream.mobile`），TV 版壳加载 `/tv`（独立包名 `app.metastream.tv`，可与手机版同机共存，带 Leanback 电视桌面入口、横屏、触屏非必需声明和遥控器返回/媒体键转发）。
+`android/` 不再是 WebView 壳，而是 **纯原生 Android 工程**（Gradle 8.13 + AGP 8.13.2，纯 Java 代码构建 View，无 WebView、不加载网页资源），内置 **Media3 / ExoPlayer 1.9.0 + Jellyfin FFmpeg 解码扩展**（`org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1`），两个相互独立、可同机共存的应用：
+
+| 端 | 包名 | 入口 Activity | 说明 |
+| --- | --- | --- | --- |
+| 手机端 | `app.metastream.mobile` | `app.metastream.mobile.MainActivity` | 竖屏触控：底部导航（发现 / 搜索 / 影视库 / 设置）+ 全屏手势播放器，支持画中画、投屏、亮度 / 音量 / 缩放 / 锁屏手势 |
+| TV 端 | `app.metastream.tv` | `app.metastream.tv.TvMainActivity` | 横屏遥控：左侧导航栏 + 内容区，`LEANBACK_LAUNCHER` 电视桌面入口、`android.software.leanback` 必需、触屏非必需，全 D-pad 焦点管理与遥控键位 |
+
+- 工程结构：`android/core`（`app.metastream.core` 共享库：API 客户端 / Cookie 持久化 / 全部数据模型 / 会话与主题 / 字幕解析与控制器 / Media3 播放控制器与线路策略）、`android/mobile`、`android/tv`
+- 功能与网页端对齐（全部对接服务端 `/api/*`，原生界面实现）：
+  - **登录 / 初始化**：首次使用创建管理员账号、账号密码登录、会话 Cookie 按服务器地址持久化、切换服务器、115 账号信息与退出、主题 / 强调色 / 液态玻璃背景图跟随服务端 UI 设置
+  - **发现**：TMDB / 豆瓣来源、电影 / 电视剧、分类、年度 / 类型 / 地区 / 评分 / 排序筛选、分页加载
+  - **搜索**：TMDB + 豆瓣双栏结果
+  - **详情**：海报、评分、简介、导演 / 演员、相似推荐；「查找 115 资源」按聚影条目展示 115 分享 / 磁力 / 电驴，支持筛选、优先级与配额信息、复制链接（懒解析 + 次数提示）、115 分享「转存并播放」、磁力 / 电驴「115云下载」、重复入库确认、转存结果列表（文件 / 大小 / STRM 路径 / 直接播放）
+  - **影视库**：全部 / 电影 / 剧集分段、搜索、分类、筛选、排序、分页；多版本合并卡片与版本切换、多选批量删除（可选同步删网盘）、补生成 STRM、复制播放地址、续播进度、合并多版本、整理 STRM 目录
+  - **系统设置**（管理员 13 个标签页；成员 / 访客仅个人设置）：服务器地址、外观皮肤（主题 / 强调色 / 背景图上传与删除）、115 网盘（扫码登录渠道切换 + 二维码轮询 + 手动 Cookie + 账号信息）、聚影账号、TMDB 与代理（含连通性测试）、播放与硬件加速（编码器 / 画质 / 缓存 / 硬件检测与刷新 / 字幕 Key）、自动计划转存（开关、周期、规则增删改、优先级、立即运行 / 停止、进度与历史、清空已处理）、日志中心（统计 / 筛选 / 分页 / 配置 / 轮转 / 清空 / 导出）、目录与分类、账号管理（新建 / 编辑角色 / 播放权限 / 默认播放方式 / 有效期 / 禁用 / 删除）、访问安全（修改密码）、关于（版本 / 数据库 / 最近转存）
+  - **非管理员**：个人设置（权限总览、默认播放方式、修改密码、退出登录）
+- **内置解码原生播放器**（`core/PlayerController`，两端共用）：
+  - Media3 `ExoPlayer` + `FfmpegRenderersFactory`（Jellyfin FFmpeg 解码扩展；APK 内置 `arm64-v8a / armeabi-v7a / x86 / x86_64` 四套 `libffmpegJNI.so`，无需系统解码器即可软解 HEVC / AC3 / DTS / TrueHD 等格式）
+  - 与网页 `player-core.js` 一致的线路策略：**302 直连优先且不自动回退**；仅转发账号走 relay；ISO、显式指定编码器或 HDR 转码正色时走服务器 remux / transcode；失败面板提供「外部播放器 302 原画」「重试 302 直连」「服务器无损转封装（不转码）」「服务器转码兜底（H.264 + AAC）」「软件编码重试（x264）」「复制播放地址」
+  - ISO 光盘镜像缓存进度轮询与取消、探测信息轮询（时长 / 音轨 / 字幕轨）、可解码音轨优选、内嵌字幕轨切换
+  - 字幕：本地 SRT / ASS / SSA / VTT（自动识别 UTF-8 / UTF-16 BOM / GB18030）、OpenSubtitles 在线搜索与下载、字幕链接 / ZIP 导入、延迟 ±0.1s 微调、按影片记住字幕与偏移
+  - 播放控制：倍速 0.5–3x、画质 原画 / 1080P / 720P / 480P、音轨切换、HDR 色彩（原画直通 / 转码正色）、跳过片头片尾（±5s / 设为当前 / 设为剩余）、片尾自动连播（开关 + 3 / 5 / 10 秒或不倒计时）、断点续播与进度上报、复制播放地址、外部播放器 302、截图（保存到应用图片目录）
+  - 手机端手势：单击显隐控件、双击左 / 右 1/3 快退 / 快进 15s、双击中间暂停、拖动进度条、左半屏亮度 / 右半屏音量、长按 3x 倍速、双指缩放 1–3x、锁屏防误触；支持画中画与投屏入口
+  - TV 端遥控：OSD 进度条（←/→ 按步长 10 / 15 / 30 / 60 / 90s 步进，OK 播放 / 暂停，↓ 回到进度条，↑ 或菜单键开设置）、媒体键（播放暂停 / 快进快退 / 上一集下一集 / 停止）、设置抽屉 / 选集与版本抽屉 / 字幕抽屉、片尾倒计时覆盖层、播放失败与 ISO 进度全屏面板
+- 构建（需要 JDK 17+（本机 `gradle.properties` 指向 JDK 21）、Android SDK（compileSdk 36 / build-tools 35+）、Gradle 8.13；脚本自动查找 `GRADLE` / `./gradlew` / PATH / `E:/gradle-dist`）：
 
 ```bash
-# 单个构建（默认加载 /m；APP_MODE=tv 构建 TV 壳）
-SERVER_URL=http://192.168.31.178:8080 bash android/build.sh
-SERVER_URL=http://192.168.31.178:8080 APP_MODE=tv bash android/build.sh
+# Debug：构建手机端 + TV 端 debug APK -> android/dist/MetaStream-Mobile-<VERSION>-debug.apk 与 MetaStream-TV-<VERSION>-debug.apk
+PROXY=http://127.0.0.1:9701 bash android/build.sh
+# 先跑三模块单元测试再构建
+PROXY=http://127.0.0.1:9701 bash android/build.sh --test
 
-# 一键构建手机与 TV 的 universal + 各 ABI 包（需要 Zig cc 生成无依赖 ABI 标记库，输出到 dist/release-<版本>/android/）
-bash android/build-release.sh
+# Release：默认先跑单元测试再构建 -> dist/release-<VERSION>/android/MetaStream-Mobile|TV-<VERSION>-<abi>.apk（arm64-v8a / armeabi-v7a / x86 / x86_64 / universal）+ SHA256SUMS.txt
+PROXY=http://127.0.0.1:9701 bash android/build-release.sh
+bash android/build-release.sh --skip-tests
 ```
 
-发布包选择：
-
-| 类别 | 文件名后缀 | 适用设备 |
-| --- | --- | --- |
-| 手机版 | `universal` | 所有 Android 6.0+ 设备（纯 Java/Dex 无原生代码，天然跨 ABI，最推荐） |
-| 手机版 | `arm64-v8a` / `armeabi-v7a` / `armeabi` / `x86` / `x86_64` | 按对应 CPU ABI 过滤安装；老 ARM 设备仍需 Android 6.0+ |
-| TV 版 | `armeabi`（ARMv5 / v6 基线软浮点 ABI） | 系统仍暴露 `armeabi` ABI 且 **Android ≥ 6.0（minSdk 23）** 的设备 |
-| TV 版 | `armeabi-v7a`（ARMv7-A：Cortex-A7/A8/A9/A17） | ARMv7 32 位电视/盒子（Android 6.0+） |
-| TV 版 | `arm64-v8a`（ARMv8-A AArch64：A53/A55/A72/A73/A76 等） | 64 位 ARM 电视/盒子（Pentonic、瑞芯微、晶晨、海思等，Android 6.0+） |
-| TV 版 | `universal` | 不限 ABI（含 x86 / x86_64 电视盒子与模拟器） |
-
-> **ARMv5 / v6 注意**：`armeabi` 是 CPU ABI，不代表 Android 2.x / 4.x 系统兼容。当前安卓壳最低系统为 Android 6.0（API 23），绝大多数 ARM9 / ARMv5 / ARMv6 古董机顶盒因系统过老无法安装；安卓分架构包通过 `lib/<abi>/libmetastream_abi.so` 标记库让 PackageManager 识别 ABI，该标记库不会被加载执行。
-
-- 首次启动填写服务器地址（预填构建时的 `SERVER_URL`）；手机/TV 与服务端连同一个局域网即可访问；USB 调试时也可通过 `adb reverse tcp:8080 tcp:8080` 后填 `http://127.0.0.1:8080`，局域网连不上时应用会自动尝试这条回退地址
-- 手机版返回键逐级回退页面历史，到首页再按一次弹出「刷新页面 / 修改服务器地址 / 退出应用」；TV 版返回键交给网页遥控器逻辑收起面板/逐级返回，在 TV 首页再按返回直接退出 TV App
-- 应用内 **系统设置 → 服务器地址**（Android 壳内显示的首个标签页）：展示当前连接的服务器地址，可直接修改并保存重连（不写端口自动补 8080，可一键填入构建时的默认地址）；通过原生桥 `MSApp.getServer / getDefaultServer / setServer` 读写 SharedPreferences，手机版重新加载 `<新地址>/m`、TV 版重新加载 `<新地址>/tv`
-- 状态栏与导航栏颜色跟随网页当前主题（浅色主题用深色图标、深色主题用浅色图标，播放页切黑）：网页 `applyUI` / 路由 / 根元素属性变化时调用 `MSApp.setSystemBars(#rrggbb, darkIcons)`
-- 支持网页全屏视频（沉浸式隐藏状态栏与导航栏）、退到后台时暂停视频、截图保存到相册 `Pictures/MetaStream`（原生桥 `window.MSApp.saveImage`，`device-shared.js` 的 `takeShot` 检测到桥时自动改用）、普通 http 文件下载交给系统 DownloadManager
-- 构建不依赖 Gradle，只需 Android build-tools（aapt2 / zipalign / lib/d8.jar / lib/apksigner.jar）、platform 的 `android.jar` 与 JDK 11+，通过 `ANDROID_SDK` / `BUILD_TOOLS` / `PLATFORM_JAR` 指定工具位置；单包 ABI 参数为 `ABI` + `ABI_MARKER_DIR`
+- 常用环境变量：`DEFAULT_SERVER`（预置服务器地址，Gradle 属性 `-PDEFAULT_SERVER=...`，默认 `http://192.168.31.178:8080`，App 内可改）、`PROXY`（透传给 Gradle 与 Robolectric 测试 JVM）、`GRADLE`、`ANDROID_HOME`、`OUT_DIR`（仅 release）
+- 签名：默认使用 `android/debug.keystore`（不存在时脚本用 `keytool` 自动生成，CN=MetaStream，仅便于直接安装）；正式分发请替换 `mobile/build.gradle` 与 `tv/build.gradle` 中的 `signingConfigs.release`
+- 单元测试：`core` 94 项（格式化 / 字幕解析与解码 / 字幕控制器 / 模型 Gson 映射 / ApiClient / 全部服务端端点 / 播放策略 / 会话与偏好）、`tv` 9 项（TV 工具与遥控键位 / 标签逻辑）、`mobile` 4 项（主题色板 / 标签 / 控件），共 107 项；命令：`cd android && gradle :core:testDebugUnitTest :mobile:testDebugUnitTest :tv:testDebugUnitTest`
+- 安装：`adb install -r android/dist/MetaStream-Mobile-2.0.0-debug.apk`、`adb install -r android/dist/MetaStream-TV-2.0.0-debug.apk`；首次启动在登录页填写服务器地址（默认预填 `DEFAULT_SERVER`）
 
 ### 首次配置（系统设置 → 管理员共 11 个标签页，Android 应用内额外有「服务器地址」页；成员 / 访客只看到「个人设置」）
 
@@ -211,7 +224,7 @@ internal/media          ffmpeg 探测、内置 ffmpeg/ffprobe 解压、硬件加
 internal/media/bundled  Windows 构建内嵌的 ffmpeg.exe / ffprobe.exe（不入库，用 scripts/fetch-ffmpeg.sh 获取）
 internal/server         HTTP 路由、设置、发现、资源查找与懒解析转存（resource.go）、云下载推送与监听（offline.go）、字幕代理与导入（subtitles.go）、播放/转码/ISO 缓存、电影多版本合并（versions.go）、资源优先排序（priority.go）、自动计划转存（autoplan.go）、日志 API（logs.go）
 web/                    内嵌前端（index.html / style.css / app.js，原生 JS SPA；player-core.js 共用播放内核、subtitles.js 三端字幕模块、logcenter.js 三端日志中心、autoplan.js 三端自动计划转存、device-shared.js 设备端共享功能页、mobile.js 手机版、tv.js TV 版、device.css 设备版样式）
-android/                Android WebView 壳（手机 AndroidManifest.xml / TV AndroidTvManifest.xml、MainActivity.java、build.sh 单包构建、build-release.sh 多 ABI 批量构建）
+android/                原生 Android 工程（Gradle 多模块：core 共享库 / mobile 手机端 / tv 电视端；内置 Media3 + FFmpeg 解码器；build.sh Debug 构建、build-release.sh Release 构建、gradle-common.sh 公共脚本）
 scripts/                 辅助脚本（fetch-ffmpeg.sh：下载内置 ffmpeg.exe / ffprobe.exe）
 ```
 

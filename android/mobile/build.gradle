@@ -1,0 +1,58 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'app.metastream.mobile'
+    compileSdk rootProject.ext.compileSdkVersion
+
+    defaultConfig {
+        applicationId 'app.metastream.mobile'
+        minSdk rootProject.ext.minSdkVersion
+        targetSdk rootProject.ext.targetSdkVersion
+        def verFile = new File(rootProject.projectDir.parentFile, 'VERSION')
+        def verText = verFile.exists() ? verFile.text.trim() : '0.4.7'
+        def vp = verText.tokenize('.')*.toInteger()
+        versionCode (vp.size() >= 3 ? vp[0] * 10000 + vp[1] * 100 + vp[2] : 407)
+        versionName verText
+        buildConfigField 'String', 'DEFAULT_SERVER', '"' + (project.findProperty('DEFAULT_SERVER') ?: 'http://192.168.31.178:8080') + '"'
+    }
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'
+            universalApk true
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildFeatures { buildConfig true }
+    signingConfigs {
+        release {
+            storeFile file('../debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+    buildTypes {
+        debug { signingConfig signingConfigs.release }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+    packaging {
+        resources.excludes += ['META-INF/DEPENDENCIES', 'META-INF/LICENSE*', 'META-INF/NOTICE*']
+    }
+}
+
+dependencies {
+    implementation project(':core')
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'androidx.test:core:1.6.1'
+}

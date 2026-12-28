@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MetaStream" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#00C8A0</item>
+        <item name="colorOnPrimary">#04241D</item>
+        <item name="colorSecondary">#00C8A0</item>
+        <item name="colorSurface">@color/ms_window_bg</item>
+        <item name="android:windowBackground">@color/ms_window_bg</item>
+        <item name="android:statusBarColor">@color/ms_window_bg</item>
+        <item name="android:navigationBarColor">@color/ms_window_bg</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#00C8A0</item>
+    </style>
+    <style name="Theme.MetaStream.Player" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+    <style name="Theme.MetaStream.Transparent" parent="Theme.Material3.DayNight.Dialog">
+        <item name="android:windowIsTranslucent">true</item>
+    </style>
+</resources>

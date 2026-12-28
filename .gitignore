@@ -12,9 +12,12 @@
 /tmp_url/
 /.zmk_*
 
-# android shell build outputs
+# android native apps (Gradle: :core / :mobile / :tv)
+/android/.gradle/
 /android/build/
+/android/*/build/
 /android/dist/
+/android/local.properties
 /android/debug.keystore
 
 # embedded ffmpeg/ffprobe binaries (large; fetch with scripts/fetch-ffmpeg.sh)

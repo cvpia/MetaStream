@@ -1,0 +1,1272 @@
+package app.metastream.core;
+
+import android.content.Context;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.Format;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.TrackSelectionOverride;
+import androidx.media3.common.TrackSelectionParameters;
+import androidx.media3.common.Tracks;
+import androidx.media3.common.VideoSize;
+import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.datasource.okhttp.OkHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
+import androidx.media3.extractor.DefaultExtractorsFactory;
+import androidx.media3.ui.PlayerView;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import okhttp3.Call;
+import okhttp3.Callback;
+import okhttp3.Request;
+import okhttp3.Response;
+
+/**
+ * Native playback controller running ExoPlayer/Media3 with the bundled FFmpeg
+ * decoder, replicating the web player-core strategy:
+ * 302 direct first (never silently falls back to NAS relay unless configured),
+ * relay forwarding, lossless remux, hardware/software transcode fallback,
+ * HDR tone-map ("转码正色"), ISO cache progress flow, audio track switching,
+ * quality switching, skip intro/outro, auto-next and resume/progress reporting.
+ */
+public class PlayerController {
+    private static final String TAG = "MetaStreamPlayer";
+
+    /** UI callbacks. All are dispatched on the main thread. */
+    public abstract static class Listener {
+        public void onInfo(Models.PlayInfo info) {}
+        public void onState(String kind, String mode, String label) {}
+        public void onBuffer(boolean show, String title, String desc, boolean blocking) {}
+        public void onToast(String msg) {}
+        public void onTime(double pos, double duration, boolean playing, boolean ended) {}
+        public void onFatal(String message, int at, boolean directFailed, boolean canServerFallback, boolean canSoftware) {}
+        public void onFatalCleared() {}
+        public void onIso(Models.IsoState state) {}
+        public void onEnded(Models.Episode next, boolean auto, boolean bySkip) {}
+        public void onSkipEnding(double at, Models.Episode next) {}
+        public void onSubtitleChanged() {}
+        public void onSubtitleText(String text) {}
+        public void onEmbeddedTracksChanged() {}
+        public void onRate(double rate) {}
+        public void onColorFix(boolean v) {}
+        public void onAudio(int idx) {}
+        public void onSkip(PlayerPrefs.Skip s) {}
+        public void onResume(double at) {}
+        public void onVideoSize(int width, int height) {}
+    }
+
+    public static class TextTrack {
+        public int index;
+        public String label = "";
+    }
+
+    private final Core core;
+    private final Context ctx;
+    private final String id;
+    private final String device;
+    private final PlayerPrefs prefs;
+    private Listener listener;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    public final SubtitleCtl subs;
+    private ExoPlayer player;
+    private PlayerView playerView;
+
+    private volatile Models.PlayInfo info;
+    private String streamKind = "";   // "" | direct | proxy | stream
+    private String streamMode = "";   // "" | remux | transcode
+    private boolean directRetried;
+    private boolean manualServer;
+    private int seekBase;
+    private double pendingResume;
+    private double totalDuration;
+    private String encOverride = "";
+    private String quality;
+    private double rate;
+    private boolean colorFix;
+    private int audioIndex;
+    private boolean audioTouched;
+    private PlayerPrefs.Skip skip = new PlayerPrefs.Skip();
+    private boolean destroyed;
+    private boolean started;
+    private boolean introChecked;
+    private boolean outroFired;
+    private boolean hasRendered;
+    private boolean fatal;
+    private String fatalMessage = "";
+    private int fatalAt;
+    private volatile double lastPos;
+    private int progressTicks;
+    private boolean playWhenReady = true;
+    private String lastSubText;
+    private String appliedTextSig = "";
+    private String lastErrorDetail = "";
+    private int pollGen;
+    private int isoPollGen;
+    private boolean isoWaiting;
+    private Call isoCall;
+    private String isoTriggerUrl = "";
+
+    public PlayerController(Core core, String id, String device, Listener listener) {
+        this.core = core;
+        this.ctx = core.app;
+        this.id = id;
+        this.device = device == null ? "mobile" : device;
+        this.listener = listener;
+        this.prefs = new PlayerPrefs(core, this.device);
+        this.quality = prefs.quality();
+        this.rate = prefs.rate();
+        this.colorFix = prefs.colorFix();
+        this.subs = new SubtitleCtl(core, id);
+        this.subs.setListener(this::onSubsChanged);
+        try {
+            ExoPlayer.Builder builder = new ExoPlayer.Builder(ctx)
+                    .setRenderersFactory(new FfmpegRenderersFactory(ctx))
+                    .setLoadControl(new DefaultLoadControl.Builder()
+                            .setBufferDurationsMs(15000, 60000, 1500, 3000)
+                            .build());
+            player = builder.build();
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build();
+            player.setAudioAttributes(attrs, true);
+            player.setPlaybackSpeed((float) rate);
+            player.setVolume(prefs.volume());
+            player.addListener(playerListener);
+        } catch (Throwable t) {
+            Log.e(TAG, "Unable to create ExoPlayer", t);
+            player = null;
+        }
+        handler.post(tickRunnable);
+    }
+
+    public String id() {
+        return id;
+    }
+
+    public PlayerPrefs prefs() {
+        return prefs;
+    }
+
+    public ExoPlayer exoPlayer() {
+        return player;
+    }
+
+    public void setListener(Listener l) {
+        this.listener = l;
+    }
+
+    /** Attaches a PlayerView (surface + embedded subtitle rendering) to the player. */
+    public void attachView(PlayerView view) {
+        this.playerView = view;
+        if (view != null) {
+            view.setUseController(false);
+            view.setKeepContentOnPlayerReset(false);
+            if (player != null) view.setPlayer(player);
+        }
+    }
+
+    public PlayerView playerView() {
+        return playerView;
+    }
+
+    public Models.PlayInfo info() {
+        return info;
+    }
+
+    public String streamKind() {
+        return streamKind;
+    }
+
+    public String streamMode() {
+        return streamMode;
+    }
+
+    public String quality() {
+        return quality;
+    }
+
+    public double rate() {
+        return rate;
+    }
+
+    public int audioIndex() {
+        return audioIndex;
+    }
+
+    public boolean colorFix() {
+        return colorFix;
+    }
+
+    public boolean isFatal() {
+        return fatal;
+    }
+
+    public String fatalMessage() {
+        return fatalMessage;
+    }
+
+    public int fatalAt() {
+        return fatalAt;
+    }
+
+    public boolean started() {
+        return started;
+    }
+
+    private void emit(Emit e) {
+        if (destroyed || e == null) return;
+        core.main(() -> {
+            Listener l = listener;
+            if (l != null && !destroyed) {
+                try {
+                    e.run(l);
+                } catch (RuntimeException ignored) {
+                }
+            }
+        });
+    }
+
+    private interface Emit {
+        void run(Listener l);
+    }
+
+    // ------------------------------------------------------------------
+    // Policy helpers (mirrors web/player-core.js)
+    // ------------------------------------------------------------------
+    public static boolean audioTrackDecodable(Models.StreamInfo a) {
+        String c = a == null || a.codecName == null ? "" : a.codecName.trim().toLowerCase(Locale.ROOT);
+        return !c.isEmpty() && !"none".equals(c) && !"unknown".equals(c) && !c.startsWith("av3a");
+    }
+
+    public static int preferredAudioIdx(Models.ProbeInfo probe, int hint) {
+        List<Models.StreamInfo> auds = probe == null || probe.audios == null ? new ArrayList<>() : probe.audios;
+        if (auds.isEmpty()) return 0;
+        if (hint >= 0 && hint < auds.size() && audioTrackDecodable(auds.get(hint))) return hint;
+        if (audioTrackDecodable(auds.get(0))) return 0;
+        for (int i = 0; i < auds.size(); i++) {
+            Models.StreamInfo a = auds.get(i);
+            if (a.codecName != null && "aac".equalsIgnoreCase(a.codecName.trim()) && audioTrackDecodable(a)) return i;
+        }
+        for (int i = 0; i < auds.size(); i++) if (audioTrackDecodable(auds.get(i))) return i;
+        return 0;
+    }
+
+    /** Same as web direct-first rule: stream is only used for ISO or explicit software encode. */
+    public static boolean useDirectFirst(Models.PlayInfo info, boolean relay, boolean colorFix, String encOverride) {
+        if (info == null) return false;
+        if (relay && !info.iso && (encOverride == null || encOverride.isEmpty()) && "relay".equals(info.playMode)) return false;
+        if (relay && colorFix && info.toneMap) return false;
+        return !info.iso && (encOverride == null || encOverride.isEmpty());
+    }
+
+    // ------------------------------------------------------------------
+    // Loading / probing
+    // ------------------------------------------------------------------
+    /** Loads /api/play/{id}/info. May be called from a background thread; player state is applied on the main thread. */
+    public Models.PlayInfo load() throws ApiException {
+        final Models.PlayInfo j = core.meta.playInfo(id);
+        runOnMain(() -> {
+            if (destroyed) return;
+            info = j;
+            setDuration(j.duration);
+            if (j.probe != null) audioIndex = preferredAudioIdx(j.probe, j.preferredAudioIndex);
+            skip = prefs.loadSkip(id);
+            subs.restore();
+            emit(l -> l.onInfo(j));
+            emitTime();
+            if (!j.iso && (duration() <= 0 || j.probe == null || j.probePending)) {
+                pollGen++;
+                pollInfo(0, pollGen);
+            }
+        });
+        return j;
+    }
+
+    private boolean onMain() {
+        return Looper.myLooper() == Looper.getMainLooper();
+    }
+
+    /** ExoPlayer must only be touched on the main thread; hop over when called from a worker. */
+    private void runOnMain(Runnable r) {
+        if (r == null) return;
+        if (onMain()) r.run();
+        else handler.post(r);
+    }
+
+    private void pollInfo(final int tries, final int gen) {
+        if (destroyed || gen != pollGen) return;
+        if (info != null && duration() > 0 && info.probe != null) return;
+        if (tries > 40) return;
+        long delay = tries < 8 ? 1300 : 3000;
+        handler.postDelayed(() -> {
+            if (destroyed || gen != pollGen) return;
+            if (info != null && duration() > 0 && info.probe != null) return;
+            core.async(() -> core.meta.playInfo(id), new Core.Cb<Models.PlayInfo>() {
+                @Override
+                public void ok(Models.PlayInfo j) {
+                    if (destroyed || gen != pollGen || j == null) return;
+                    if (j.duration > 0 || j.probe != null) {
+                        applyProbeInfo(j);
+                        if (info != null && info.probe != null) return;
+                    }
+                    pollInfo(tries + 1, gen);
+                }
+
+                @Override
+                public void fail(ApiException e) {
+                    pollInfo(tries + 1, gen);
+                }
+            });
+        }, delay);
+    }
+
+    private void applyProbeInfo(Models.PlayInfo j) {
+        if (j == null) return;
+        if (j.probe == null && info != null) j.probe = info.probe;
+        info = j;
+        setDuration(j.duration);
+        if (!audioTouched && info.probe != null) audioIndex = preferredAudioIdx(info.probe, info.preferredAudioIndex);
+        emit(l -> l.onInfo(j));
+        emitTime();
+    }
+
+    private void ensureDuration() {
+        if (destroyed || duration() > 0) return;
+        pollGen++;
+        pollInfo(0, pollGen);
+    }
+
+    private void onSubsChanged() {
+        if (destroyed) return;
+        if (!onMain()) {
+            // SubtitleCtl.download()/fetchUrl() run inside core.async workers and notify from there.
+            runOnMain(this::onSubsChanged);
+            return;
+        }
+        applyTextTrackSelection();
+        lastSubText = subs.textAt(displayTime());
+        emit(l -> l.onSubtitleChanged());
+        emit(l -> l.onSubtitleText(lastSubText));
+    }
+
+    // ------------------------------------------------------------------
+    // Time helpers
+    // ------------------------------------------------------------------
+    public double displayTime() {
+        ExoPlayer p = player;
+        if (p == null) return 0;
+        if (!onMain()) return lastPos;
+        long ms = p.getCurrentPosition();
+        if (ms < 0) ms = 0;
+        return ("stream".equals(streamKind) ? seekBase : 0) + ms / 1000.0;
+    }
+
+    public double duration() {
+        double d = totalDuration;
+        if (d <= 0 && info != null) d = info.duration;
+        if (d <= 0 && player != null && onMain() && !"stream".equals(streamKind)) {
+            long pd = player.getDuration();
+            if (pd > 0 && pd != C.TIME_UNSET) d = pd / 1000.0;
+        }
+        return d > 0 ? d : 0;
+    }
+
+    private void setDuration(double v) {
+        if (v > 0) totalDuration = v;
+    }
+
+    public boolean isPlaying() {
+        if (player == null || !onMain()) return false;
+        return player.isPlaying();
+    }
+
+    private void emitInfo() {
+        Models.PlayInfo j = info;
+        emit(l -> l.onInfo(j));
+    }
+
+    private void emitState(String kind, String mode, String label) {
+        emit(l -> l.onState(kind, mode, label));
+    }
+
+    private void emitBuffer(boolean show, String title, String desc, boolean blocking) {
+        emit(l -> l.onBuffer(show, title, desc, blocking));
+    }
+
+    private void emitToast(String msg) {
+        emit(l -> l.onToast(msg));
+    }
+
+    private void emitTime() {
+        if (!onMain()) {
+            final double pos = lastPos;
+            final double dur = duration();
+            emit(l -> l.onTime(pos, dur, false, false));
+            return;
+        }
+        final double pos = displayTime();
+        final double dur = duration();
+        final boolean playing = player != null && player.isPlaying();
+        final boolean ended = player != null && player.getPlaybackState() == Player.STATE_ENDED;
+        emit(l -> l.onTime(pos, dur, playing, ended));
+    }
+
+    // ------------------------------------------------------------------
+    // Watchdog
+    // ------------------------------------------------------------------
+    private Runnable watchdogRunnable;
+    private String watchdogReason = "";
+
+    private void armWatchdog(long ms, String reason) {
+        clearWatchdog();
+        watchdogReason = reason == null ? "" : reason;
+        watchdogRunnable = () -> {
+            watchdogRunnable = null;
+            onPlaybackError(watchdogReason);
+        };
+        handler.postDelayed(watchdogRunnable, ms);
+    }
+
+    private void clearWatchdog() {
+        if (watchdogRunnable != null) {
+            handler.removeCallbacks(watchdogRunnable);
+            watchdogRunnable = null;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Source building / strategy
+    // ------------------------------------------------------------------
+    private MediaSource buildSource(String url, String mime) {
+        OkHttpDataSource.Factory dsf = new OkHttpDataSource.Factory(core.api.okHttpClient()).setUserAgent(Core.USER_AGENT);
+        DefaultExtractorsFactory ef = new DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true);
+        MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(url));
+        if (mime != null && !mime.isEmpty()) mb.setMimeType(mime);
+        return new ProgressiveMediaSource.Factory(dsf, ef).createMediaSource(mb.build());
+    }
+
+    private void playSource(String url, String mime, long startMs, boolean direct) {
+        ExoPlayer p = player;
+        if (p == null) {
+            fatal("播放器初始化失败", 0, direct);
+            return;
+        }
+        hasRendered = false;
+        appliedTextSig = "";
+        lastErrorDetail = "";
+        try {
+            p.setMediaSource(buildSource(url, mime), Math.max(0, startMs));
+            p.setPlaybackSpeed((float) rate);
+            p.prepare();
+            p.setPlayWhenReady(true);
+            playWhenReady = true;
+        } catch (Throwable t) {
+            lastErrorDetail = ApiClient.safeMessage(t);
+            onPlaybackError("");
+        }
+    }
+
+    private void tryDirect(int at, boolean fresh) {
+        manualServer = false;
+        streamKind = "direct";
+        streamMode = "";
+        seekBase = 0;
+        pendingResume = at;
+        lastPos = at;
+        emitState("direct", "", "115 CDN 302 直连");
+        emitBuffer(true, "正在 302 跳转 115 直链…", "视频流由 115 CDN 直发本设备，不经过服务器中转", true);
+        armWatchdog(15000, "timeout");
+        playSource(core.meta.directUrl(id, fresh), null, at * 1000L, true);
+        emitTime();
+    }
+
+    private void tryProxy(int at) {
+        if (info == null || !info.canRelay) {
+            emitToast("当前账号未开通 NAS 纯转发权限，不能使用服务器转发");
+            return;
+        }
+        streamKind = "proxy";
+        streamMode = "";
+        seekBase = 0;
+        pendingResume = at;
+        lastPos = at;
+        emitState("proxy", "", "服务器转发");
+        emitBuffer(true, "正在切换服务器转发…", "不转码，仅转发原始数据", true);
+        armWatchdog(10000, "timeout");
+        playSource(core.meta.proxyUrl(id), null, at * 1000L, false);
+        emitTime();
+    }
+
+    private void startStreamWithMode(String mode, int startAt) {
+        if (info == null) return;
+        if (!info.canRelay) {
+            emitToast("当前账号未开通 NAS 纯转发权限，不能使用转封装 / 转码");
+            return;
+        }
+        manualServer = true;
+        int at = Math.max(0, startAt);
+        clearWatchdog();
+        streamMode = mode;
+        streamKind = "stream";
+        seekBase = at;
+        pendingResume = 0;
+        lastPos = at;
+        boolean tone = info.toneMap;
+        String encName = "software".equals(encOverride) ? "x264 软件编码" : (info.encoderLabel != null && !info.encoderLabel.isEmpty() ? info.encoderLabel : info.encoder);
+        boolean isRemux = "remux".equals(mode);
+        boolean isColorFix = tone && colorFix && !isRemux;
+        String hdr = info.hdr == null || info.hdr.isEmpty() ? "HDR" : info.hdr;
+        String label = isRemux ? (tone ? hdr + " 原画直通" : "无损转封装")
+                : isColorFix ? hdr + " 转码正色"
+                : tone ? hdr + " 色调映射"
+                : "software".equals(encOverride) ? "软件转码兜底" : "硬件转码兜底";
+        emitState("stream", mode, label);
+        String title = (isRemux ? (tone ? "原画直通 · 无损转封装…" : "正在无损转封装…")
+                : isColorFix ? "转码正色 · 色调映射处理中…"
+                : tone ? "HDR 色调映射处理中…" : "转码兜底起播中…") + (at > 0 ? " · " + Fmt.fmtTime(at) : "");
+        String desc = isRemux ? (tone ? "仅换封装不重新编码，秒开可拖进度" : "仅转换封装格式，秒开无损")
+                : tone ? ("将 " + hdr + " 转换为标准 BT.709 SDR 色彩" + (isColorFix ? "（修正直通偏色）" : ""))
+                : ("由 " + (encName == null ? "" : encName) + " 加速");
+        emitBuffer(true, title, desc, true);
+        String url = core.meta.streamUrl(id, at, quality, mode, audioIndex, encOverride);
+        playSource(url, "video/mp4", 0, false);
+        ensureDuration();
+        emitTime();
+    }
+
+    /** Starts playback at the given absolute position (seconds). */
+    public void startPlayback(int startAt) {
+        if (info == null) return;
+        int at = Math.max(0, startAt);
+        started = true;
+        manualServer = false;
+        directRetried = false;
+        introChecked = false;
+        outroFired = false;
+        clearFatal();
+        boolean relay = info.canRelay;
+        if (relay && !info.iso && encOverride.isEmpty() && "relay".equals(info.playMode)) {
+            tryProxy(at);
+            return;
+        }
+        if (relay && colorFix && info.toneMap) {
+            startStreamWithMode("transcode", at);
+            return;
+        }
+        if (!info.iso && encOverride.isEmpty()) {
+            tryDirect(at, false);
+            return;
+        }
+        if (!relay) {
+            fatal("当前账号未开通 NAS 纯转发（转封装 / 转码）权限，无法播放该文件（ISO 光盘镜像或指定了软件编码）。请联系管理员开通权限。", at, false);
+            return;
+        }
+        String mode = (info.mode == null || info.mode.isEmpty() || "direct".equals(info.mode)) ? "remux" : info.mode;
+        startStreamWithMode(mode, at);
+    }
+
+    /** Entry point after load(): ISO cache flow or resume-aware startPlayback(). */
+    public void begin() {
+        Models.PlayInfo j = info;
+        if (j == null) return;
+        if (j.iso && !j.isoDirect) {
+            startISOFlow();
+            return;
+        }
+        int start = 0;
+        double dur = duration();
+        if (j.position > 20 && (dur <= 0 || j.position < dur - 30)) start = (int) j.position;
+        if (start > 0) {
+            final int resumeAt = start;
+            emit(l -> l.onResume(resumeAt));
+        }
+        startPlayback(start);
+    }
+
+    // ------------------------------------------------------------------
+    // Error recovery chain (mirrors web onVideoError)
+    // ------------------------------------------------------------------
+    private void onPlaybackError(String reason) {
+        clearWatchdog();
+        Models.PlayInfo j = info;
+        if (j == null || destroyed) return;
+        int fallbackAt = Math.max(0, (int) Math.floor(
+                "direct".equals(streamKind) ? (pendingResume > 0 ? pendingResume : (lastPos > 0 ? lastPos : seekBase))
+                        : "proxy".equals(streamKind) ? (pendingResume > 0 ? pendingResume : seekBase)
+                        : seekBase));
+        if (j.toneMap && "stream".equals(streamKind)) {
+            if (!"transcode".equals(streamMode)) {
+                emitToast("设备无法解码原画，自动切换 GPU 色调映射转码");
+                startStreamWithMode("transcode", seekBase);
+                return;
+            }
+            if (encOverride.isEmpty() && !"software".equals(j.encoder)) {
+                emitToast("HDR 色调映射硬件编码不可用，切换软件编码重试");
+                encOverride = "software";
+                startStreamWithMode("transcode", seekBase);
+                return;
+            }
+        }
+        boolean relayOK = j.canRelay;
+        if ("direct".equals(streamKind)) {
+            if (!directRetried) {
+                directRetried = true;
+                emitToast("302 直链首次连接未成功，正在刷新签名重试（不经服务器中转）");
+                tryDirect(fallbackAt, true);
+                return;
+            }
+            if (j.autoFallback && relayOK) {
+                emitToast("302 直连失败，按设置回退到服务器转封装 / 转码（将占用 NAS 上传带宽）");
+                startStreamWithMode(colorFix && j.toneMap ? "transcode" : "remux", fallbackAt);
+                return;
+            }
+            String why;
+            if ("timeout".equals(reason)) why = "连接 115 直链超时。";
+            else if (isDecoderFailure()) why = "115 302 直链已返回，但当前设备原生解码器与内置 FFmpeg 均不支持该封装/编码。";
+            else why = "115 302 直链请求失败或被 CDN 拒绝。";
+            if (!lastErrorDetail.isEmpty()) why += "（" + lastErrorDetail + "）";
+            String tail = relayOK
+                    ? " 已停止自动服务器中转/转码，NAS 不会因此产生上行视频流量。可改用外部播放器 302 原画播放，或手动开启服务器转封装。"
+                    : " 当前账号未开通 NAS 纯转发（转封装 / 转码）权限，只能 302 直连播放；请联系管理员开通权限，或换用支持该编码的外部播放器。";
+            fatal(why + tail, fallbackAt, true);
+            return;
+        }
+        if ("proxy".equals(streamKind)) {
+            if (!relayOK) {
+                fatal("当前账号未开通 NAS 纯转发权限，服务器转发不可用。", fallbackAt, false);
+                return;
+            }
+            emitToast("服务器转发仍不可用，切换为无损转封装");
+            startStreamWithMode(colorFix && j.toneMap ? "transcode" : "remux", fallbackAt);
+            return;
+        }
+        if ("stream".equals(streamKind) && "remux".equals(streamMode)) {
+            emitToast("设备仍不支持该编码，自动启用转码兜底");
+            startStreamWithMode("transcode", seekBase);
+            return;
+        }
+        if ("stream".equals(streamKind) && "transcode".equals(streamMode) && encOverride.isEmpty() && !"software".equals(j.encoder)) {
+            emitToast("硬件转码不可用，切换软件编码重试");
+            encOverride = "software";
+            startStreamWithMode("transcode", seekBase);
+            return;
+        }
+        String msg = "software".equals(encOverride)
+                ? "转码失败：请确认服务端 ffmpeg 支持 libx264，或查看服务端日志。"
+                : "播放失败：可能是硬件编码器不可用、115 直链过期或 ffmpeg 未安装。";
+        if (!lastErrorDetail.isEmpty()) msg += "（" + lastErrorDetail + "）";
+        fatal(msg, fallbackAt, false);
+    }
+
+    private boolean isDecoderFailure() {
+        if (lastErrorDetail == null) return false;
+        String d = lastErrorDetail.toLowerCase(Locale.ROOT);
+        return d.contains("decoder") || d.contains("unsupported") || d.contains("parsing") || d.contains("format");
+    }
+
+    private String describeError(PlaybackException e) {
+        if (e == null) return "";
+        StringBuilder sb = new StringBuilder();
+        Throwable cause = e.getCause();
+        if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+            sb.append("HTTP ").append(((HttpDataSource.InvalidResponseCodeException) cause).responseCode);
+        } else if (cause instanceof HttpDataSource.HttpDataSourceException) {
+            sb.append("网络数据源错误");
+        } else if (cause != null && cause.getMessage() != null) {
+            sb.append(cause.getMessage());
+        }
+        if (sb.length() == 0) sb.append(e.getErrorCodeName());
+        return sb.length() > 160 ? sb.substring(0, 160) : sb.toString();
+    }
+
+    private void fatal(String message, int at, boolean directFailed) {
+        fatal = true;
+        fatalMessage = message;
+        fatalAt = Math.max(0, at);
+        clearWatchdog();
+        emitBuffer(false, "", "", false);
+        Models.PlayInfo j = info;
+        final boolean relay = j != null && j.canRelay;
+        final boolean direct = directFailed;
+        final int failAt = fatalAt;
+        emit(l -> l.onFatal(message, failAt, direct, relay, true));
+    }
+
+    private void clearFatal() {
+        if (!fatal) return;
+        fatal = false;
+        fatalMessage = "";
+        emit(Listener::onFatalCleared);
+    }
+
+    // ------------------------------------------------------------------
+    // Playback controls
+    // ------------------------------------------------------------------
+    public void seekTo(double sec) {
+        ExoPlayer p = player;
+        if (p == null || info == null || destroyed) return;
+        if (duration() <= 0) ensureDuration();
+        double target = Math.max(0, Math.min(sec, duration() > 0 ? duration() : Double.MAX_VALUE));
+        if ("direct".equals(streamKind) || "proxy".equals(streamKind)) {
+            try {
+                p.seekTo((long) (target * 1000));
+                p.setPlayWhenReady(true);
+                playWhenReady = true;
+            } catch (RuntimeException ignored) {
+            }
+            return;
+        }
+        if (streamKind.isEmpty()) {
+            startPlayback((int) target);
+            return;
+        }
+        if (Math.abs(target - displayTime()) < 2) {
+            p.setPlayWhenReady(true);
+            return;
+        }
+        emitBuffer(true, "正在定位到 " + Fmt.fmtTime(target),
+                "transcode".equals(streamMode) ? "从该时间点重新定位片源并起播…" : "从该时间点无损转封装并起播…", true);
+        startStreamWithMode(streamMode.isEmpty() ? "remux" : streamMode, (int) target);
+    }
+
+    public void seekBy(double delta) {
+        seekTo(displayTime() + delta);
+    }
+
+    public void toggle() {
+        ExoPlayer p = player;
+        if (p == null) return;
+        if (streamKind.isEmpty()) {
+            startPlayback((int) displayTime());
+            return;
+        }
+        if (p.getPlaybackState() == Player.STATE_ENDED) {
+            seekTo(0);
+            return;
+        }
+        if (p.isPlaying()) p.pause();
+        else p.play();
+    }
+
+    public void play() {
+        if (player != null) player.play();
+    }
+
+    public void pause() {
+        if (player != null) player.pause();
+    }
+
+    /** Listener pause hook (e.g. Activity going to background unless in PiP). */
+    public void onHostPause() {
+        saveProgress(false);
+    }
+
+    public void retry(boolean software) {
+        if (info == null) return;
+        encOverride = software ? "software" : "";
+        int at = Math.max(0, (int) Math.floor(displayTime()));
+        clearFatal();
+        if (software) startStreamWithMode("transcode", at);
+        else startPlayback(at);
+    }
+
+    public void retryDirect() {
+        if (info == null) return;
+        encOverride = "";
+        int at = Math.max(0, (int) Math.floor(displayTime()));
+        clearFatal();
+        startPlayback(at);
+    }
+
+    public void startServerFallback(Double at, boolean transcode) {
+        if (info == null) return;
+        manualServer = true;
+        clearFatal();
+        int pos = Math.max(0, (int) Math.floor(at == null ? displayTime() : at));
+        boolean trans = transcode || (colorFix && info.toneMap);
+        startStreamWithMode(trans ? "transcode" : "remux", pos);
+    }
+
+    public void setRate(double r) {
+        setRate(r, false);
+    }
+
+    public void setRate(double r, boolean ephemeral) {
+        rate = Math.max(0.25, Math.min(4.0, r));
+        if (!ephemeral) prefs.setRate(rate);
+        if (player != null) {
+            try {
+                player.setPlaybackSpeed((float) rate);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        final double rr = rate;
+        emit(l -> l.onRate(rr));
+    }
+
+    public void setQuality(String q) {
+        if (q == null || !(q.equals("original") || q.equals("1080") || q.equals("720") || q.equals("480"))) return;
+        if (q.equals(quality) || destroyed) return;
+        quality = q;
+        prefs.setQuality(q);
+        int at = Math.max(0, (int) Math.floor(displayTime()));
+        emitToast("画质已切换为 " + Fmt.qualityLabel(q) + "，从 " + Fmt.fmtTime(at) + " 继续");
+        if (duration() > 0) setDuration(duration());
+        ensureDuration();
+        emitTime();
+        if (started && info != null) {
+            introChecked = true;
+            if (manualServer && "stream".equals(streamKind)) startStreamWithMode(streamMode.isEmpty() ? "remux" : streamMode, at);
+            else startPlayback(at);
+        }
+    }
+
+    public void setColorFix(boolean v) {
+        if (v == colorFix) return;
+        colorFix = v;
+        prefs.setColorFix(v);
+        emit(l -> l.onColorFix(v));
+        Models.PlayInfo j = info;
+        if (j == null) return;
+        boolean tone = j.toneMap;
+        if (tone) emitToast(v ? "已开启转码正色：" + (j.hdr == null ? "HDR" : j.hdr) + " 色调映射为 SDR BT.709" : "已切回原画直通（不重新编码）");
+        if (!started) return;
+        introChecked = true;
+        int at = Math.max(0, (int) Math.floor(displayTime()));
+        if (v && tone) startStreamWithMode("transcode", at);
+        else startPlayback(at);
+    }
+
+    public void setAudio(int idx) {
+        Models.PlayInfo j = info;
+        if (j == null || destroyed) return;
+        idx = Math.max(0, idx);
+        List<Models.StreamInfo> auds = j.probe != null && j.probe.audios != null ? j.probe.audios : new ArrayList<>();
+        if (idx == audioIndex) return;
+        if (!auds.isEmpty() && idx >= auds.size()) idx = 0;
+        audioTouched = true;
+        audioIndex = idx;
+        final int ai = audioIndex;
+        emit(l -> l.onAudio(ai));
+        if (!started) return;
+        int at = Math.max(0, (int) Math.floor(displayTime()));
+        introChecked = true;
+        String mode;
+        if (colorFix && j.toneMap) mode = "transcode";
+        else if ("stream".equals(streamKind)) mode = "transcode".equals(streamMode) ? "transcode" : "remux";
+        else mode = (j.mode == null || j.mode.isEmpty() || "direct".equals(j.mode)) ? "remux" : j.mode;
+        startStreamWithMode(mode, at);
+        if (audioIndex < auds.size()) {
+            Models.StreamInfo a = auds.get(audioIndex);
+            String label = ((a.language == null ? "" : a.language) + (a.title == null || a.title.isEmpty() ? "" : (a.language == null || a.language.isEmpty() ? "" : " · ") + a.title)).trim();
+            emitToast("已切换音轨" + (label.isEmpty() ? "" : "：" + label));
+        }
+    }
+
+    public void restart() {
+        if (info == null || destroyed) return;
+        encOverride = "";
+        introChecked = false;
+        outroFired = false;
+        clearFatal();
+        if (streamKind.isEmpty()) {
+            startPlayback(0);
+            return;
+        }
+        if ("stream".equals(streamKind)) {
+            startStreamWithMode(streamMode.isEmpty() ? "remux" : streamMode, 0);
+            return;
+        }
+        if (player != null) {
+            player.seekTo(0);
+            player.setPlayWhenReady(true);
+        }
+    }
+
+    /** Current shareable playback URL (copy play address / cast). */
+    public String playUrl() {
+        Models.PlayInfo j = info;
+        if (j == null) return "";
+        if ("direct".equals(streamKind)) return directExternalURL(false);
+        if ("proxy".equals(streamKind) && j.proxyUrl != null) return core.api.resolve(j.proxyUrl);
+        String base = j.streamUrl != null && !j.streamUrl.isEmpty() ? core.api.resolve(j.streamUrl)
+                : core.api.resolve("/api/play/" + MetaApi.idPath(id) + "/stream");
+        StringBuilder sb = new StringBuilder(base);
+        sb.append(base.contains("?") ? "&" : "?").append("t=").append(Math.max(0, seekBase))
+                .append("&q=").append(quality).append("&mode=").append(streamMode.isEmpty() ? "remux" : streamMode)
+                .append("&aidx=").append(audioIndex);
+        if (!encOverride.isEmpty()) sb.append("&enc=").append(encOverride);
+        return sb.toString();
+    }
+
+    /** 302 external direct URL (fresh signing optional). */
+    public String directExternalURL(boolean fresh) {
+        Models.PlayInfo j = info;
+        if (j == null) return "";
+        String u = j.externalDirectUrl != null && !j.externalDirectUrl.isEmpty() ? j.externalDirectUrl
+                : core.api.resolve(j.directUrl != null && !j.directUrl.isEmpty() ? j.directUrl : "/api/play/" + MetaApi.idPath(id) + "/direct");
+        if (fresh) u += (u.contains("?") ? "&" : "?") + "fresh=1";
+        return u;
+    }
+
+    public String externalPlayUrl() {
+        return directExternalURL(false);
+    }
+
+    public Models.Episode nextEpisode() {
+        Models.PlayInfo j = info;
+        if (j == null || j.episodes == null || j.nextId == null || j.nextId.isEmpty()) return null;
+        for (Models.Episode e : j.episodes) {
+            if (j.nextId.equals(e.id)) return e;
+        }
+        return null;
+    }
+
+    public PlayerPrefs.Skip getSkip() {
+        return skip;
+    }
+
+    public void setSkip(PlayerPrefs.Skip patch) {
+        if (patch == null) return;
+        skip.intro = Math.max(0, patch.intro);
+        skip.outro = Math.max(0, patch.outro);
+        prefs.saveSkip(id, skip);
+        introChecked = false;
+        outroFired = false;
+        emit(l -> l.onSkip(skip));
+    }
+
+    // ------------------------------------------------------------------
+    // Subtitles (custom overlay) + embedded tracks
+    // ------------------------------------------------------------------
+    public List<TextTrack> embeddedTracks() {
+        List<TextTrack> out = new ArrayList<>();
+        ExoPlayer p = player;
+        if (p == null) return out;
+        Tracks tracks = p.getCurrentTracks();
+        for (Tracks.Group g : tracks.getGroups()) {
+            if (g.getType() != C.TRACK_TYPE_TEXT) continue;
+            for (int i = 0; i < g.length; i++) {
+                Format f = g.getTrackFormat(i);
+                TextTrack t = new TextTrack();
+                t.index = out.size();
+                String lab = f.label != null && !f.label.isEmpty() ? f.label : (f.language != null && !f.language.isEmpty() ? f.language : "字幕 " + (out.size() + 1));
+                t.label = lab;
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    private void applyTextTrackSelection() {
+        ExoPlayer p = player;
+        if (p == null) return;
+        boolean embedded = subs.useEmbeddedTrack();
+        List<Tracks.Group> groups = new ArrayList<>();
+        for (Tracks.Group g : p.getCurrentTracks().getGroups()) {
+            if (g.getType() == C.TRACK_TYPE_TEXT) groups.add(g);
+        }
+        String sig = (embedded ? "e" + subs.embeddedIndex : "off") + ":" + groups.size();
+        if (sig.equals(appliedTextSig)) return;
+        appliedTextSig = sig;
+        try {
+            TrackSelectionParameters.Builder b = p.getTrackSelectionParameters().buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT);
+            if (embedded && !groups.isEmpty()) {
+                int idx = Math.max(0, Math.min(subs.embeddedIndex, groups.size() - 1));
+                b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false);
+                b.addOverride(new TrackSelectionOverride(groups.get(idx).getMediaTrackGroup(), 0));
+            } else {
+                b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true);
+            }
+            p.setTrackSelectionParameters(b.build());
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /** Currently visible custom subtitle cue text (file mode) or null. */
+    public String subtitleText() {
+        return lastSubText;
+    }
+
+    // ------------------------------------------------------------------
+    // Progress
+    // ------------------------------------------------------------------
+    public void saveProgress(boolean force) {
+        Models.PlayInfo j = info;
+        if (j == null || destroyed && !force) return;
+        double pos = Math.floor(displayTime());
+        double dur = Math.floor(duration());
+        if (pos < 1 && j.position <= 0) return;
+        core.io(() -> {
+            try {
+                core.meta.saveProgress(id, pos, dur);
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // ISO flow
+    // ------------------------------------------------------------------
+    private void startISOFlow() {
+        Models.PlayInfo j = info;
+        if (j == null) return;
+        isoWaiting = true;
+        started = true;
+        clearFatal();
+        Models.IsoState st = j.isoState != null ? j.isoState : new Models.IsoState();
+        emit(l -> l.onIso(st));
+        emitBuffer(true, "ISO 光盘镜像准备中…", "服务器正在按需读取镜像内主视频流或缓存到本地，完成后自动起播", true);
+        isoTriggerUrl = core.meta.streamUrl(id, 0, quality, "transcode", audioIndex, encOverride);
+        startIsoTrigger();
+        isoPollGen++;
+        pollIso(isoPollGen);
+    }
+
+    private void startIsoTrigger() {
+        cancelIsoTrigger();
+        try {
+            Request req = new Request.Builder().url(isoTriggerUrl).header("User-Agent", Core.USER_AGENT).build();
+            isoCall = core.api.okHttpClient().newCall(req);
+            isoCall.enqueue(new Callback() {
+                @Override
+                public void onFailure(Call call, java.io.IOException e) {
+                }
+
+                @Override
+                public void onResponse(Call call, Response response) {
+                    try {
+                        response.close();
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            });
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void cancelIsoTrigger() {
+        Call c = isoCall;
+        isoCall = null;
+        if (c != null) {
+            try {
+                c.cancel();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private void pollIso(final int gen) {
+        if (destroyed || gen != isoPollGen || !isoWaiting) return;
+        handler.postDelayed(() -> {
+            if (destroyed || gen != isoPollGen || !isoWaiting) return;
+            core.async(() -> core.meta.playInfo(id), new Core.Cb<Models.PlayInfo>() {
+                @Override
+                public void ok(Models.PlayInfo j) {
+                    if (destroyed || gen != isoPollGen || !isoWaiting || j == null) return;
+                    if (j.isoState != null) emit(l -> l.onIso(j.isoState));
+                    boolean ready = j.isoDirect || (j.isoState != null && j.isoState.cached);
+                    if (ready) {
+                        isoWaiting = false;
+                        cancelIsoTrigger();
+                        info = j;
+                        setDuration(j.duration);
+                        if (j.probe != null && !audioTouched) audioIndex = preferredAudioIdx(j.probe, j.preferredAudioIndex);
+                        emit(l -> l.onInfo(j));
+                        emitBuffer(false, "", "", false);
+                        emitTime();
+                        startPlayback(0);
+                    } else {
+                        pollIso(gen);
+                    }
+                }
+
+                @Override
+                public void fail(ApiException e) {
+                    pollIso(gen);
+                }
+            });
+        }, 1300);
+    }
+
+    // ------------------------------------------------------------------
+    // Player.Listener + periodic tick
+    // ------------------------------------------------------------------
+    private final Player.Listener playerListener = new Player.Listener() {
+        @Override
+        public void onPlaybackStateChanged(int state) {
+            if (state == Player.STATE_READY) {
+                clearWatchdog();
+                hasRendered = true;
+                if (!"stream".equals(streamKind) && player != null) {
+                    long d = player.getDuration();
+                    if (d > 0 && d != C.TIME_UNSET) setDuration(d / 1000.0);
+                }
+                emitBuffer(false, "", "", false);
+                emitTime();
+            } else if (state == Player.STATE_BUFFERING) {
+                if (started && hasRendered && !fatal && !isoWaiting) {
+                    emitBuffer(true, "缓冲中…", bufferDesc(), false);
+                }
+            } else if (state == Player.STATE_ENDED) {
+                onEndedInternal();
+            }
+        }
+
+        @Override
+        public void onIsPlayingChanged(boolean isPlaying) {
+            if (isPlaying) {
+                clearWatchdog();
+                emitBuffer(false, "", "", false);
+                emitTime();
+            } else {
+                saveProgress(false);
+                emitTime();
+            }
+        }
+
+        @Override
+        public void onPlayerError(PlaybackException error) {
+            lastErrorDetail = describeError(error);
+            Log.w(TAG, "playback error: " + error.getErrorCodeName() + " cause=" + error.getCause());
+            boolean decoder = error.errorCode >= 3000;
+            onPlaybackError(decoder ? "decoder" : "");
+        }
+
+        @Override
+        public void onTracksChanged(Tracks tracks) {
+            subs.setEmbeddedListSize(embeddedTracks().size());
+            appliedTextSig = "";
+            applyTextTrackSelection();
+            emit(Listener::onEmbeddedTracksChanged);
+        }
+
+        @Override
+        public void onVideoSizeChanged(VideoSize videoSize) {
+            emit(l -> l.onVideoSize(videoSize.width, videoSize.height));
+        }
+    };
+
+    private String bufferDesc() {
+        Models.PlayInfo j = info;
+        boolean tone = j != null && j.toneMap;
+        String hdr = j != null && j.hdr != null && !j.hdr.isEmpty() ? j.hdr : "HDR";
+        if ("direct".equals(streamKind)) return tone ? "正在从 115 CDN 缓冲 " + hdr + " 原画数据…" : "正在从 115 CDN 缓冲数据…";
+        if ("proxy".equals(streamKind)) return "服务器正在转发 115 数据流…";
+        if ("remux".equals(streamMode)) return tone ? "正在无损转封装 " + hdr + " 原画并传输…" : "正在无损转封装并传输…";
+        return tone ? "正在将 " + hdr + " 色调映射为 SDR BT.709 并传输…" : "服务器正在转换并传输数据流（转码兜底）…";
+    }
+
+    private void onEndedInternal() {
+        saveProgress(false);
+        Models.Episode next = nextEpisode();
+        boolean auto = next != null && prefs.autoNext();
+        emit(l -> l.onEnded(next, auto, false));
+    }
+
+    private final Runnable tickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed) return;
+            tick();
+            handler.postDelayed(this, 500);
+        }
+    };
+
+    public void tick() {
+        ExoPlayer p = player;
+        if (p == null || destroyed) return;
+        double pos = displayTime();
+        double dur = duration();
+        boolean ended = p.getPlaybackState() == Player.STATE_ENDED;
+        emitTime();
+        String text = subs.textAt(pos);
+        if (!Objects.equals(text, lastSubText)) {
+            lastSubText = text;
+            emit(l -> l.onSubtitleText(text));
+        }
+        if (!started || dur <= 0 || ended) {
+            lastPos = pos;
+            return;
+        }
+        lastPos = pos;
+        if (!introChecked && pos > 0.8) {
+            introChecked = true;
+            if (skip.intro > 0 && pos < skip.intro - 0.8) {
+                emitToast("已跳过片头至 " + Fmt.fmtTime(skip.intro));
+                seekTo(skip.intro);
+                return;
+            }
+        }
+        if (skip.outro > 0 && !outroFired && pos >= dur - skip.outro) {
+            outroFired = true;
+            final Models.Episode next = nextEpisode();
+            emit(l -> l.onSkipEnding(pos, next));
+            if (next != null && prefs.autoNext()) {
+                try {
+                    p.pause();
+                } catch (RuntimeException ignored) {
+                }
+                emit(l -> l.onEnded(next, true, true));
+            } else if ("direct".equals(streamKind) || "proxy".equals(streamKind)) {
+                try {
+                    p.seekTo((long) Math.max(0, (dur - 0.4) * 1000));
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        if (p.isPlaying()) {
+            progressTicks++;
+            if (progressTicks % 10 == 0) saveProgress(false);
+        }
+    }
+
+    public void onHostStop() {
+        saveProgress(false);
+    }
+
+    public void destroy() {
+        if (destroyed) return;
+        saveProgress(true);
+        destroyed = true;
+        pollGen++;
+        isoPollGen++;
+        clearWatchdog();
+        cancelIsoTrigger();
+        handler.removeCallbacksAndMessages(null);
+        Models.PlayInfo j = info;
+        if (j != null && j.iso && !j.isoDirect) {
+            core.io(() -> {
+                try {
+                    core.meta.isoCancel(id);
+                } catch (Exception ignored) {
+                }
+            });
+        }
+        subs.setListener(null);
+        if (player != null) {
+            try {
+                player.removeListener(playerListener);
+                if (playerView != null) playerView.setPlayer(null);
+                player.release();
+            } catch (RuntimeException ignored) {
+            }
+            player = null;
+        }
+        listener = null;
+    }
+}
