@@ -1,0 +1,21 @@
+name: OS Probe
+on:
+  push:
+    branches: [ios]
+    paths: ['.github/workflows/os-probe.yml']
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: uname -a
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - run: ver
+  macos-intel-large:
+    runs-on: macos-13-xlarge
+    timeout-minutes: 5
+    steps:
+      - run: uname -a
