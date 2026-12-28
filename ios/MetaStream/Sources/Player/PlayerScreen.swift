@@ -251,7 +251,7 @@ struct PlayerScreen: View {
                 if audCount > 1 {
                     iconButton("waveform", tint: .white) { cycleAudio() }
                 }
-                let subActive = controller.subs != nil && controller.subs.active
+                let subActive = controller.subs.active
                 iconButton("captions.bubble.fill", tint: subActive ? Color(hex: "#00C8A0") : .white) { activeSheet = .subtitles }
 
                 let epCount = controller.info?.episodes?.count ?? 0
@@ -761,7 +761,7 @@ struct PlayerScreen: View {
 
     private func takeSnapshot(saveToAlbum: Bool) {
         let path = NSTemporaryDirectory() + "ms_snap_\(UUID().uuidString.prefix(8)).jpg"
-        controller.player.saveVideoSnapshotAt(path, withWidth: 0, andHeight: 0)
+        controller.player.saveVideoSnapshot(at: path, withWidth: 0, andHeight: 0)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             if let img = UIImage(contentsOfFile: path) {
                 if saveToAlbum {
@@ -819,7 +819,7 @@ private struct PlayerVideoSurface: UIViewRepresentable {
         context.coordinator.controller = controller
         context.coordinator.onSingleTap = onSingleTap
         context.coordinator.onDoubleTapSeek = onDoubleTapSeek
-        if controller.player.drawable !== uiView {
+        if (controller.player.drawable as? UIView) !== uiView {
             controller.setDrawable(uiView)
         }
     }

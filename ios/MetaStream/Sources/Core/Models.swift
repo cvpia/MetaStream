@@ -187,7 +187,8 @@ struct GPUInfo: Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.d(.name, ""); vendor = c.d(.vendor, ""); kind = c.d(.kind, "")
-        vram = Int64((try? c.decodeIfPresent(Int64.self, forKey: .vram)) ?? (try? c.decodeIfPresent(Int.self, forKey: .vram)) ?? 0)
+        vram = Int64(c.intLoose(.vram, 0))
+        if let v64 = try? c.decodeIfPresent(Int64.self, forKey: .vram) { vram = v64 }
         driver = c.o(.driver)
     }
 }
@@ -1319,9 +1320,4 @@ struct OrganizeResult: Codable {
     var ok: Bool = false
     var updated: Int = 0
     var root: String = ""
-}
-
-// Default initializers for Codable structs that get constructed in Swift code
-extension MetaOption {
-    init(key: String, label: String) { self.key = key; self.label = label }
 }

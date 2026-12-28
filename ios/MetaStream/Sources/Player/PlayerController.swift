@@ -107,7 +107,7 @@ final class PlayerController: NSObject, ObservableObject {
     @Published var resumeNotice: String = ""
 
     let player: VLCMediaPlayer
-    var subs: SubtitleController!
+    let subs: SubtitleController
     var onEndedPlayNext: ((String) -> Void)?
     var onCloseRequest: (() -> Void)?
 
@@ -159,7 +159,7 @@ final class PlayerController: NSObject, ObservableObject {
 
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.allowAirPlay, .allowBluetoothA2DP])
         try? AVAudioSession.sharedInstance().setActive(true)
-        self.player.audio.volume = Int32((prefs.volume * 100).rounded())
+        self.player.audio?.volume = Int32((prefs.volume * 100).rounded())
         self.player.rate = Float(rate)
 
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -212,7 +212,7 @@ final class PlayerController: NSObject, ObservableObject {
                 self.skipIntro = sk.intro; self.skipOutro = sk.outro
                 self.subs.restore()
                 self.applySubtitleMode()
-                if !j.iso && (self.duration() <= 0 || j.probe == nil || j.probePending) {
+                if !j.iso && (self.effectiveDuration() <= 0 || j.probe == nil || j.probePending) {
                     self.pollGen += 1
                     self.pollInfo(tries: 0, gen: self.pollGen)
                 }
@@ -228,19 +228,19 @@ final class PlayerController: NSObject, ObservableObject {
     }
 
     private func pollInfoIfNeeded() {
-        guard started, duration() <= 0 || info?.probe == nil else { return }
+        guard started, effectiveDuration() <= 0 || info?.probe == nil else { return }
         pollGen += 1
         pollInfo(tries: 0, gen: pollGen)
     }
 
     private func pollInfo(tries: Int, gen: Int) {
         if destroyed || gen != pollGen || tries > 40 { return }
-        if info != nil && duration() > 0 && info?.probe != nil { return }
+        if info != nil && effectiveDuration() > 0 && info?.probe != nil { return }
         let delay: Double = tries < 8 ? 1.3 : 3.0
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !self.destroyed, gen == self.pollGen else { return }
-            if self.info != nil && self.duration() > 0 && self.info?.probe != nil { return }
+            if self.info != nil && self.effectiveDuration() > 0 && self.info?.probe != nil { return }
             do {
                 let j = try await self.meta.playInfo(self.id)
                 if self.destroyed || gen != self.pollGen { return }
@@ -267,7 +267,7 @@ final class PlayerController: NSObject, ObservableObject {
             return
         }
         var start = 0
-        let dur = duration()
+        let dur = effectiveDuration()
         if j.position > 20 && (dur <= 0 || j.position < dur - 30) { start = Int(j.position) }
         if start > 0 {
             if !resumeNoticeShown {
@@ -557,7 +557,7 @@ final class PlayerController: NSObject, ObservableObject {
         return max(0, t)
     }
 
-    private func duration() -> Double {
+    private func effectiveDuration() -> Double {
         var d = totalDuration
         if d <= 0, let info = info { d = info.duration }
         if d <= 0 && streamKind != "stream", let len = player.media?.length, let v = len.value?.int64Value, v > 0 {
@@ -568,8 +568,8 @@ final class PlayerController: NSObject, ObservableObject {
 
     func seekTo(_ sec: Double) {
         guard info != nil, !destroyed else { return }
-        if duration() <= 0 { pollInfoIfNeeded() }
-        let target = max(0, min(sec, duration() > 0 ? duration() : Double.greatestFiniteMagnitude))
+        if effectiveDuration() <= 0 { pollInfoIfNeeded() }
+        let target = max(0, min(sec, effectiveDuration() > 0 ? effectiveDuration() : Double.greatestFiniteMagnitude))
         if streamKind == "direct" || streamKind == "proxy" {
             player.time = VLCTime(int: Int32(target * 1000))
             pendingSeekMs = nil
@@ -723,7 +723,7 @@ final class PlayerController: NSObject, ObservableObject {
     func setVolume(_ v: Float) {
         let vv = min(1, max(0, v))
         prefs.volume = vv
-        player.audio.volume = Int32((vv * 100).rounded())
+        player.audio?.volume = Int32((vv * 100).rounded())
     }
 
     func currentVolume() -> Float { prefs.volume }
@@ -733,7 +733,7 @@ final class PlayerController: NSObject, ObservableObject {
     }
 
     func setDolbyPassthrough(_ on: Bool) {
-        player.audio.passthrough = on
+        player.audio?.passthrough = on
         prefsAutoDolby(on)
     }
     private func prefsAutoDolby(_ on: Bool) {
@@ -752,7 +752,7 @@ final class PlayerController: NSObject, ObservableObject {
 
     func playUrl() -> String {
         guard let j = info else { return "" }
-        if streamKind == "direct" { return directExternalURL(false) }
+        if streamKind == "direct" { return directExternalURL(fresh: false) }
         if streamKind == "proxy", let pu = j.proxyUrl { return api.resolve(pu) }
         let base = api.resolve(Fmt.nonEmpty(j.streamUrl, "/api/play/\(MetaAPI.enc(id))/stream"))
         var s = base + (base.contains("?") ? "&" : "?") + "t=\(max(0, seekBase))&q=\(quality)&mode=\(streamMode.isEmpty ? "remux" : streamMode)&aidx=\(audioIndex)"
@@ -858,7 +858,7 @@ final class PlayerController: NSObject, ObservableObject {
     func saveProgress(force: Bool = false) {
         guard let j = info, !(destroyed && !force) else { return }
         let pos = floor(displayTime())
-        let dur = floor(duration())
+        let dur = floor(effectiveDuration())
         if pos < 1 && j.position <= 0 { return }
         Task.detached { [meta] in
             try? await meta.saveProgress(id: j.id, pos: pos, duration: dur)
@@ -922,12 +922,12 @@ final class PlayerController: NSObject, ObservableObject {
 
     private func emitTime() {
         position = displayTime()
-        duration = duration()
+        duration = effectiveDuration()
         isPlaying = player.isPlaying
     }
 
     private func ensureDuration() {
-        if duration() <= 0 { pollInfoIfNeeded() }
+        if effectiveDuration() <= 0 { pollInfoIfNeeded() }
     }
 
     private func showToast(_ s: String) { AppState.shared.showToast(s) }
@@ -947,7 +947,7 @@ final class PlayerController: NSObject, ObservableObject {
             }
         }
         let pos = displayTime()
-        let dur = duration()
+        let dur = effectiveDuration()
         let ended = player.state.rawValue == 3
         emitTime()
         refreshSubtitleText()
@@ -1043,7 +1043,6 @@ final class PlayerController: NSObject, ObservableObject {
             if isIso { try? await meta.isoCancel(currentId) }
         }
 
-        subs = nil
         player.delegate = nil
         player.stop()
         player.drawable = nil
@@ -1060,14 +1059,14 @@ extension PlayerController: VLCMediaPlayerDelegate {
                 self.hasRendered = true
                 self.setBuffer(false, "", "", false)
                 if self.streamKind != "stream" {
-                    let d = self.duration()
+                    let d = self.effectiveDuration()
                     if self.totalDuration <= 0 && d > 0 { self.totalDuration = d }
                 }
                 self.pendingSeekMsApplyIfNeeded()
                 self.emitTime()
             case 2, 1:
                 if self.started && self.hasRendered && !self.fatal && !self.isoWaiting {
-                    self.setBuffer(true, "缓冲中…", self.bufferDesc(), false)
+                    self.setBuffer(true, "缓冲中…", self.bufferDescriptionText(), false)
                 }
                 self.emitTime()
             case 3:
@@ -1108,7 +1107,7 @@ extension PlayerController: VLCMediaPlayerDelegate {
         }
     }
 
-    private func bufferDesc() -> String {
+    private func bufferDescriptionText() -> String {
         let j = info
         let tone = j?.toneMap ?? false
         let hdr = Fmt.nonEmpty(j?.hdr, "HDR")
