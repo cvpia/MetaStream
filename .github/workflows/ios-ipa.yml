@@ -39,6 +39,7 @@ jobs:
           echo "Using Xcode app: $XCODE_APP"
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
           xcodegen --version
 

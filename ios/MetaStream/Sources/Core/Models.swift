@@ -4,27 +4,24 @@ import Foundation
 
 extension KeyedDecodingContainer {
     func d<T: Decodable>(_ key: Key, _ def: T) -> T {
-        if let v = try? decodeIfPresent(T.self, forKey: key), let unwrapped = v {
-            return unwrapped
-        }
-        return def
+        return (try? decodeIfPresent(T.self, forKey: key)) ?? def
     }
 
     func o<T: Decodable>(_ key: Key) -> T? {
-        return (try? decodeIfPresent(T.self, forKey: key)) ?? nil
+        return try? decodeIfPresent(T.self, forKey: key)
     }
 
     /// Decodes a string that may arrive as a JSON string or number.
     func strLoose(_ key: Key, _ def: String = "") -> String {
-        if let s = try? decodeIfPresent(String.self, forKey: key), let s { return s }
-        if let i = try? decodeIfPresent(Int64.self, forKey: key), let i { return String(i) }
-        if let d = try? decodeIfPresent(Double.self, forKey: key), let d { return String(d) }
+        if let s = try? decodeIfPresent(String.self, forKey: key) { return s }
+        if let i = try? decodeIfPresent(Int64.self, forKey: key) { return String(i) }
+        if let d = try? decodeIfPresent(Double.self, forKey: key) { return String(d) }
         return def
     }
 
     func intLoose(_ key: Key, _ def: Int = 0) -> Int {
-        if let i = try? decodeIfPresent(Int.self, forKey: key), let i { return i }
-        if let s = try? decodeIfPresent(String.self, forKey: key), let s, let v = Int(s) { return v }
+        if let i = try? decodeIfPresent(Int.self, forKey: key) { return i }
+        if let s = try? decodeIfPresent(String.self, forKey: key), let v = Int(s) { return v }
         return def
     }
 }
@@ -158,7 +155,7 @@ struct Account115: Codable {
         face = c.d(.face, "")
         vip = c.intLoose(.vip, 0)
         forever = c.d(.forever, false)
-        if let n = try? c.decodeIfPresent(Int64.self, forKey: .expire), let n { expire = n }
+        if let n = try? c.decodeIfPresent(Int64.self, forKey: .expire) { expire = n }
         else { expire = Int64(c.d(.expire, 0.0 as Double)) }
         spaceTotal = c.intLoose(.spaceTotal, 0).toInt64
         spaceUse = c.intLoose(.spaceUse, 0).toInt64
@@ -362,9 +359,9 @@ struct UnifiedItem: Codable, Identifiable, Hashable {
         year = c.o(.year)
         vote = (try? c.decodeIfPresent(Double.self, forKey: .vote)) ?? 0
         voteCount = c.intLoose(.voteCount, 0)
-        if let s = try? c.decodeIfPresent(String.self, forKey: .episodes), let s {
+        if let s = try? c.decodeIfPresent(String.self, forKey: .episodes) {
             episodes = s
-        } else if let n = try? c.decodeIfPresent(Int.self, forKey: .episodes), let n {
+        } else if let n = try? c.decodeIfPresent(Int.self, forKey: .episodes) {
             episodes = String(n)
         } else {
             episodes = nil
@@ -668,7 +665,7 @@ struct TransferItem: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.strLoose(.id)
         fileName = c.d(.fileName, "")
-        if let n = try? c.decodeIfPresent(Int64.self, forKey: .size), let n { size = n } else { size = Int64(c.intLoose(.size, 0)) }
+        if let n = try? c.decodeIfPresent(Int64.self, forKey: .size) { size = n } else { size = Int64(c.intLoose(.size, 0)) }
         season = c.intLoose(.season, 0)
         episode = c.intLoose(.episode, 0)
         strmPath = c.o(.strmPath)
