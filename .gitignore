@@ -25,3 +25,11 @@
 !/internal/media/bundled/README.md
 
 /dist/
+
+# iOS (XcodeGen / MobileVLCKit binary / build outputs)
+/ios/Vendor/
+/ios/MetaStream.xcodeproj/
+/ios/MetaStream.xcworkspace/
+/ios/DerivedData/
+/ios/MetaStream/Info.plist
+/ios/build/
