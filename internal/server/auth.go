@@ -202,7 +202,6 @@ func (s *Server) ensureAdminAccount() {
 			Allow302:     true,
 			AllowRelay:   true,
 			PlayMode:     "302",
-			ExpireAt:     time.Now().Add(store.DefaultAccountTTL),
 			TokenVersion: 1,
 			CreatedAt:    time.Now(),
 		}
@@ -427,6 +426,12 @@ func authorizeAPI(r *http.Request, id *authIdentity) (bool, string) {
 				return true, ""
 			}
 			return false, "当前账号未开通 NAS 纯转发权限，请联系管理员在账号管理中开启"
+		case "iso":
+			// 退出播放页时取消 ISO 回退缓存（与 stream 同样要求 NAS 转发权限）
+			if m == http.MethodPost && len(seg) >= 5 && seg[4] == "cancel" && id.CanRelay() {
+				return true, ""
+			}
+			return false, "当前账号未开通 NAS 纯转发权限，请联系管理员在账号管理中开启"
 		case "subtitles":
 			if m == http.MethodGet && len(seg) >= 5 && seg[4] == "search" {
 				return true, ""
@@ -496,8 +501,9 @@ type authUserView struct {
 	CanDirect bool      `json:"canDirect"`
 	CanAdd    bool      `json:"canAdd"`
 	CanRelay  bool      `json:"canRelay"`
-	PlayMode  string    `json:"playMode"`
-	ExpireAt  time.Time `json:"expireAt,omitempty"`
+	PlayMode     string    `json:"playMode"`
+	ExpireAt     time.Time `json:"expireAt,omitempty"`
+	NeverExpires bool      `json:"neverExpires,omitempty"`
 }
 
 func authUserViewOf(id *authIdentity) *authUserView {
@@ -505,7 +511,7 @@ func authUserViewOf(id *authIdentity) *authUserView {
 		return nil
 	}
 	u := id.User
-	return &authUserView{
+	v := &authUserView{
 		ID:        u.ID,
 		Username:  u.Username,
 		Role:      u.Role,
@@ -517,6 +523,12 @@ func authUserViewOf(id *authIdentity) *authUserView {
 		PlayMode:  id.PlayMode(),
 		ExpireAt:  u.ExpireAt,
 	}
+	if u.Role == store.RoleAdmin {
+		// 管理员账号永不过期。
+		v.NeverExpires = true
+		v.ExpireAt = time.Time{}
+	}
+	return v
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
@@ -578,14 +590,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
-	expireAt, emsg := parseAccountExpiry(in.ExpireAt)
-	if emsg != "" {
-		writeErr(w, 400, emsg)
-		return
-	}
-	if expireAt.IsZero() {
-		expireAt = time.Now().Add(store.DefaultAccountTTL)
-	}
+	// 管理员账号永不过期：忽略请求里的 expireAt。
 	salt := store.RandomHex(16)
 	secret := store.RandomHex(32)
 	u := &store.User{
@@ -598,7 +603,6 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		Allow302:     true,
 		AllowRelay:   true,
 		PlayMode:     "302",
-		ExpireAt:     expireAt,
 		TokenVersion: 1,
 		CreatedAt:    time.Now(),
 	}

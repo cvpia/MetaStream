@@ -686,3 +686,108 @@ func TestBootstrapRedactsCredentialsForNonAdmin(t *testing.T) {
 		t.Fatalf("guest bootstrap body contains secrets: %s", raw)
 	}
 }
+
+func TestAdminAccountsNeverExpire(t *testing.T) {
+	st := newAuthStore(t)
+	_ = st.Update(func(d *store.Data) { d.Config.Auth.Secret = "test-secret-32" })
+	s := New(st)
+	admin := newTestUser("root", store.RoleAdmin, true, true, true, "302")
+	admin.ExpireAt = time.Now().Add(-time.Hour) // 历史数据里的到期时间对管理员无效
+	if err := st.CreateUser(admin); err != nil {
+		t.Fatal(err)
+	}
+	if !admin.ExpireAt.IsZero() || admin.Expired(time.Now()) {
+		t.Fatalf("admin must never expire, got expireAt=%v", admin.ExpireAt)
+	}
+	// 管理员会话永远有效
+	req := httptest.NewRequest(http.MethodGet, "/api/library", nil)
+	req.AddCookie(cookieFor(t, s, admin))
+	if id := s.sessionIdentity(req); id == nil || !id.IsAdmin() {
+		t.Fatalf("admin session should remain valid, got %+v", id)
+	}
+	// 过期时间在过去的成员仍然被拒绝
+	mem := newTestUser("oldmem", store.RoleMember, true, true, true, "302")
+	mem.ExpireAt = time.Now().Add(-time.Hour)
+	if err := st.CreateUser(mem); err != nil {
+		t.Fatal(err)
+	}
+	if id := s.sessionIdentity(reqWithCookie(t, s, mem)); id != nil {
+		t.Fatalf("expired member session must be rejected")
+	}
+
+	adminID := &authIdentity{User: admin}
+	// 创建管理员无需到期时间
+	rec := httptest.NewRecorder()
+	s.handleAccountCreate(rec, withIdentity(httptest.NewRequest(http.MethodPost, "/api/accounts", strings.NewReader(`{"username":"root2","password":"pw-1234","role":"admin"}`)), adminID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create admin without expiry status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	root2, _ := st.GetUserByName("root2")
+	if root2 == nil || !root2.ExpireAt.IsZero() || root2.Role != store.RoleAdmin {
+		t.Fatalf("admin should be created without expiry: %+v", root2)
+	}
+	// 创建管理员时即使传了到期时间也会被忽略
+	rec = httptest.NewRecorder()
+	s.handleAccountCreate(rec, withIdentity(httptest.NewRequest(http.MethodPost, "/api/accounts", strings.NewReader(`{"username":"root3","password":"pw-1234","role":"admin","expireAt":"2030-01-01"}`)), adminID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create admin with expiry status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	root3, _ := st.GetUserByName("root3")
+	if root3 == nil || !root3.ExpireAt.IsZero() {
+		t.Fatalf("admin expiry must be ignored: %+v", root3)
+	}
+
+	// 成员：必须设置到期时间（回归）
+	rec = httptest.NewRecorder()
+	s.handleAccountCreate(rec, withIdentity(httptest.NewRequest(http.MethodPost, "/api/accounts", strings.NewReader(`{"username":"mem2","password":"pw-1234","role":"member"}`)), adminID))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("member without expiry must be rejected: %d", rec.Code)
+	}
+	// 创建成员并升级为管理员：到期时间被清空
+	rec = httptest.NewRecorder()
+	s.handleAccountCreate(rec, withIdentity(httptest.NewRequest(http.MethodPost, "/api/accounts", strings.NewReader(`{"username":"mem3","password":"pw-1234","role":"member","expireAt":"2030-01-01"}`)), adminID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create member status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	mem3, _ := st.GetUserByName("mem3")
+	if mem3 == nil || mem3.ExpireAt.IsZero() {
+		t.Fatalf("member should carry expiry: %+v", mem3)
+	}
+	rec = httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPatch, "/api/accounts/"+mem3.ID, strings.NewReader(`{"role":"admin"}`))
+	r.SetPathValue("id", mem3.ID)
+	s.handleAccountUpdate(rec, withIdentity(r, adminID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("promote member status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	mem3, _ = st.GetUser(mem3.ID)
+	if mem3.Role != store.RoleAdmin || !mem3.ExpireAt.IsZero() {
+		t.Fatalf("promoted admin should have no expiry: %+v", mem3)
+	}
+	// 管理员降级为成员：必须补设到期时间，否则拒绝
+	rec = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodPatch, "/api/accounts/"+mem3.ID, strings.NewReader(`{"role":"member"}`))
+	r.SetPathValue("id", mem3.ID)
+	s.handleAccountUpdate(rec, withIdentity(r, adminID))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("demote admin without expiry should fail: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodPatch, "/api/accounts/"+mem3.ID, strings.NewReader(`{"role":"member","expireAt":"2031-01-01"}`))
+	r.SetPathValue("id", mem3.ID)
+	s.handleAccountUpdate(rec, withIdentity(r, adminID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("demote admin with expiry status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	mem3, _ = st.GetUser(mem3.ID)
+	if mem3.Role != store.RoleMember || mem3.ExpireAt.IsZero() {
+		t.Fatalf("demoted member should carry expiry: %+v", mem3)
+	}
+}
+
+func reqWithCookie(t *testing.T, s *Server, u *store.User) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/library", nil)
+	req.AddCookie(cookieFor(t, s, u))
+	return req
+}

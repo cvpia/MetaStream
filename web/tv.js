@@ -566,8 +566,8 @@
       tvp.classList.add('has-overlay');
       overlayEl.innerHTML = `<div class="tvp-box">
         <div class="spinner"></div>
-        <div class="po-title">正在缓存 ISO 光盘镜像</div>
-        <div class="po-desc">ISO 无法被直接播放，首次播放需先缓存到服务器本地（已缓存 ${fmtSize(st.downloaded)}${st.total > 0 ? ' / ' + fmtSize(st.total) : ''}），完成后自动起播。</div>
+        <div class="po-title">正在准备 ISO 光盘镜像</div>
+        <div class="po-desc">该 ISO 无法按需直通读取，已回退为缓存到服务器本地（已缓存 ${fmtSize(st.downloaded)}${st.total > 0 ? ' / ' + fmtSize(st.total) : ''}），完成后自动起播；离开播放页会自动停止并清理。</div>
         <div class="progress"><i style="width:${pct}%"></i></div>
         <div class="po-desc">${st.error ? esc(st.error) : pct + '%'}</div>
       </div>`;
@@ -1231,7 +1231,7 @@
             state.duration = Number(info.duration) || state.duration;
             paintSub(); paintButtons();
             if (drawer === 'set') paintSet();
-            if (!info.iso || (info.isoState && info.isoState.cached)) {
+            if (!info.iso || info.isoDirect === true || (info.isoState && info.isoState.cached)) {
               durEl.textContent = state.duration > 0 ? fmtTime(state.duration) : '--:--';
             }
             break;

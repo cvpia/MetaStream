@@ -35,9 +35,56 @@
   const ACTION_LABEL = { transferred: '已转存', skipped: '跳过', failed: '失败', dryRun: '试运行' };
   const ACTION_COLOR = { transferred: '#00c8a0', skipped: '#8b98a9', failed: '#ff6b6b', dryRun: '#f5b800' };
 
+  // 自动计划转存进度条（设置页与发现页共用）：运行中显示阶段、当前影片与百分比。
+  function progressHTML(st) {
+    if (!st || !st.running) return '';
+    const stage = st.stage || '';
+    const total = Number(st.total) || 0;
+    const processed = Number(st.processed) || 0;
+    const scanning = stage === 'scanning' || stage === '';
+    const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(processed / total * 100))) : 0;
+    let head, sub;
+    if (scanning) {
+      const rt = Number(st.scanRuleTotal) || 0;
+      const rs = Math.min(Number(st.scanRules) || 0, rt || Number.MAX_SAFE_INTEGER);
+      head = `正在扫描发现列表${rt ? ` · 规则 ${rs}/${rt}` : ''}`;
+      sub = `已发现 ${Number(st.queueLen) || 0} 部待处理影片` + (st.current ? ` · 正在读取：${st.current}` : '');
+    } else {
+      head = `正在自动转存 ${processed}/${total}`;
+      sub = (st.current ? `当前：${st.current}` : '按候选队列顺序处理')
+        + ` · 已转存 ${Number(st.transferred) || 0} · 跳过 ${Number(st.skipped) || 0} · 失败 ${Number(st.failed) || 0}`;
+    }
+    return `<div class="ap-watch">
+      <div class="ap-watch-head"><b>${esc(head)}</b><span class="ap-watch-pct">${scanning ? '' : pct + '%'}</span></div>
+      <div class="ap-pbar${scanning ? ' indet' : ''}"><i style="width:${scanning ? 38 : pct}%"></i></div>
+      <div class="ap-watch-sub">${esc(sub)}</div>
+    </div>`;
+  }
+
+  // 轮询 /api/autoplan/progress 并渲染进度条；返回停止函数。非管理员静默忽略。
+  function watch(host, api, alive) {
+    if (!host) return () => {};
+    let stopped = false, busy = false, timer = null;
+    const stop = () => { stopped = true; if (timer) { clearInterval(timer); timer = null; } };
+    const tick = async () => {
+      if (stopped || busy) return;
+      if ((alive && !alive()) || !host.isConnected) { stop(); return; }
+      busy = true;
+      try {
+        const st = await api('/api/autoplan/progress');
+        if (!stopped) host.innerHTML = progressHTML(st);
+      } catch (e) { /* 非管理员或网络异常：不打扰 */ }
+      busy = false;
+    };
+    tick();
+    timer = setInterval(tick, 2000);
+    return stop;
+  }
+
   function html(compact) {
     const pad = compact ? '10px' : '16px';
     return `<div class="ms-ap" style="display:flex;flex-direction:column;gap:12px;font-size:${compact ? '12.5px' : '13px'}">
+      <div id="apProgress"></div>
       <div id="apStatus" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px"></div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:${pad};background:var(--panel-2);border:1px solid var(--border);border-radius:12px">
         <label style="display:flex;gap:6px;align-items:center;font-weight:700"><input type="checkbox" id="apEnabled"> 启用自动计划转存</label>
@@ -277,6 +324,8 @@
     }
 
     function renderStatus(st, seenCount) {
+      const prog = $('#apProgress');
+      if (prog) prog.innerHTML = progressHTML(st);
       const cell = (k, v, color) => `<div style="padding:10px 12px;background:var(--panel-2);border:1px solid var(--border);border-radius:10px"><div style="color:var(--muted);font-size:11px">${esc(k)}</div><div style="font-size:16px;font-weight:700;margin-top:2px;${color ? 'color:' + color : ''}">${esc(v)}</div></div>`;
       $('#apStatus').innerHTML = [
         cell('运行状态', st.running ? '执行中' : '空闲', st.running ? '#00c8a0' : ''),
@@ -394,5 +443,5 @@
     return () => { alive = false; if (timer) clearInterval(timer); };
   }
 
-  window.MSAutoPlan = { html, mount, addFromDiscover };
+  window.MSAutoPlan = { html, mount, addFromDiscover, watch, progressHTML };
 })();

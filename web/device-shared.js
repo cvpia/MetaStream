@@ -304,6 +304,7 @@
           <span class="ds-sum" id="dsSum"></span>
         </div>
         <div class="ds-catrow" id="dsCatRow">${cats().map((c) => `<button class="ds-chip ${D.category === c.key ? 'on' : ''}" ${tf} data-cat="${esc(c.key)}">${esc(c.label)}</button>`).join('')}</div>
+        <div id="dsAutoPlanProgress"></div>
         <div id="dsGridHost"></div>
         <div id="dsMore"></div>
       </div>`;
@@ -340,11 +341,16 @@
       return { grid, more };
     }
 
+    let stopApWatch = null;
     function paint() {
+      if (stopApWatch) { try { stopApWatch(); } catch (e) {} stopApWatch = null; }
       view.innerHTML = pageShell(dev, 'discover', controlsHTML(), {
         title: '发现', tab: 'discover',
         actions: `<button class="ds-mhead-btn" data-navto="search" aria-label="搜索">${ic('search')}</button>`,
       });
+      if (isAdmin() && window.MSAutoPlan && window.MSAutoPlan.watch) {
+        stopApWatch = window.MSAutoPlan.watch(view.querySelector('#dsAutoPlanProgress'), api, () => alive);
+      }
       paintResults();
     }
 
@@ -514,7 +520,7 @@
       if (ud) { D.source = 'douban'; D.category = 'hot'; D.year = D.sort = D.genre = D.region = D.rating = ''; resetAndLoad(); }
     };
     view.addEventListener('click', onClick);
-    ctx.onLeave(() => { alive = false; view.removeEventListener('click', onClick); });
+    ctx.onLeave(() => { alive = false; if (stopApWatch) { try { stopApWatch(); } catch (e) {} stopApWatch = null; } view.removeEventListener('click', onClick); });
 
     paint();
     if (!D.loaded) await load(true);

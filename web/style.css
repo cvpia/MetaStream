@@ -1097,3 +1097,55 @@ html[data-skin="glass"] .ds-lcard-poster {
 .ds-bg-preview.has { border-style: solid; box-shadow: var(--shadow-sm); }
 .ds-bg-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1; min-width: 180px; }
 .ds-tv .ds-bg-preview { width: 10em; height: 6.2em; border-radius: .7em; }
+
+/* ============================================================
+   开关（Switch）与账号与权限管理
+   ============================================================ */
+.ui-switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 12.5px; color: var(--text-2); position: relative; padding: 2px 0; }
+.ui-switch input { position: absolute; opacity: 0; width: 0; height: 0; margin: 0; }
+.ui-switch .ui-track { width: 34px; height: 20px; border-radius: 99px; background: color-mix(in srgb, var(--muted) 38%, transparent); position: relative; flex: none; transition: background .18s ease; }
+.ui-switch .ui-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .32); transition: transform .18s cubic-bezier(.3, 1.4, .5, 1); }
+.ui-switch input:checked + .ui-track { background: var(--accent); }
+.ui-switch input:checked + .ui-track::after { transform: translateX(14px); }
+.ui-switch input:focus-visible + .ui-track { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
+.ui-switch input:disabled + .ui-track { opacity: .45; }
+.ui-switch.is-disabled { cursor: not-allowed; opacity: .55; }
+.ui-switch .ui-text { white-space: nowrap; }
+
+.acc-new { padding: 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel-2); margin-bottom: 14px; }
+.acc-new-title { font-weight: 700; margin-bottom: 12px; }
+.acc-new-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; align-items: end; }
+.acc-new-hint { font-size: 12px; color: var(--muted); padding-bottom: 10px; line-height: 1.5; }
+.acc-new-perms { display: flex; gap: 10px 18px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+.acc-rows { display: flex; flex-direction: column; gap: 10px; }
+.acc-row { padding: 14px 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel-2); transition: opacity .2s, border-color .2s, box-shadow .2s; }
+.acc-row:hover { border-color: var(--border-strong); box-shadow: var(--shadow-sm); }
+.acc-row.is-off { opacity: .58; }
+.acc-row-top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.acc-avatar { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; font-weight: 800; font-size: 15px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); flex: none; }
+.acc-who { flex: 1; min-width: 160px; }
+.acc-name { font-weight: 700; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.acc-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.acc-top-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.acc-label { font-size: 11.5px; color: var(--muted); }
+.acc-top-right .select, .acc-playmode { height: 32px; width: auto; padding: 0 30px 0 10px; font-size: 12.5px; border-radius: 9px; }
+.acc-row-mid { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border); }
+.acc-perms { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; flex: 1 1 100%; min-width: 0; }
+.acc-exp { display: inline-flex; align-items: center; gap: 8px; }
+.acc-exp .input { width: auto; height: 32px; padding: 0 8px; font-size: 12.5px; }
+.acc-never { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--accent); font-weight: 700; white-space: nowrap; }
+.acc-never svg { width: 13px; height: 13px; }
+.acc-row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-left: auto; }
+
+/* ============================================================
+   自动计划转存进度条
+   ============================================================ */
+.ap-watch { padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel-2); margin-bottom: 12px; }
+.ap-watch-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; margin-bottom: 8px; }
+.ap-watch-head b { font-weight: 700; }
+.ap-watch-pct { margin-left: auto; color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
+.ap-watch-sub { color: var(--muted); font-size: 11.5px; margin-top: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ap-pbar { height: 8px; border-radius: 99px; background: color-mix(in srgb, var(--muted) 22%, transparent); overflow: hidden; position: relative; }
+.ap-pbar > i { display: block; height: 100%; width: 0; border-radius: 99px; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 55%, #7c3aed)); transition: width .45s ease; }
+.ap-pbar.indet > i { width: 38%; position: absolute; animation: apIndet 1.25s ease-in-out infinite; }
+@keyframes apIndet { 0% { left: -40%; } 100% { left: 102%; } }

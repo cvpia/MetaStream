@@ -646,6 +646,7 @@
         <aside class="filter-panel" id="filterPanel">${filterPanelHTML(D)}</aside>
         <section style="min-width:0">
           <div id="resultsHead"></div>
+          <div id="discoverAP"></div>
           <div id="grid"></div>
           <div class="load-more" id="loadMore"></div>
         </section>
@@ -653,6 +654,9 @@
     const panel = $('#filterPanel');
     const gridHost = $('#grid');
     const loadMore = $('#loadMore');
+    if (isAdmin() && window.MSAutoPlan && window.MSAutoPlan.watch) {
+      window.MSAutoPlan.watch($('#discoverAP'), api, () => S.view === 'discover' && $('#discoverAP') && $('#discoverAP').isConnected);
+    }
 
     function repaint() {
       panel.innerHTML = filterPanelHTML(D);
@@ -1367,6 +1371,7 @@
     };
     onLeave(() => {
       clearTimers();
+      if (info && info.iso && info.isoDirect !== true) cancelIsoCache();
       if (subDrawerCleanup) { try { subDrawerCleanup(); } catch (e) {} subDrawerCleanup = null; }
       if (subCtl) { try { subCtl.destroy(); } catch (e) {} subCtl = null; }
       closeLayers();
@@ -2201,24 +2206,34 @@
       if (r2) r2.addEventListener('click', () => { encOverride = 'software'; startStreamWithMode('transcode', seekBase); });
     }
 
+    function cancelIsoCache() {
+      try {
+        fetch(`/api/play/${encodeURIComponent(id)}/iso/cancel`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', keepalive: true,
+        }).catch(() => {});
+      } catch (e) {}
+    }
+
     function showIsoCaching(st) {
       const pct = st.total > 0 ? Math.min(100, Math.round((st.downloaded / st.total) * 100)) : 0;
       setOverlay(`<div class="spinner"></div>
-        <div class="po-title">正在缓存 ISO 光盘镜像</div>
-        <div class="po-desc">ISO 无法被浏览器直接 302 播放，首次播放需将镜像缓存到服务器本地，完成后由 ffmpeg 读取并硬件转码。已缓存 ${fmtSize(st.downloaded)}${st.total > 0 ? ' / ' + fmtSize(st.total) : ''}</div>
+        <div class="po-title">正在准备 ISO 光盘镜像</div>
+        <div class="po-desc">该 ISO 无法按需直通读取，已回退为缓存到服务器本地后播放（离开播放页会自动停止并清理）。已缓存 ${fmtSize(st.downloaded)}${st.total > 0 ? ' / ' + fmtSize(st.total) : ''}</div>
         <div class="progress"><i style="width:${pct}%"></i></div>
         <div class="po-desc" style="font-size:12px">${st.error ? esc(st.error) : pct + '%'}</div>`);
     }
 
     function beginIsoFlow() {
-      if (info.iso && info.isoState && !info.isoState.cached) {
-        showIsoCaching(info.isoState);
+      // 正常 ISO 由服务器直接按需读取镜像内主视频流（isoDirect=true），无需缓存等待；
+      // 仅当无法解析光盘结构时（isoDirect=false）才回退到整盘缓存流程。
+      if (info.iso && info.isoDirect !== true) {
+        showIsoCaching(info.isoState || {});
         // Kick off server-side caching by touching the stream endpoint (returns 202).
         fetch(info.streamUrl + '?t=0').catch(() => {});
         const t = setInterval(async () => {
           try {
             const j = await api(`/api/play/${encodeURIComponent(id)}/info`);
-            if (j.isoState && j.isoState.cached) {
+            if (j.isoDirect === true || (j.isoState && j.isoState.cached)) {
               clearInterval(t);
               info = j;
               render();
@@ -3438,97 +3453,193 @@
   /* ============================================================
      Accounts management & personal settings
      ============================================================ */
-  function accountsPaneHTML(data) {
-    const users = data.users || [];
-    const pad2 = (n) => String(n).padStart(2, '0');
-    const dateVal = (v) => {
-      const d = new Date(v); if (isNaN(d.getTime())) return '';
-      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-    };
-    const oneYearLater = (() => { const d = new Date(); d.setFullYear(d.getFullYear() + 1); return dateVal(d); })();
-    const roleSel = (u) => `<select class="select acc-role" data-uid="${esc(u.id)}" ${u.isSelf ? 'disabled' : ''}>
-      ${[['admin', '管理员'], ['member', '成员'], ['guest', '访客']].map(([k, l]) => `<option value="${k}" ${u.role === k ? 'selected' : ''}>${l}</option>`).join('')}
-    </select>`;
-    const rows = users.map((u) => {
-      const isGuest = u.role === 'guest';
-      const isAdminU = u.role === 'admin';
-      const canEdit = !u.isSelf && !isAdminU && !isGuest;
-      const canEditExp = !u.isSelf;
-      const canPickMode = canEdit && u.allow302 && u.allowRelay;
-      return `<div class="acc-row" data-uid="${esc(u.id)}" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);${u.disabled ? 'opacity:.6' : ''}">
-        <div style="min-width:150px;flex:1">
-          <div style="font-weight:700">${esc(u.username)} ${u.isSelf ? '<span class="badge accent">当前账号</span>' : ''} ${u.disabled ? '<span class="badge warn">已停用</span>' : ''} ${u.expired ? '<span class="badge warn">已到期</span>' : ''}</div>
-          <div style="font-size:11.5px;color:var(--muted)">创建 ${esc(fmtDate(u.createdAt))}${u.lastLoginAt ? ' · 最近登录 ' + esc(fmtDate(u.lastLoginAt)) : ' · 从未登录'}</div>
+  const ACC_PAD2 = (n) => String(n).padStart(2, '0');
+  const accDateVal = (v) => {
+    const d = new Date(v);
+    if (!v || isNaN(d.getTime()) || d.getFullYear() < 1971) return '';
+    return `${d.getFullYear()}-${ACC_PAD2(d.getMonth() + 1)}-${ACC_PAD2(d.getDate())}`;
+  };
+  const accOneYearLater = () => {
+    const d = new Date();
+    d.setFullYear(d.getFullYear() + 1);
+    return `${d.getFullYear()}-${ACC_PAD2(d.getMonth() + 1)}-${ACC_PAD2(d.getDate())}`;
+  };
+
+  function accSwitchHTML(cls, uid, checked, disabled, label, title) {
+    return `<label class="ui-switch${disabled ? ' is-disabled' : ''}" title="${esc(title)}"><input type="checkbox" class="${cls}" data-uid="${esc(uid)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span class="ui-track"></span><span class="ui-text">${label}</span></label>`;
+  }
+
+  function accRowHTML(u) {
+    const isAdminU = u.role === 'admin';
+    const isGuest = u.role === 'guest';
+    const canEdit = !u.isSelf && !isAdminU && !isGuest;
+    const canPickMode = canEdit && u.allow302 && u.allowRelay;
+    const initial = (u.username || '?').slice(0, 1).toUpperCase();
+    const neverExp = !!(u.neverExpires || isAdminU);
+    const lastSeen = u.lastLoginAt && !/^0001-/.test(String(u.lastLoginAt)) ? ' · 最近登录 ' + esc(fmtDate(u.lastLoginAt)) : ' · 从未登录';
+    return `<div class="acc-row${u.disabled ? ' is-off' : ''}" data-uid="${esc(u.id)}">
+      <div class="acc-row-top">
+        <div class="acc-avatar">${esc(initial)}</div>
+        <div class="acc-who">
+          <div class="acc-name">${esc(u.username)}
+            ${u.isSelf ? '<span class="badge accent">当前账号</span>' : ''}
+            ${u.disabled ? '<span class="badge warn">已停用</span>' : ''}
+            ${u.expired ? '<span class="badge danger">已到期</span>' : ''}
+          </div>
+          <div class="acc-meta">创建 ${esc(fmtDate(u.createdAt))}${lastSeen}</div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <span style="font-size:11.5px;color:var(--muted)">角色</span>${roleSel(u)}
-          <label title="成员可查找资源并转存 / 云下载；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-canadd" data-uid="${esc(u.id)}" ${u.canAdd ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 添加/转存</label>
-          <label title="成员可经 115 CDN 302 直连播放；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-allow302" data-uid="${esc(u.id)}" ${u.allow302 ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 允许 302 直连</label>
-          <label title="成员可经 NAS 转发播放（proxy / 转封装 / 转码）；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-relay" data-uid="${esc(u.id)}" ${u.allowRelay ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 允许 NAS 转发</label>
-          <label style="display:flex;gap:4px;align-items:center;font-size:12px">到期 <input type="date" class="input acc-exp" data-uid="${esc(u.id)}" value="${dateVal(u.expireAt)}" ${canEditExp ? '' : 'disabled'} style="width:auto;padding:4px 8px"></label>
-          ${canPickMode ? `<select class="select acc-playmode" data-uid="${esc(u.id)}" title="默认起播方式" style="width:auto">
+        <div class="acc-top-right">
+          <span class="acc-label">角色</span>
+          <select class="select acc-role" data-uid="${esc(u.id)}" data-role="${esc(u.role)}" ${u.isSelf ? 'disabled' : ''}>
+            ${[['admin', '管理员'], ['member', '成员'], ['guest', '访客']].map(([k, l]) => `<option value="${k}" ${u.role === k ? 'selected' : ''}>${l}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="acc-row-mid">
+        <div class="acc-perms">
+          ${accSwitchHTML('acc-canadd', u.id, u.canAdd, !canEdit, '添加 / 转存', '成员可查找资源并转存 / 云下载；管理员恒允许；访客不可用')}
+          ${accSwitchHTML('acc-allow302', u.id, u.allow302, !canEdit, '302 直连', '成员可经 115 CDN 302 直连播放；管理员恒允许；访客不可用')}
+          ${accSwitchHTML('acc-relay', u.id, u.allowRelay, !canEdit, 'NAS 转发', '成员可经 NAS 转发播放（proxy / 转封装 / 转码）；管理员恒允许；访客不可用')}
+        </div>
+        ${neverExp
+          ? '<span class="acc-never">' + ICON.check + ' 永不过期</span>'
+          : `<span class="acc-exp"><span class="acc-label">到期</span><input type="date" class="input acc-exp" data-uid="${esc(u.id)}" value="${accDateVal(u.expireAt)}" ${u.isSelf ? 'disabled' : ''}></span>`}
+        ${canPickMode ? `<select class="select acc-playmode" data-uid="${esc(u.id)}" title="默认起播方式">
             <option value="302" ${u.playMode !== 'relay' ? 'selected' : ''}>默认 302</option>
             <option value="relay" ${u.playMode === 'relay' ? 'selected' : ''}>默认 NAS 转发</option>
           </select>` : ''}
+        <div class="acc-row-actions">
           <button class="btn sm" data-acc-pw="${esc(u.id)}">重置密码</button>
           ${u.isSelf ? '' : `<button class="btn sm" data-acc-toggle="${esc(u.id)}" data-disabled="${u.disabled ? 1 : 0}">${u.disabled ? '启用' : '停用'}</button>`}
           ${u.isSelf ? '' : `<button class="btn sm danger" data-acc-del="${esc(u.id)}" data-name="${esc(u.username)}">删除</button>`}
         </div>
-      </div>`;
-    }).join('');
-    return `<div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);margin-bottom:14px">
-      <div style="font-weight:700;margin-bottom:10px">新建账号</div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
+      </div>
+    </div>`;
+  }
+
+  function accountsRowsHTML(users) {
+    return (users || []).map(accRowHTML).join('') || '<div class="hint">暂无账号</div>';
+  }
+
+  function accountsPaneHTML(data) {
+    const oneYearLater = accOneYearLater();
+    return `<div class="acc-new">
+      <div class="acc-new-title">新建账号</div>
+      <div class="acc-new-grid">
         <div class="field"><label>用户名</label><input class="input" id="accNewUser" placeholder="2–32 位字母/数字/中文" autocomplete="off"></div>
         <div class="field"><label>初始密码</label><input class="input" id="accNewPw" type="password" placeholder="4–64 位" autocomplete="new-password"></div>
         <div class="field"><label>角色</label><select class="select" id="accNewRole">
-          <option value="member">成员（按下方勾选授权）</option>
+          <option value="member">成员（按下方开关授权）</option>
           <option value="guest">访客（仅浏览，不能播放）</option>
-          <option value="admin">管理员（全部权限）</option>
+          <option value="admin">管理员（全部权限，永不过期）</option>
         </select></div>
-        <div class="field"><label>到期时间</label><input class="input" id="accNewExpire" type="date" value="${oneYearLater}"></div>
+        <div class="field" id="accNewExpireField"><label>到期时间</label><input class="input" id="accNewExpire" type="date" value="${oneYearLater}"></div>
+        <div class="acc-new-hint" id="accNewExpireHint" style="display:none">管理员账号永不过期，无需设置到期时间</div>
       </div>
-      <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;align-items:center">
-        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="accNewAdd" checked> 允许添加/转存资源（成员）</label>
-        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="accNew302"> 允许 302 直连播放（成员，观看必勾）</label>
-        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="accNewRelay"> 允许 NAS 转发（成员）</label>
+      <div class="acc-new-perms">
+        ${[['accNewAdd', '允许添加 / 转存资源', '成员可查找资源并转存 / 云下载'], ['accNew302', '允许 302 直连播放', '成员可经 115 CDN 302 直连播放（观看必勾）'], ['accNewRelay', '允许 NAS 转发', '成员可经 NAS 转发播放（proxy / 转封装 / 转码）']].map(([id, label, title]) => `<label class="ui-switch" title="${title}"><input type="checkbox" id="${id}"${id === 'accNewAdd' ? ' checked' : ''}><span class="ui-track"></span><span class="ui-text">${label}</span></label>`).join('')}
         <span style="flex:1"></span>
         <button class="btn sm primary" id="accCreate">${ICON.check} 创建账号</button>
       </div>
-      <div class="hint" style="margin-top:8px">所有账号（含管理员）都必须设置到期时间；到期后禁止登录，已有会话立即失效。成员必须在「允许 302 直连 / 允许 NAS 转发」中至少勾选一项才能播放，两项都不勾只能浏览；管理员与访客权限固定。非管理员的播放方式在「个人设置」中只读显示。至少保留一个启用且未过期的管理员，且不能停用或删除当前登录账号。</div>
+      <div class="hint" style="margin-top:10px">管理员账号永不过期；成员与访客必须设置到期时间，到期后禁止登录且已有会话立即失效。成员必须在「允许 302 直连 / 允许 NAS 转发」中至少开启一项才能播放；管理员与访客权限固定。非管理员的播放方式在「个人设置」中只读显示。至少保留一个启用状态的管理员，且不能停用或删除当前登录账号。</div>
     </div>
-    <div style="display:flex;flex-direction:column;gap:8px">${rows || '<div class="hint">暂无账号</div>'}</div>`;
+    <div class="acc-rows" id="accRows">${accountsRowsHTML((data && data.users) || [])}</div>`;
   }
 
   function bindAccountsPane(view) {
     const pane = view.querySelector('[data-pane="accounts"]');
     if (!pane) return;
-    const patch = async (id, body, okMsg) => {
-      try { await api('/api/accounts/' + encodeURIComponent(id), { method: 'PATCH', body }); toast(okMsg || '已保存', 'ok', 2200); go('settings?tab=accounts'); }
-      catch (e) { toast(e.message || '保存失败', 'err', 4200); go('settings?tab=accounts'); }
+    let alive = true;
+    onLeave(() => { alive = false; });
+    const rowsHost = pane.querySelector('#accRows');
+    const refresh = async () => {
+      try {
+        const data = await api('/api/accounts');
+        if (!alive || !rowsHost || !rowsHost.isConnected) return;
+        rowsHost.innerHTML = accountsRowsHTML(data.users || []);
+      } catch (e) {}
     };
+    const patch = async (id, body, okMsg) => {
+      try {
+        await api('/api/accounts/' + encodeURIComponent(id), { method: 'PATCH', body });
+        toast(okMsg || '已保存', 'ok', 1800);
+      } catch (e) {
+        toast(e.message || '保存失败', 'err', 4200);
+      }
+      await refresh();
+    };
+    const newRole = pane.querySelector('#accNewRole');
+    const newExp = pane.querySelector('#accNewExpire');
+    const newExpField = pane.querySelector('#accNewExpireField');
+    const newExpHint = pane.querySelector('#accNewExpireHint');
+    const newPermEls = ['#accNewAdd', '#accNew302', '#accNewRelay'].map((s) => pane.querySelector(s));
+    const syncNewForm = (roleChanged) => {
+      const role = newRole ? newRole.value : 'member';
+      const admin = role === 'admin';
+      const guest = role === 'guest';
+      if (newExpField) newExpField.style.display = admin ? 'none' : '';
+      if (newExpHint) newExpHint.style.display = admin ? '' : 'none';
+      newPermEls.forEach((el, i) => {
+        if (!el) return;
+        if (admin) { el.checked = true; el.disabled = true; }
+        else if (guest) { el.checked = false; el.disabled = true; }
+        else {
+          el.disabled = false;
+          if (roleChanged) el.checked = i === 0; // 成员默认仅开启「添加 / 转存」
+        }
+        const box = el.closest('.ui-switch');
+        if (box) box.classList.toggle('is-disabled', el.disabled);
+      });
+    };
+    if (newRole) newRole.addEventListener('change', () => syncNewForm(true));
+    syncNewForm(false);
     const createBtn = pane.querySelector('#accCreate');
     if (createBtn) createBtn.addEventListener('click', async () => {
       const username = (pane.querySelector('#accNewUser').value || '').trim();
       const password = pane.querySelector('#accNewPw').value || '';
-      const role = pane.querySelector('#accNewRole').value;
-      const expireAt = pane.querySelector('#accNewExpire').value || '';
+      const role = newRole ? newRole.value : 'member';
+      const expireAt = newExp ? (newExp.value || '') : '';
       if (!username || !password) { toast('请填写用户名和初始密码', 'err'); return; }
-      if (!expireAt) { toast('请设置账号到期时间', 'err'); return; }
+      if (role !== 'admin' && !expireAt) { toast('请设置账号到期时间', 'err'); return; }
+      const body = {
+        username, password, role, canAdd: pane.querySelector('#accNewAdd').checked,
+        allow302: pane.querySelector('#accNew302').checked, allowRelay: pane.querySelector('#accNewRelay').checked,
+      };
+      if (role !== 'admin') body.expireAt = expireAt;
       createBtn.disabled = true;
       try {
-        await api('/api/accounts', { method: 'POST', body: { username, password, role, expireAt, canAdd: pane.querySelector('#accNewAdd').checked, allow302: pane.querySelector('#accNew302').checked, allowRelay: pane.querySelector('#accNewRelay').checked } });
+        await api('/api/accounts', { method: 'POST', body });
         toast('账号已创建：' + username, 'ok', 2400);
-        go('settings?tab=accounts');
-      } catch (e) { toast(e.message || '创建失败', 'err', 4200); createBtn.disabled = false; }
+        pane.querySelector('#accNewUser').value = '';
+        pane.querySelector('#accNewPw').value = '';
+        await refresh();
+      } catch (e) { toast(e.message || '创建失败', 'err', 4200); }
+      createBtn.disabled = false;
     });
     pane.addEventListener('change', (e) => {
       const t = e.target;
-      if (t.classList.contains('acc-role')) { patch(t.dataset.uid, { role: t.value }, '角色已更新'); return; }
+      if (t.classList.contains('acc-role')) {
+        const uid = t.dataset.uid;
+        const prev = t.dataset.role || '';
+        const next = t.value;
+        t.dataset.role = next;
+        if (prev === 'admin' && next !== 'admin') {
+          const v = prompt('该账号将不再是管理员，请设置到期时间（YYYY-MM-DD）：', accOneYearLater());
+          if (!v) { t.value = prev; t.dataset.role = prev; return; }
+          patch(uid, { role: next, expireAt: v }, '角色已更新');
+          return;
+        }
+        patch(uid, { role: next }, '角色已更新');
+        return;
+      }
       if (t.classList.contains('acc-canadd')) { patch(t.dataset.uid, { canAdd: t.checked }, '权限已更新'); return; }
       if (t.classList.contains('acc-allow302')) { patch(t.dataset.uid, { allow302: t.checked }, '权限已更新'); return; }
       if (t.classList.contains('acc-relay')) { patch(t.dataset.uid, { allowRelay: t.checked }, '权限已更新'); return; }
-      if (t.classList.contains('acc-exp')) { patch(t.dataset.uid, { expireAt: t.value }, '到期时间已更新'); return; }
+      if (t.classList.contains('acc-exp')) {
+        if (!t.value) { toast('请设置账号到期时间', 'err'); refresh(); return; }
+        patch(t.dataset.uid, { expireAt: t.value }, '到期时间已更新');
+        return;
+      }
       if (t.classList.contains('acc-playmode')) { patch(t.dataset.uid, { playMode: t.value }, '默认播放方式已更新'); }
     });
     pane.addEventListener('click', async (e) => {
@@ -3544,8 +3655,9 @@
       const dl = e.target.closest('[data-acc-del]');
       if (dl) {
         if (!confirm('确定删除账号「' + (dl.dataset.name || '') + '」？该账号会立即失效，历史数据不受影响。')) return;
-        try { await api('/api/accounts/' + encodeURIComponent(dl.dataset.accDel), { method: 'DELETE' }); toast('账号已删除', 'ok', 2200); go('settings?tab=accounts'); }
+        try { await api('/api/accounts/' + encodeURIComponent(dl.dataset.accDel), { method: 'DELETE' }); toast('账号已删除', 'ok', 2200); }
         catch (err) { toast(err.message || '删除失败', 'err', 4200); }
+        await refresh();
       }
     });
   }
@@ -3566,7 +3678,7 @@
             <div class="kv-line">NAS 转发播放：<b>${u.canRelay ? '允许' : '不允许'}</b></div>
             <div class="kv-line">默认播放方式：<b>${u.playMode === 'relay' ? 'NAS 转发' : '302 直连'}</b></div>
             <div class="kv-line">添加 / 转存资源：<b>${u.canAdd ? '是' : '否'}</b></div>
-            <div class="kv-line">账号到期时间：<b>${u.expireAt ? esc(fmtDate(u.expireAt)) : '—'}</b></div>
+            <div class="kv-line">账号到期时间：<b>${u.neverExpires ? '永不过期（管理员）' : (u.expireAt ? esc(fmtDate(u.expireAt)) : '—')}</b></div>
             <div class="kv-line" style="margin-bottom:0">后台配置与自动计划：<b>${u.isAdmin ? '是（管理员）' : '否（仅管理员可配置）'}</b></div>
           </div>
           <div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);margin-bottom:14px">
@@ -3632,12 +3744,6 @@
   function renderAuthScreen(expired = false) {
     const app = $('#app');
     const setup = !S.auth || !S.auth.configured;
-    const pad2 = (n) => String(n).padStart(2, '0');
-    const defaultExpire = (() => {
-      const d = new Date();
-      d.setFullYear(d.getFullYear() + 1);
-      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-    })();
     S.authScreen = true;
     app.innerHTML = `<div class="auth-page">
       <div class="auth-bg"></div>
@@ -3655,7 +3761,7 @@
             <button class="reveal" type="button" id="authReveal">${ICON.eye}</button></div>
           </div>
           ${setup ? `<div class="field"><label>确认密码</label><input class="input" id="authPw2" type="password" placeholder="再次输入密码" autocomplete="new-password"></div>
-          <div class="field"><label>管理员到期时间</label><input class="input" id="authExpire" type="date" value="${defaultExpire}"><div class="hint">所有账号（含管理员）都必须设置到期时间；到期后禁止登录，已有会话立即失效。</div></div>` : ''}
+          <div class="hint">首次创建的是管理员账号，永不过期；成员与访客账号由管理员在「账号与权限管理」中创建并设置到期时间。</div>` : ''}
           <div class="auth-err hidden" id="authErr"></div>
           <button class="btn primary lg" id="authSubmit" type="submit" style="width:100%;margin-top:6px">${setup ? '创建管理员并进入' : '登录'}</button>
         </form>
@@ -3682,7 +3788,7 @@
       btn.disabled = true; btn.textContent = setup ? '正在创建…' : '正在登录…';
       err.classList.add('hidden');
       try {
-        const res = await api(setup ? '/api/auth/setup' : '/api/auth/login', { method: 'POST', body: setup ? { username, password: val, expireAt: ($('#authExpire') || {}).value || '' } : { username, password: val } });
+        const res = await api(setup ? '/api/auth/setup' : '/api/auth/login', { method: 'POST', body: setup ? { username, password: val } : { username, password: val } });
         S.authScreen = false;
         S.auth = { configured: true, authenticated: true, user: res.user || null };
         await bootApp();

@@ -33,6 +33,8 @@ type isoJob struct {
 	downloaded  int64
 	total       int64
 	path        string
+	part        string
+	cancel      context.CancelFunc
 	startedAt   time.Time
 }
 
@@ -183,21 +185,8 @@ func (s *Server) probeEntry(ctx context.Context, cfg store.Config, item *store.L
 	}
 	entry := &probeEntry{at: time.Now(), itemKey: item.PickCode}
 	if media.IsISO(item.FileName) {
-		job := s.isoState(item, cfg)
-		if !job.Cached {
-			entry.mode = media.ModeTranscode
-			entry.reason = "ISO 光盘镜像：需先缓存到本地，再由 ffmpeg 读取并硬件转码"
-			return entry
-		}
-		p, err := media.ProbeURL(ctx, ffprobe, job.Path, "", 20*time.Second)
-		if err != nil {
-			entry.mode = media.ModeTranscode
-			entry.reason = "ISO 镜像探测失败，将尝试直接硬件转码：" + err.Error()
-			return entry
-		}
-		entry.probe = p
-		entry.mode, entry.reason = media.ModeTranscode, "ISO 光盘镜像：已缓存到本地，由 ffmpeg 读取并硬件转码"
-		s.storeProbe(key, entry)
+		entry.mode = media.ModeTranscode
+		entry.reason = "ISO 光盘镜像：直接按需读取镜像内主视频流并硬件转码"
 		return entry
 	}
 	if strings.TrimSpace(cfg.Pan115.Cookie) == "" {
@@ -378,17 +367,20 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 		resp["episodeCount"] = len(eps)
 	}
 	if iso {
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		entry := s.probeEntry(ctx, cfg, item, false)
-		cancel()
 		resp["mode"] = media.ModeTranscode
-		resp["reason"] = entry.reason
 		resp["fallbackMode"] = media.ModeTranscode
-		if entry.probe != nil {
-			resp["probe"] = entry.probe
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
+		title, derr := s.isoDirectPlan(ctx, cfg, item)
+		cancel()
+		if derr == nil {
+			resp["isoDirect"] = true
+			resp["isoTitle"] = title
+			resp["reason"] = "ISO 光盘镜像：服务器直接按需读取镜像内主视频流（" + title + "）并硬件转码，无需整盘缓存"
+		} else {
+			resp["isoDirect"] = false
+			resp["reason"] = "ISO 光盘镜像：" + derr.Error() + "；将回退为缓存到服务器本地后播放"
+			resp["isoState"] = s.isoState(item, cfg)
 		}
-		st := s.isoState(item, cfg)
-		resp["isoState"] = st
 	} else {
 		// 非 ISO 一律先尝试 302 原画直连：115 本身支持 302 播放，不能因为是
 		// MKV 或 HEVC/TrueHD 就提前在服务端换成 remux/transcode 偷跑 NAS 上行带宽。
@@ -548,6 +540,8 @@ func (s *Server) isoState(item *store.LibItem, cfg store.Config) isoState {
 }
 
 // startISODownload begins downloading the ISO to the cache dir (idempotent).
+// This is only the fallback path for disc images that cannot be streamed on
+// demand; cancel it with stopISODownload when the client leaves the player.
 func (s *Server) startISODownload(item *store.LibItem, cfg store.Config) {
 	path := isoFilePath(cfg, item.ID)
 	j := s.getISOJob(item.ID, path)
@@ -556,24 +550,38 @@ func (s *Server) startISODownload(item *store.LibItem, cfg store.Config) {
 		j.mu.Unlock()
 		return
 	}
+	bg, cancel := context.WithTimeout(context.Background(), 8*time.Hour)
 	j.downloading = true
 	j.done = false
 	j.err = ""
 	j.downloaded = 0
 	j.total = item.Size
 	j.startedAt = time.Now()
+	j.part = path + ".part"
+	j.cancel = cancel
 	j.mu.Unlock()
 
-	go func(it store.LibItem, c store.Config, target string) {
+	go func(it store.LibItem, c store.Config, target, part string, bg context.Context, cancel context.CancelFunc) {
+		defer cancel()
 		fail := func(err error) {
+			cancelled := bg.Err() != nil
+			if cancelled {
+				err = errors.New("已取消缓存")
+			}
 			j.mu.Lock()
 			j.downloading = false
-			j.err = err.Error()
+			j.cancel = nil
+			if cancelled {
+				j.err = ""
+				j.downloaded = 0
+			} else {
+				j.err = err.Error()
+			}
 			j.mu.Unlock()
-			log.Printf("iso cache %s failed: %v", it.ID, err)
+			if !cancelled {
+				log.Printf("iso cache %s failed: %v", it.ID, err)
+			}
 		}
-		bg, cancel := context.WithTimeout(context.Background(), 8*time.Hour)
-		defer cancel()
 		u, err := s.downURL(bg, c, &it)
 		if err != nil {
 			fail(err)
@@ -595,7 +603,6 @@ func (s *Server) startISODownload(item *store.LibItem, cfg store.Config) {
 			fail(err)
 			return
 		}
-		part := target + ".part"
 		f, err := os.Create(part)
 		if err != nil {
 			fail(err)
@@ -633,6 +640,11 @@ func (s *Server) startISODownload(item *store.LibItem, cfg store.Config) {
 			}
 		}
 		f.Close()
+		if bg.Err() != nil {
+			os.Remove(part)
+			fail(bg.Err())
+			return
+		}
 		if it.Size > 0 && written != it.Size {
 			// Size mismatch is not always fatal (CDN may compress), keep the file.
 			log.Printf("iso cache %s size mismatch: got %d want %d", it.ID, written, it.Size)
@@ -645,10 +657,29 @@ func (s *Server) startISODownload(item *store.LibItem, cfg store.Config) {
 		j.mu.Lock()
 		j.downloading = false
 		j.done = true
+		j.cancel = nil
 		j.downloaded = written
 		j.mu.Unlock()
 		log.Printf("iso cache %s ready: %s", it.ID, target)
-	}(*item, cfg, path)
+	}(*item, cfg, path, path+".part", bg, cancel)
+}
+
+// handleISOCancel stops an in-flight fallback ISO cache download and removes
+// its partial file when the client leaves the player page.
+func (s *Server) handleISOCancel(w http.ResponseWriter, r *http.Request) {
+	if idn := s.currentIdentity(r); !idn.CanRelay() {
+		writeErr(w, 403, "当前账号未开通 NAS 纯转发权限，请联系管理员在账号管理中开启")
+		return
+	}
+	id := r.PathValue("id")
+	item, cfg := s.findItem(id)
+	if item == nil {
+		writeErr(w, 404, "影视库中不存在该文件")
+		return
+	}
+	s.stopISODownload(id)
+	_ = os.Remove(isoFilePath(cfg, id) + ".part")
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // ---------- Stream ----------
@@ -722,18 +753,36 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var input string
+	// ISO 直通标记：input 是服务器本机的虚拟流地址（/iso-virtual/...），
+	// ffmpeg 边读边转码；isoLocal 表示回退到整盘缓存后的本地 .iso 文件。
+	isoDirect := false
 	if iso {
-		st := s.isoState(item, cfg)
-		if !st.Downloading {
-			st = s.isoState(item, cfg)
+		title, planErr := s.isoDirectPlan(r.Context(), cfg, item)
+		if planErr == nil {
+			sctx, scancel := context.WithCancel(r.Context())
+			st, oerr := s.openISOStream(sctx, cfg, item)
+			if oerr != nil {
+				scancel()
+				log.Printf("play stream %s: ISO direct open failed: %v", id, oerr)
+				writeErr(w, 502, "读取 ISO 内视频流失败："+oerr.Error())
+				return
+			}
+			token := s.registerISOMount(st, scancel)
+			defer s.unregisterISOMount(token)
+			input = s.isoLocalBaseURL(r) + "/iso-virtual/" + token
+			isoDirect = true
+			log.Printf("play stream %s: ISO 直通播放 %s（%d 字节，不整盘缓存）", id, title, st.total)
+		} else {
+			// 兜底：无法解析光盘结构时退回整盘缓存后播放。
+			st := s.isoState(item, cfg)
+			if !st.Cached {
+				s.startISODownload(item, cfg)
+				st = s.isoState(item, cfg)
+				writeJSON(w, http.StatusAccepted, map[string]any{"status": "caching", "iso": st, "message": "该 ISO 无法按需直通读取，正在缓存到本地后播放"})
+				return
+			}
+			input = st.Path
 		}
-		if !st.Cached {
-			s.startISODownload(item, cfg)
-			st = s.isoState(item, cfg)
-			writeJSON(w, http.StatusAccepted, map[string]any{"status": "caching", "iso": st, "message": "ISO 镜像首次播放需要缓存到本地"})
-			return
-		}
-		input = st.Path
 	} else {
 		if strings.TrimSpace(cfg.Pan115.Cookie) == "" {
 			writeErr(w, 400, "请先在系统设置中登录 115 网盘")
@@ -748,6 +797,7 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 		}
 		input = u
 	}
+	isoLocal := iso && !isoDirect
 
 	aidx := media.DefaultAudioIndex(probe)
 	if q.Get("aidx") != "" {
@@ -766,9 +816,13 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 		log.Printf("play stream %s audio track %d codec=%q has no decoder, using track %d", id, aidx, probe.Audios[aidx].CodecName, alt)
 		aidx = alt
 	}
+	streamUA := playUA
+	if isoDirect {
+		streamUA = "" // 本机虚拟地址无需附带 115 UA
+	}
 	base := media.StreamOptions{
-		Mode: mode, Input: input, Start: start, Remote: !iso, UserAgent: playUA,
-		Probe: probe, Encoder: enc, Quality: quality, ISO: iso, HwDecode: true,
+		Mode: mode, Input: input, Start: start, Remote: !iso || isoDirect, UserAgent: streamUA,
+		Probe: probe, Encoder: enc, Quality: quality, ISO: isoLocal, HwDecode: true,
 		AudioIndex: aidx,
 	}
 	if cfg.Play.HWCache != nil {
@@ -862,7 +916,8 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 				add(zsw)
 			}
 		}
-		if iso {
+		if isoLocal {
+			// 整盘缓存到本地的回退路径：按 dvdvideo / bluray 尝试读取本地镜像。
 			extra := []media.StreamOptions{}
 			for _, a := range out {
 				dd := a

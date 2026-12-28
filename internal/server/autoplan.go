@@ -28,25 +28,62 @@ type AutoPlanHistoryItem struct {
 
 // AutoPlanStatus is a runtime snapshot shown in the settings UI.
 type AutoPlanStatus struct {
-	Running     bool                  `json:"running"`
-	LastRunAt   time.Time             `json:"lastRunAt,omitempty"`
-	NextRunAt   time.Time             `json:"nextRunAt,omitempty"`
-	LastResult  string                `json:"lastResult,omitempty"`
-	Scanned     int                   `json:"scanned"`
-	Transferred int                   `json:"transferred"`
-	Skipped     int                   `json:"skipped"`
-	Failed      int                   `json:"failed"`
-	CachedSkip  int                   `json:"cachedSkip,omitempty"`
-	History     []AutoPlanHistoryItem `json:"history,omitempty"`
+	Running       bool                  `json:"running"`
+	Stage         string                `json:"stage,omitempty"` // scanning | transferring
+	Current       string                `json:"current,omitempty"`
+	ScanRules     int                   `json:"scanRules,omitempty"`
+	ScanRuleTotal int                   `json:"scanRuleTotal,omitempty"`
+	QueueLen      int                   `json:"queueLen,omitempty"`
+	Total         int                   `json:"total,omitempty"`
+	Processed     int                   `json:"processed,omitempty"`
+	LastRunAt     time.Time             `json:"lastRunAt,omitempty"`
+	NextRunAt     time.Time             `json:"nextRunAt,omitempty"`
+	LastResult    string                `json:"lastResult,omitempty"`
+	Scanned       int                   `json:"scanned"`
+	Transferred   int                   `json:"transferred"`
+	Skipped       int                   `json:"skipped"`
+	Failed        int                   `json:"failed"`
+	CachedSkip    int                   `json:"cachedSkip,omitempty"`
+	History       []AutoPlanHistoryItem `json:"history,omitempty"`
 }
 
 func (s *Server) resetAutoStatusLocked() {
+	s.autoStatus.Stage = ""
+	s.autoStatus.Current = ""
+	s.autoStatus.ScanRules = 0
+	s.autoStatus.ScanRuleTotal = 0
+	s.autoStatus.QueueLen = 0
+	s.autoStatus.Total = 0
+	s.autoStatus.Processed = 0
 	s.autoStatus.Scanned = 0
 	s.autoStatus.Transferred = 0
 	s.autoStatus.Skipped = 0
 	s.autoStatus.Failed = 0
 	s.autoStatus.CachedSkip = 0
 	s.autoStatus.History = []AutoPlanHistoryItem{}
+}
+
+// autoProgress returns the lightweight progress fields polled by the Discover
+// page progress bar.
+func (s *Server) autoProgress() map[string]any {
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	st := s.autoStatus
+	return map[string]any{
+		"running":       st.Running,
+		"stage":         st.Stage,
+		"current":       st.Current,
+		"scanRules":     st.ScanRules,
+		"scanRuleTotal": st.ScanRuleTotal,
+		"queueLen":      st.QueueLen,
+		"total":         st.Total,
+		"processed":     st.Processed,
+		"scanned":       st.Scanned,
+		"transferred":   st.Transferred,
+		"skipped":       st.Skipped,
+		"failed":        st.Failed,
+		"lastResult":    st.LastResult,
+	}
 }
 
 func (s *Server) autoStatusSnapshot() AutoPlanStatus {
@@ -530,14 +567,18 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 	}
 	s.autoStatus.Running = true
 	s.resetAutoStatusLocked()
+	s.autoStatus.Stage = "scanning"
 	ctx, cancel := context.WithCancel(parent)
 	s.autoCancel = cancel
 	cfg := s.cfg().AutoPlan
+	s.autoStatus.ScanRuleTotal = len(cfg.Rules)
 	s.autoMu.Unlock()
 
 	defer func() {
 		s.autoMu.Lock()
 		s.autoStatus.Running = false
+		s.autoStatus.Stage = ""
+		s.autoStatus.Current = ""
 		s.autoStatus.LastRunAt = time.Now()
 		scanSec := cfg.ScanIntervalSec
 		if scanSec < 30 {
@@ -581,6 +622,10 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 	q := newAutoPlanQueue(seenMemo)
 	for ri, rule := range cfg.Rules {
 		ruleNames[ri] = ruleName(rule)
+		s.autoMu.Lock()
+		s.autoStatus.ScanRules = ri
+		s.autoStatus.Current = ruleNames[ri]
+		s.autoMu.Unlock()
 		if !rule.Enabled || ctx.Err() != nil {
 			continue
 		}
@@ -605,6 +650,9 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 			for _, it := range items {
 				q.add(it, rule, ri, idx, true)
 			}
+			s.autoMu.Lock()
+			s.autoStatus.QueueLen = len(q.items)
+			s.autoMu.Unlock()
 			s.log().Info("autoplan", "发现列表已获取", map[string]any{
 				"rule": ruleNames[ri], "source": rule.Source, "mediaType": rule.MediaType,
 				"page": curPage, "totalPages": totalPages, "total": total, "items": len(items),
@@ -619,6 +667,14 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		}
 	}
 	queue := q.items
+	s.autoMu.Lock()
+	s.autoStatus.ScanRules = len(cfg.Rules)
+	s.autoStatus.Stage = "transferring"
+	s.autoStatus.Current = ""
+	s.autoStatus.QueueLen = len(queue)
+	s.autoStatus.Total = len(queue)
+	s.autoStatus.Processed = 0
+	s.autoMu.Unlock()
 	if q.skippedExisting > 0 {
 		s.log().Info("autoplan", "扫描阶段跳过影视库已有影片", map[string]any{"count": q.skippedExisting})
 	}
@@ -635,7 +691,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 	//    不会失败后立刻访问下一部。
 	ruleLookups := make([]int, len(cfg.Rules))
 	acted := 0
-	for _, cand := range queue {
+	for qi, cand := range queue {
 		if ctx.Err() != nil || acted >= maxPerRun {
 			break
 		}
@@ -643,6 +699,10 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		ri := cand.ruleIndex
 		rn := ruleNames[ri]
 		it := cand.item
+		s.autoMu.Lock()
+		s.autoStatus.Processed = qi + 1
+		s.autoStatus.Current = it.Title
+		s.autoMu.Unlock()
 		maxItems := rule.MaxItems
 		if maxItems < 1 {
 			maxItems = 5
@@ -771,6 +831,12 @@ func (s *Server) handleAutoPlanGet(w http.ResponseWriter, r *http.Request) {
 		"status":    s.autoStatusSnapshot(),
 		"seenCount": len(s.st.AutoPlanSeenMap()),
 	})
+}
+
+// handleAutoPlanProgress serves the lightweight progress snapshot polled by
+// the Discover page progress bar.
+func (s *Server) handleAutoPlanProgress(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.autoProgress())
 }
 
 // handleAutoPlanClearSeen clears the persisted skip/failure memory so all

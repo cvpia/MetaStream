@@ -33,6 +33,10 @@ type Server struct {
 	hwMu          sync.Mutex
 	isoMu         sync.Mutex
 	isos          map[string]*isoJob
+	isoPlanMu     sync.Mutex
+	isoPlans      map[string]*isoPlanCache
+	isoMountMu    sync.Mutex
+	isoMounts     map[string]*isoMount
 	hwRunning     bool
 
 	metaMu      sync.Mutex
@@ -89,6 +93,8 @@ func New(st *store.Store) *Server {
 		probing:         map[string]chan struct{}{},
 		downs:           map[string]map[string]*downEntry{},
 		isos:            map[string]*isoJob{},
+		isoPlans:        map[string]*isoPlanCache{},
+		isoMounts:       map[string]*isoMount{},
 		finds:           map[string]*findCacheEntry{},
 		resMeta:         map[int]*resCacheMeta{},
 		accessFlight:    map[int]*resFlight{},
@@ -113,6 +119,7 @@ func New(st *store.Store) *Server {
 	}
 	go s.offlineReconcilerLoop()
 	go s.autoPlanLoop()
+	go s.isoCacheLoop()
 	return s
 }
 
@@ -157,6 +164,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/about", s.handleAbout)
 	s.mux.HandleFunc("GET /api/transfers", s.handleTransfersList)
 	s.mux.HandleFunc("GET /api/autoplan", s.handleAutoPlanGet)
+	s.mux.HandleFunc("GET /api/autoplan/progress", s.handleAutoPlanProgress)
 	s.mux.HandleFunc("POST /api/autoplan", s.handleAutoPlanSave)
 	s.mux.HandleFunc("POST /api/autoplan/rules", s.handleAutoPlanAddRule)
 	s.mux.HandleFunc("POST /api/autoplan/run", s.handleAutoPlanRun)
@@ -211,6 +219,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/play/{id}/proxy", s.handlePlayProxy)
 	s.mux.HandleFunc("GET /api/play/{id}/stream", s.handlePlayStream)
 	s.mux.HandleFunc("GET /api/play/{id}/frame", s.handlePlayFrame)
+	s.mux.HandleFunc("POST /api/play/{id}/iso/cancel", s.handleISOCancel)
+	// ffmpeg 读取 ISO 内主视频流的本机虚拟地址（一次性 token，不走登录态）
+	s.mux.HandleFunc("GET /iso-virtual/{token}", s.handleISOVirtual)
+	s.mux.HandleFunc("HEAD /iso-virtual/{token}", s.handleISOVirtual)
 
 	// Static SPA
 	sub, err := fs.Sub(web.Files, ".")

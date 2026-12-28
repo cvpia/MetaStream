@@ -11,23 +11,24 @@ import (
 // accountView is the admin-facing representation of an account (raw
 // permission flags, no password material).
 type accountView struct {
-	ID          string    `json:"id"`
-	Username    string    `json:"username"`
-	Role        string    `json:"role"`
-	CanAdd      bool      `json:"canAdd"`
-	Allow302    bool      `json:"allow302"`
-	AllowRelay  bool      `json:"allowRelay"`
-	PlayMode    string    `json:"playMode"`
-	ExpireAt    time.Time `json:"expireAt"`
-	Expired     bool      `json:"expired"`
-	Disabled    bool      `json:"disabled"`
-	IsSelf      bool      `json:"isSelf"`
-	CreatedAt   time.Time `json:"createdAt"`
-	LastLoginAt time.Time `json:"lastLoginAt,omitempty"`
+	ID           string    `json:"id"`
+	Username     string    `json:"username"`
+	Role         string    `json:"role"`
+	CanAdd       bool      `json:"canAdd"`
+	Allow302     bool      `json:"allow302"`
+	AllowRelay   bool      `json:"allowRelay"`
+	PlayMode     string    `json:"playMode"`
+	ExpireAt     time.Time `json:"expireAt"`
+	NeverExpires bool      `json:"neverExpires"`
+	Expired      bool      `json:"expired"`
+	Disabled     bool      `json:"disabled"`
+	IsSelf       bool      `json:"isSelf"`
+	CreatedAt    time.Time `json:"createdAt"`
+	LastLoginAt  time.Time `json:"lastLoginAt,omitempty"`
 }
 
 func accountViewOf(u *store.User, selfID string) accountView {
-	return accountView{
+	v := accountView{
 		ID:          u.ID,
 		Username:    u.Username,
 		Role:        u.Role,
@@ -42,6 +43,13 @@ func accountViewOf(u *store.User, selfID string) accountView {
 		CreatedAt:   u.CreatedAt,
 		LastLoginAt: u.LastLoginAt,
 	}
+	if u.Role == store.RoleAdmin {
+		// 管理员账号永不过期：忽略历史数据里残留的到期时间。
+		v.NeverExpires = true
+		v.ExpireAt = time.Time{}
+		v.Expired = false
+	}
+	return v
 }
 
 func normalizeRole(role string) (string, bool) {
@@ -117,6 +125,14 @@ func applyRolePerms(u *store.User, canAdd, allowRelay, allow302 bool) {
 	}
 }
 
+// expireLogValue renders the expiry for audit logs; admins never expire.
+func expireLogValue(u *store.User) string {
+	if u == nil || u.Role == store.RoleAdmin || u.ExpireAt.IsZero() {
+		return "never"
+	}
+	return u.ExpireAt.Format(time.RFC3339)
+}
+
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) *authIdentity {
 	id := s.currentIdentity(r)
 	if !id.IsAdmin() {
@@ -127,11 +143,12 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) *authIdent
 }
 
 func adminActive(u *store.User, now time.Time) bool {
-	return u != nil && u.Role == store.RoleAdmin && !u.Disabled && !u.Expired(now)
+	// 管理员账号永不过期，只要未被停用即为有效管理员。
+	return u != nil && u.Role == store.RoleAdmin && !u.Disabled
 }
 
 // adminRemainsAfter reports whether, after replacing old with updated, at least
-// one enabled and unexpired admin account still exists.
+// one enabled admin account still exists.
 func (s *Server) adminRemainsAfter(old, updated *store.User) bool {
 	now := time.Now()
 	n, err := s.st.CountActiveAdmins(now)
@@ -215,14 +232,19 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "角色只能是 admin / member / guest")
 		return
 	}
-	expireAt, emsg := parseAccountExpiry(in.ExpireAt)
-	if emsg != "" {
-		writeErr(w, 400, emsg)
-		return
-	}
-	if expireAt.IsZero() {
-		writeErr(w, 400, "请设置账号到期时间")
-		return
+	var expireAt time.Time
+	var emsg string
+	if role != store.RoleAdmin {
+		// 管理员账号永不过期，无需设置到期时间；成员/访客必须设置。
+		expireAt, emsg = parseAccountExpiry(in.ExpireAt)
+		if emsg != "" {
+			writeErr(w, 400, emsg)
+			return
+		}
+		if expireAt.IsZero() {
+			writeErr(w, 400, "请设置账号到期时间")
+			return
+		}
 	}
 	if exist, err := s.st.GetUserByName(name); err == nil && exist != nil {
 		writeErr(w, 409, "用户名已存在")
@@ -248,7 +270,7 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 	fields := map[string]any{
 		"username": u.Username, "role": u.Role, "canAdd": u.CanAdd,
 		"allow302": u.Allow302, "allowRelay": u.AllowRelay,
-		"expireAt": u.ExpireAt.Format(time.RFC3339), "requestId": requestIDFrom(r),
+		"expireAt": expireLogValue(u), "requestId": requestIDFrom(r),
 	}
 	if idn.User != nil {
 		fields["operator"] = idn.User.Username
@@ -322,16 +344,28 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		u.Disabled = *in.Disabled
 	}
 	if in.ExpireAt != nil {
-		expireAt, emsg := parseAccountExpiry(*in.ExpireAt)
-		if emsg != "" {
-			writeErr(w, 400, emsg)
-			return
+		if u.Role == store.RoleAdmin {
+			// 管理员永不过期，忽略传入的到期时间。
+			u.ExpireAt = time.Time{}
+		} else {
+			expireAt, emsg := parseAccountExpiry(*in.ExpireAt)
+			if emsg != "" {
+				writeErr(w, 400, emsg)
+				return
+			}
+			if expireAt.IsZero() {
+				writeErr(w, 400, "请设置账号到期时间")
+				return
+			}
+			u.ExpireAt = expireAt
 		}
-		if expireAt.IsZero() {
-			writeErr(w, 400, "请设置账号到期时间")
-			return
-		}
-		u.ExpireAt = expireAt
+	}
+	if u.Role == store.RoleAdmin {
+		u.ExpireAt = time.Time{}
+	} else if u.ExpireAt.IsZero() {
+		// 由管理员降级为成员/访客时必须补设到期时间。
+		writeErr(w, 400, "请设置账号到期时间")
+		return
 	}
 	if in.Password != nil && *in.Password != "" {
 		if msg := validatePassword(*in.Password); msg != "" {
@@ -365,7 +399,7 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	applyRolePerms(u, canAdd, allowRelay, allow302)
 	if !s.adminRemainsAfter(&orig, u) {
-		writeErr(w, 400, "至少需要保留一个启用且未过期的管理员账号")
+		writeErr(w, 400, "至少需要保留一个启用状态的管理员账号")
 		return
 	}
 	if err := s.st.UpdateUser(u); err != nil {
@@ -375,7 +409,7 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 	fields := map[string]any{
 		"username": u.Username, "role": u.Role, "canAdd": u.CanAdd,
 		"allow302": u.Allow302, "allowRelay": u.AllowRelay, "disabled": u.Disabled,
-		"expireAt": u.ExpireAt.Format(time.RFC3339), "requestId": requestIDFrom(r),
+		"expireAt": expireLogValue(u), "requestId": requestIDFrom(r),
 	}
 	if in.Password != nil && *in.Password != "" {
 		fields["passwordReset"] = true
@@ -407,7 +441,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.isLastActiveAdmin(u) {
-		writeErr(w, 400, "至少需要保留一个启用且未过期的管理员账号")
+		writeErr(w, 400, "至少需要保留一个启用状态的管理员账号")
 		return
 	}
 	if err := s.st.DeleteUser(u.ID); err != nil {

@@ -806,6 +806,7 @@
     }
 
     function startISOFlow() {
+      // 回退流程：ISO 无法按需直通读取时，等待服务器缓存完成后起播。
       const st0 = info.isoState || {};
       emit('iso', st0);
       fetch(info.streamUrl + '?t=0', { signal: sig }).catch(() => {});
@@ -817,7 +818,7 @@
           const j = await api('/api/play/' + encodeURIComponent(id) + '/info');
           if (destroyed) return;
           if (j.isoState) emit('iso', j.isoState);
-          if (j.isoState && j.isoState.cached) {
+          if (j.isoDirect === true || (j.isoState && j.isoState.cached)) {
             clearInterval(isoPoll); isoPoll = null;
             info = j;
             setDuration(j.duration);
@@ -831,7 +832,7 @@
 
     function begin() {
       if (!info) return;
-      if (info.iso && info.isoState && !info.isoState.cached) { startISOFlow(); return; }
+      if (info.iso && info.isoDirect !== true) { startISOFlow(); return; }
       let start = 0;
       const dur = duration();
       if (info.position > 20 && (!dur || info.position < dur - 30)) start = info.position;
@@ -851,6 +852,14 @@
       if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
       if (subCtl) { try { subCtl.destroy(); } catch (e) {} subCtl = null; }
       ac.abort();
+      // 离开播放页：立即停止服务器端可能还在进行的 ISO 回退缓存
+      if (info && info.iso && info.isoDirect !== true) {
+        try {
+          fetch('/api/play/' + encodeURIComponent(id) + '/iso/cancel', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', keepalive: true,
+          }).catch(() => {});
+        } catch (e) {}
+      }
       try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) {}
     }
 

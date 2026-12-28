@@ -15,8 +15,9 @@ const (
 	RoleGuest  = "guest"
 )
 
-// DefaultAccountTTL is applied to accounts created without an explicit expiry
-// (e.g. legacy migrations / tests). Every account must expire eventually.
+// DefaultAccountTTL is applied to non-admin accounts created without an
+// explicit expiry (e.g. legacy migrations / tests). Admin accounts never
+// expire and do not use this value.
 const DefaultAccountTTL = 365 * 24 * time.Hour
 
 // User is a MetaStream account stored in SQLite.
@@ -37,9 +38,11 @@ type User struct {
 	LastLoginAt  time.Time `json:"lastLoginAt,omitempty"`
 }
 
-// Expired reports whether the account has passed its expiry time.
+// Expired reports whether the account has passed its expiry time. Admin
+// accounts never expire; an empty expiry on other roles also means no expiry
+// (legacy data, guarded at the API layer).
 func (u *User) Expired(now time.Time) bool {
-	if u == nil || u.ExpireAt.IsZero() {
+	if u == nil || u.Role == RoleAdmin || u.ExpireAt.IsZero() {
 		return false
 	}
 	return !now.Before(u.ExpireAt)
@@ -125,21 +128,21 @@ func (s *Store) GetUserByName(name string) (*User, error) {
 	return u, err
 }
 
-// GetAdminUser returns the earliest enabled, unexpired admin, used for legacy
-// session cookies that predate the multi-account system.
+// GetAdminUser returns the earliest enabled admin, used for legacy session
+// cookies that predate the multi-account system. Admins never expire.
 func (s *Store) GetAdminUser() (*User, error) {
-	now := time.Now().UnixNano()
-	u, err := scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE role = 'admin' AND disabled = 0 AND (expire_at = 0 OR expire_at > ?) ORDER BY created_at ASC, rowid ASC LIMIT 1`, now))
+	u, err := scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE role = 'admin' AND disabled = 0 ORDER BY created_at ASC, rowid ASC LIMIT 1`))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	return u, err
 }
 
-// CountActiveAdmins counts enabled, unexpired admin accounts at now.
+// CountActiveAdmins counts enabled admin accounts. Admins never expire.
 func (s *Store) CountActiveAdmins(now time.Time) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND (expire_at = 0 OR expire_at > ?)`, now.UnixNano()).Scan(&n)
+	_ = now // kept for call-site compatibility
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0`).Scan(&n)
 	return n, err
 }
 
@@ -161,15 +164,17 @@ func (s *Store) CreateUser(u *User) error {
 	if u.CreatedAt.IsZero() {
 		u.CreatedAt = now
 	}
-	if u.ExpireAt.IsZero() {
-		// Every account must carry an expiry time.
+	if u.Role == RoleAdmin {
+		u.ExpireAt = time.Time{}
+	} else if u.ExpireAt.IsZero() {
+		// Non-admin accounts must carry an expiry time; admins never expire.
 		u.ExpireAt = now.Add(DefaultAccountTTL)
 	}
 	var last, expire int64
 	if !u.LastLoginAt.IsZero() {
 		last = u.LastLoginAt.UnixNano()
 	}
-	if !u.ExpireAt.IsZero() {
+	if !u.ExpireAt.IsZero() && u.Role != RoleAdmin {
 		expire = u.ExpireAt.UnixNano()
 	}
 	_, err := s.db.Exec(`INSERT INTO users(id, username, password_hash, salt, role, can_add, allow302, allow_relay, play_mode, expire_at, disabled, token_version, created_at, last_login_at)
@@ -180,12 +185,16 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 
 // UpdateUser persists all mutable fields of an account.
 func (s *Store) UpdateUser(u *User) error {
-	var last, expire int64
+	var last int64
 	if !u.LastLoginAt.IsZero() {
 		last = u.LastLoginAt.UnixNano()
 	}
-	if !u.ExpireAt.IsZero() {
+	expire := int64(0)
+	if !u.ExpireAt.IsZero() && u.Role != RoleAdmin {
 		expire = u.ExpireAt.UnixNano()
+	}
+	if u.Role == RoleAdmin {
+		u.ExpireAt = time.Time{}
 	}
 	if u.PlayMode != "relay" {
 		u.PlayMode = "302"
