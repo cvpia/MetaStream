@@ -74,7 +74,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
 }
 
 @MainActor
-final class PlayerController: NSObject, ObservableObject {
+final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     let id: String
     let prefs = PlayerPrefs(device: "mobile")
     let meta = MetaAPI()
@@ -633,6 +633,11 @@ final class PlayerController: NSObject, ObservableObject {
         watchdogTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard let self, !Task.isCancelled, !self.destroyed, srcGen == self.sourceGen else { return }
+            if self.player.isPlaying || self.player.state.rawValue == 5 {
+                self.hasRendered = true
+                self.setBuffer(false, "", "", false)
+                return
+            }
             if !self.hasRendered {
                 self.lastErrorHandledGen = self.mediaGeneration
                 self.onPlaybackError(reason: "timeout")
@@ -1042,6 +1047,15 @@ final class PlayerController: NSObject, ObservableObject {
 
     private func tick() {
         if destroyed { return }
+        // Fallback based on live player state, independent of delegate delivery:
+        // once Playing, dismiss startup/buffer overlay and disarm startup watchdog.
+        if player.state.rawValue == 5 || player.isPlaying {
+            if !hasRendered { hasRendered = true }
+            clearWatchdog()
+            if showBuffer && !fatal && !isoWaiting {
+                setBuffer(false, "", "", false)
+            }
+        }
         // Once clock starts advancing, initial resume offset is consumed.
         if player.state.rawValue == 5, let t = player.time.value?.int64Value, t > 1000 {
             pendingResume = 0
@@ -1153,8 +1167,8 @@ final class PlayerController: NSObject, ObservableObject {
     }
 }
 
-extension PlayerController: VLCMediaPlayerDelegate {
-    nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
+extension PlayerController {
+    @objc nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
         Task { @MainActor [weak self] in
             guard let self, !self.destroyed else { return }
             switch self.player.state.rawValue {
@@ -1202,7 +1216,7 @@ extension PlayerController: VLCMediaPlayerDelegate {
         }
     }
 
-    nonisolated func mediaPlayerTimeChanged(_ aNotification: Notification) {
+    @objc nonisolated func mediaPlayerTimeChanged(_ aNotification: Notification) {
         // 0.5s timer already handles position/subtitles smoothly.
     }
 

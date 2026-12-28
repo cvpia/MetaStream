@@ -130,6 +130,12 @@ struct PlayerScreen: View {
             controller.loadAndBegin()
             scheduleHideControls()
         }
+        .onChange(of: controller.showBuffer) { isBuffering in
+            if isBuffering && !controlsVisible {
+                withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
+            }
+            if isBuffering { hideControlsTask?.cancel() }
+        }
         .onDisappear {
             hideControlsTask?.cancel()
             controller.destroy()
@@ -303,7 +309,7 @@ struct PlayerScreen: View {
             .padding(22).background(Color.black.opacity(0.62)).clipShape(RoundedRectangle(cornerRadius: 16))
             .padding(32)
         }
-        .allowsHitTesting(controller.bufferBlocking)
+        .allowsHitTesting(false)
     }
 
     private var fatalOverlay: some View {
@@ -713,7 +719,7 @@ struct PlayerScreen: View {
         hideControlsTask?.cancel()
         hideControlsTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 4_200_000_000)
-            if !Task.isCancelled && !controller.fatal && controller.nextEpisodePrompt == nil {
+            if !Task.isCancelled && !controller.fatal && controller.nextEpisodePrompt == nil && !controller.showBuffer {
                 withAnimation(.easeInOut(duration: 0.25)) { controlsVisible = false }
             }
         }
