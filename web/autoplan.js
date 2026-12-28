@@ -115,7 +115,7 @@
     const pairs = (rows) => (rows || []).map((x) => Array.isArray(x) ? x : [x.key, x.label]);
     const opts = (rows, val) => pairs(rows).map(([k, l]) => `<option value="${esc(k)}"${String(k) === String(val ?? '') ? ' selected' : ''}>${esc(l)}</option>`).join('');
     const sel = (id, label, rows, val) => `<div style="display:flex;flex-direction:column;gap:4px"><label style="color:var(--muted);font-size:11.5px">${label}</label><select class="select" id="${id}">${opts(rows, val)}</select></div>`;
-    const num = (id, label, val, min, max) => `<div style="display:flex;flex-direction:column;gap:4px"><label style="color:var(--muted);font-size:11.5px">${label}</label><input class="input" id="${id}" type="number" min="${min}" max="${max}" value="${esc(val)}"></div>`;
+    const num = (id, label, val, min, max) => `<div style="display:flex;flex-direction:column;gap:4px"><label style="color:var(--muted);font-size:11.5px">${label}</label><input class="input" id="${id}" type="number" min="${min}"${max ? ` max="${max}"` : ''} value="${esc(val)}"></div>`;
 
     const RES = [['any', '不限分辨率'], ['2160p', '4K / 2160P'], ['1080p', '1080P'], ['720p', '720P']];
     const FMT = [['any', '不限格式'], ['mkv', 'MKV'], ['mp4', 'MP4'], ['iso', 'ISO 原盘镜像'], ['ts', 'TS']];
@@ -127,13 +127,12 @@
       $('#apBasic').innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
         ${num('apInterval', '资源转存间隔（秒）', c.intervalSec, 1, 3600)}
         ${num('apScanInterval', '扫描间隔（秒）', c.scanIntervalSec, 30, 86400)}
-        ${num('apMaxPerRun', '每轮最多转存', c.maxPerRun, 1, 50)}
+        ${num('apMaxPerRun', '每轮最多转存（不设上限）', c.maxPerRun, 1, '')}
       </div>
       <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">
-        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apOnlyMissing" ${c.onlyMissing ? 'checked' : ''}> 跳过影视库已有影片</label>
         <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apDryRun" ${c.dryRun ? 'checked' : ''}> 试运行（不取链接、不转存）</label>
       </div>
-      <div style="color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.7">间隔作用于相邻两次聚影资源访问之间：扫描时先取回豆瓣与 TMDB 的发现列表并去重合并，影视库已有、已转存、刚跳过（7 天内）或失败冷却中（1 小时后逐步增加到 72 小时）的影片会在扫描阶段直接过滤，不进入候选队列、不占每规则扫描上限和每轮转存上限、也不会访问聚影；其余影片按列表顺序逐部访问聚影（每部 1 次 search + 1 次 resources，不取 Access）。查找、取链接或转存任一步失败后都会从失败时刻起重新等满间隔再处理下一部。Access 只在实际转存 / 云下载时按单条触发；试运行同样只查找、不取 Access，也不写入跳过缓存。</div>`;
+      <div style="color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.7">间隔作用于相邻两次聚影资源访问之间。每条规则会持续翻页（仅访问豆瓣 / TMDB 发现列表，不访问聚影）直到最后一页或空页；影视库已有、已转存、刚跳过（7 天内）或失败冷却中的影片在扫描阶段直接过滤，不进入候选队列、不占每规则扫描上限和每轮转存上限、也不会访问聚影，且不会写入执行记录。只有影视库里没有的影片才会按列表顺序逐部访问聚影（每部 1 次 search + 1 次 resources，不取 Access）。每轮最多转存只限制实际转存数量（不设上限），试运行不取 Access、不写入跳过缓存。</div>`;
     }
 
     function renderPriority(p) {
@@ -284,7 +283,7 @@
         cell('上次执行', fmtTime(st.lastRunAt)),
         cell('下次扫描', st.nextRunAt ? fmtTime(st.nextRunAt) : '随启用生效'),
         cell('本轮结果', st.lastResult || '尚未执行'),
-        cell('本轮计数', `扫描 ${st.scanned || 0} · 转存 ${st.transferred || 0} · 跳过 ${st.skipped || 0}${st.cachedSkip ? `（缓存 ${st.cachedSkip}）` : ''} · 失败 ${st.failed || 0}`),
+        cell('本轮计数', `扫描 ${st.scanned || 0} · 转存 ${st.transferred || 0} · 跳过 ${st.skipped || 0} · 失败 ${st.failed || 0}`),
         cell('跳过缓存', (seenCount != null ? seenCount : 0) + ' 条'),
       ].join('');
       const hist = st.history || [];
@@ -347,7 +346,7 @@
         intervalSec: Number($('#apInterval').value) || 60,
         scanIntervalSec: Number($('#apScanInterval').value) || 600,
         maxPerRun: Number($('#apMaxPerRun').value) || 3,
-        onlyMissing: $('#apOnlyMissing').checked,
+        onlyMissing: true,
         dryRun: $('#apDryRun').checked,
       };
       try { await api('/api/autoplan', { method: 'POST', body }); toast && toast('节奏设置已保存', 'ok'); await load(true); }

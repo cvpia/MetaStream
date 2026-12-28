@@ -36,6 +36,14 @@ type libMeta struct {
 }
 
 func metaNeeded(it store.LibItem) bool {
+	// Missing artwork is always worth another lookup: an item can have full
+	// year/genre/category metadata yet no poster (e.g. transferred before the
+	// artwork lookup succeeded). Retry at most once per day instead of waiting
+	// for the 7-day metadata cooldown, and never skip just because other fields
+	// are complete.
+	if it.Poster == "" || it.Backdrop == "" {
+		return it.MetaAt.IsZero() || time.Since(it.MetaAt) >= 24*time.Hour
+	}
 	if it.Year > 0 && len(it.Genres) > 0 && it.Category != "" && it.OriginalLanguage != "" {
 		return false
 	}
@@ -243,13 +251,20 @@ func (s *Server) ensureLibraryMeta() {
 					}
 				})
 				// Remember the failed attempt (~1 day) so we don't hammer the
-				// metadata sources on every library load.
+				// metadata sources on every library load. Items missing artwork
+				// retry after 24h; others fall back to the 7-day cooldown.
 				retryAt := now.Add(-6 * 24 * time.Hour)
 				_ = s.st.Update(func(d *store.Data) {
 					for i := range d.Library {
 						x := &d.Library[i]
-						if strings.EqualFold(strings.TrimSpace(x.Title), title) && x.MediaType == it.MediaType && x.MetaAt.IsZero() {
-							x.MetaAt = retryAt
+						if strings.EqualFold(strings.TrimSpace(x.Title), title) && x.MediaType == it.MediaType {
+							if x.Poster == "" || x.Backdrop == "" {
+								if x.MetaAt.IsZero() || time.Since(x.MetaAt) >= 24*time.Hour {
+									x.MetaAt = now
+								}
+							} else if x.MetaAt.IsZero() {
+								x.MetaAt = retryAt
+							}
 						}
 					}
 				})

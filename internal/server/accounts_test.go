@@ -23,14 +23,14 @@ func newAuthStore(t *testing.T) *store.Store {
 	return st
 }
 
-func newTestUser(name, role string, canAdd, relay bool, mode string) *store.User {
+func newTestUser(name, role string, canAdd, allow302, relay bool, mode string) *store.User {
 	salt := store.RandomHex(16)
 	u := &store.User{
 		ID: store.RandomHex(8), Username: name, Salt: salt,
 		PasswordHash: hashPasswordStrong("pass1234", salt),
 		Role: role, PlayMode: mode, TokenVersion: 1, CreatedAt: time.Now(),
 	}
-	applyRolePerms(u, canAdd, relay)
+	applyRolePerms(u, canAdd, relay, allow302)
 	return u
 }
 
@@ -149,7 +149,7 @@ func TestSessionCookieRevokedByTokenVersion(t *testing.T) {
 	st := newAuthStore(t)
 	_ = st.Update(func(d *store.Data) { d.Config.Auth.Secret = "test-secret-32" })
 	s := New(st)
-	u := newTestUser("alice", store.RoleMember, true, false, "302")
+	u := newTestUser("alice", store.RoleMember, true, true, false, "302")
 	if err := st.CreateUser(u); err != nil {
 		t.Fatal(err)
 	}
@@ -169,60 +169,70 @@ func TestSessionCookieRevokedByTokenVersion(t *testing.T) {
 }
 
 func TestAuthorizeAPIMatrix(t *testing.T) {
-	admin := &authIdentity{User: &store.User{Role: store.RoleAdmin, CanAdd: true, AllowRelay: true}}
-	memberPlain := &authIdentity{User: &store.User{Role: store.RoleMember}}
-	memberAdd := &authIdentity{User: &store.User{Role: store.RoleMember, CanAdd: true}}
+	admin := &authIdentity{User: &store.User{Role: store.RoleAdmin, CanAdd: true, Allow302: true, AllowRelay: true}}
+	memberBrowse := &authIdentity{User: &store.User{Role: store.RoleMember}}
+	memberDirect := &authIdentity{User: &store.User{Role: store.RoleMember, Allow302: true}}
+	memberAdd := &authIdentity{User: &store.User{Role: store.RoleMember, CanAdd: true, Allow302: true}}
 	memberRelay := &authIdentity{User: &store.User{Role: store.RoleMember, AllowRelay: true, PlayMode: "relay"}}
 	guest := &authIdentity{User: &store.User{Role: store.RoleGuest}}
 
 	type tc struct {
-		method string
-		path   string
+		method  string
+		path    string
 		allowed []*authIdentity
 		denied  []*authIdentity
 	}
-	cases := []tc{
-		{http.MethodGet, "/api/bootstrap", []*authIdentity{admin, memberPlain, guest}, nil},
-		{http.MethodGet, "/api/library", []*authIdentity{admin, memberPlain, guest}, nil},
-		{http.MethodGet, "/api/library/abc/versions", []*authIdentity{admin, memberPlain, guest}, nil},
-		{http.MethodGet, "/api/discover", []*authIdentity{admin, memberPlain, guest}, nil},
-		{http.MethodPost, "/api/auth/password", []*authIdentity{admin, memberPlain, guest}, nil},
-		{http.MethodPost, "/api/auth/prefs", []*authIdentity{admin, memberPlain, guest}, nil},
-		{http.MethodGet, "/api/accounts", []*authIdentity{admin}, []*authIdentity{memberPlain, memberRelay, guest}},
-		{http.MethodPost, "/api/accounts", []*authIdentity{admin}, []*authIdentity{memberPlain, guest}},
-		{http.MethodGet, "/api/settings", []*authIdentity{admin}, []*authIdentity{memberPlain, guest}},
-		{http.MethodPost, "/api/settings/tmdb", []*authIdentity{admin}, []*authIdentity{memberPlain, guest}},
-		{http.MethodGet, "/api/play/abc/info", []*authIdentity{admin, memberPlain, memberRelay}, []*authIdentity{guest}},
-		{http.MethodGet, "/api/play/abc/direct", []*authIdentity{admin, memberPlain}, []*authIdentity{guest}},
-		{http.MethodGet, "/api/play/abc/proxy", []*authIdentity{admin, memberRelay}, []*authIdentity{memberPlain, memberAdd, guest}},
-		{http.MethodGet, "/api/play/abc/stream", []*authIdentity{admin, memberRelay}, []*authIdentity{memberPlain, guest}},
-		{http.MethodGet, "/api/play/abc/subtitles/search", []*authIdentity{admin, memberPlain}, []*authIdentity{guest}},
-		{http.MethodPost, "/api/subtitles/download", []*authIdentity{admin, memberPlain}, []*authIdentity{guest}},
-		{http.MethodPost, "/api/library/abc/progress", []*authIdentity{admin, memberPlain}, []*authIdentity{guest}},
-		{http.MethodPost, "/api/resources/find", []*authIdentity{admin, memberAdd}, []*authIdentity{memberPlain, memberRelay, guest}},
-		{http.MethodPost, "/api/resources/link", []*authIdentity{admin, memberAdd}, []*authIdentity{memberPlain, guest}},
-		{http.MethodPost, "/api/transfer", []*authIdentity{admin, memberAdd}, []*authIdentity{memberPlain, guest}},
-		{http.MethodPost, "/api/offline/push", []*authIdentity{admin, memberAdd}, []*authIdentity{memberPlain, guest}},
-		{http.MethodPost, "/api/library/delete", []*authIdentity{admin}, []*authIdentity{memberPlain, memberAdd, memberRelay, guest}},
-		{http.MethodPost, "/api/autoplan/save", []*authIdentity{admin}, []*authIdentity{memberPlain, guest}},
-	}
-	ids := []*authIdentity{admin, memberPlain, memberAdd, memberRelay, guest}
-	names := map[*authIdentity]string{admin: "admin", memberPlain: "member", memberAdd: "member+add", memberRelay: "member+relay", guest: "guest"}
-	// member+add / member+relay are supersets of plain members: always allowed
-	// wherever a plain member is allowed.
-	for i := range cases {
-		plainAllowed := false
-		for _, a := range cases[i].allowed {
-			if a == memberPlain {
-				plainAllowed = true
+	all := []*authIdentity{admin, memberBrowse, memberDirect, memberAdd, memberRelay, guest}
+	except := func(allow ...*authIdentity) ([]*authIdentity, []*authIdentity) {
+		ok := map[*authIdentity]bool{}
+		for _, a := range allow {
+			ok[a] = true
+		}
+		var yes, no []*authIdentity
+		for _, a := range all {
+			if ok[a] {
+				yes = append(yes, a)
+			} else {
+				no = append(no, a)
 			}
 		}
-		if plainAllowed {
-			cases[i].allowed = append(cases[i].allowed, memberAdd, memberRelay)
-		}
+		return yes, no
 	}
+	browseOk, browseNo := except(admin, memberBrowse, memberDirect, memberAdd, memberRelay, guest)
+	pwOk, pwNo := browseOk, browseNo
+	directOk, directNo := except(admin, memberDirect, memberAdd)
+	relayOk, relayNo := except(admin, memberRelay)
+	playOk, playNo := except(admin, memberDirect, memberAdd, memberRelay)
+	addOk, addNo := except(admin, memberAdd)
+	adminOk, adminNo := except(admin)
+	cases := []tc{
+		{http.MethodGet, "/api/bootstrap", browseOk, browseNo},
+		{http.MethodGet, "/api/library", browseOk, browseNo},
+		{http.MethodGet, "/api/library/abc/versions", browseOk, browseNo},
+		{http.MethodGet, "/api/discover", browseOk, browseNo},
+		{http.MethodPost, "/api/auth/password", pwOk, pwNo},
+		{http.MethodPost, "/api/auth/prefs", adminOk, adminNo},
+		{http.MethodGet, "/api/accounts", adminOk, adminNo},
+		{http.MethodPost, "/api/accounts", adminOk, adminNo},
+		{http.MethodGet, "/api/settings", adminOk, adminNo},
+		{http.MethodPost, "/api/settings/tmdb", adminOk, adminNo},
+		{http.MethodGet, "/api/play/abc/info", playOk, playNo},
+		{http.MethodGet, "/api/play/abc/direct", directOk, directNo},
+		{http.MethodGet, "/api/play/abc/proxy", relayOk, relayNo},
+		{http.MethodGet, "/api/play/abc/stream", relayOk, relayNo},
+		{http.MethodGet, "/api/play/abc/subtitles/search", playOk, playNo},
+		{http.MethodPost, "/api/subtitles/download", playOk, playNo},
+		{http.MethodPost, "/api/library/abc/progress", playOk, playNo},
+		{http.MethodPost, "/api/resources/find", addOk, addNo},
+		{http.MethodPost, "/api/resources/link", addOk, addNo},
+		{http.MethodPost, "/api/transfer", addOk, addNo},
+		{http.MethodPost, "/api/offline/push", addOk, addNo},
+		{http.MethodPost, "/api/library/delete", adminOk, adminNo},
+		{http.MethodPost, "/api/autoplan/save", adminOk, adminNo},
+	}
+	names := map[*authIdentity]string{admin: "admin", memberBrowse: "member-browse", memberDirect: "member+302", memberAdd: "member+add", memberRelay: "member+relay", guest: "guest"}
 	for _, c := range cases {
-		for _, id := range ids {
+		for _, id := range all {
 			r := httptest.NewRequest(c.method, c.path, nil)
 			ok, msg := authorizeAPI(r, id)
 			want := false
@@ -250,8 +260,8 @@ func TestMiddlewareGuardsForbiddenAndPublicPaths(t *testing.T) {
 	st := newAuthStore(t)
 	_ = st.Update(func(d *store.Data) { d.Config.Auth.Secret = "test-secret-32" })
 	s := New(st)
-	guest := newTestUser("guest1", store.RoleGuest, false, false, "302")
-	member := newTestUser("mem1", store.RoleMember, false, false, "302")
+	guest := newTestUser("guest1", store.RoleGuest, false, false, false, "302")
+	member := newTestUser("mem1", store.RoleMember, false, true, false, "302")
 	if err := st.CreateUser(guest); err != nil {
 		t.Fatal(err)
 	}
@@ -326,22 +336,22 @@ func TestAccountCRUDGuards(t *testing.T) {
 	st := newAuthStore(t)
 	_ = st.Update(func(d *store.Data) { d.Config.Auth.Secret = "test-secret-32" })
 	s := New(st)
-	admin := newTestUser("root", store.RoleAdmin, true, true, "302")
+	admin := newTestUser("root", store.RoleAdmin, true, true, true, "302")
 	if err := st.CreateUser(admin); err != nil {
 		t.Fatal(err)
 	}
 	adminID := &authIdentity{User: admin}
-	memID := &authIdentity{User: newTestUser("someone", store.RoleMember, false, false, "302")}
+	memID := &authIdentity{User: newTestUser("someone", store.RoleMember, false, false, true, "302")}
 
 	// create member with add + relay + relay default mode
-	body := `{"username":"bob","password":"pw-bob-1","role":"member","canAdd":true,"allowRelay":true,"playMode":"relay"}`
+	body := `{"username":"bob","password":"pw-bob-1","role":"member","canAdd":true,"allowRelay":true,"playMode":"relay","expireAt":"2030-01-01"}`
 	rec := httptest.NewRecorder()
 	s.handleAccountCreate(rec, withIdentity(httptest.NewRequest(http.MethodPost, "/api/accounts", strings.NewReader(body)), adminID))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	bob, _ := st.GetUserByName("bob")
-	if bob == nil || !bob.CanAdd || !bob.AllowRelay || bob.PlayMode != "relay" || bob.Role != store.RoleMember {
+	if bob == nil || !bob.CanAdd || !bob.AllowRelay || bob.PlayMode != "relay" || bob.Role != store.RoleMember || bob.ExpireAt.IsZero() {
 		t.Fatalf("bob flags wrong: %+v", bob)
 	}
 
@@ -373,7 +383,7 @@ func TestAccountCRUDGuards(t *testing.T) {
 		t.Fatalf("demote status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	bob, _ = st.GetUser(bob.ID)
-	if bob.Role != store.RoleGuest || bob.CanAdd || bob.AllowRelay || bob.PlayMode != "302" {
+	if bob.Role != store.RoleGuest || bob.CanAdd || bob.AllowRelay || bob.Allow302 || bob.PlayMode != "302" {
 		t.Fatalf("guest perms not normalized: %+v", bob)
 	}
 
@@ -426,7 +436,7 @@ func TestAccountCRUDGuards(t *testing.T) {
 		}
 	}
 	// still one active admin
-	if n, _ := st.CountActiveAdmins(); n != 1 {
+	if n, _ := st.CountActiveAdmins(time.Now()); n != 1 {
 		t.Fatalf("active admins = %d, want 1", n)
 	}
 
@@ -447,8 +457,8 @@ func TestAuthPrefsAndPlayInfoRelay(t *testing.T) {
 	st := newAuthStore(t)
 	_ = st.Update(func(d *store.Data) { d.Config.Auth.Secret = "test-secret-32" })
 	s := New(st)
-	relayUser := newTestUser("relayman", store.RoleMember, false, true, "302")
-	plain := newTestUser("plain", store.RoleMember, false, false, "302")
+	relayUser := newTestUser("relayman", store.RoleMember, false, false, true, "302")
+	plain := newTestUser("plain", store.RoleMember, false, true, false, "302")
 	if err := st.CreateUser(relayUser); err != nil {
 		t.Fatal(err)
 	}
@@ -465,13 +475,26 @@ func TestAuthPrefsAndPlayInfoRelay(t *testing.T) {
 		t.Fatalf("plain member relay prefs status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// relay member can switch and gets relay playMode in view
+	// relay member cannot pick a personal playback mode (admin assigns it)
 	req = httptest.NewRequest(http.MethodPost, "/api/auth/prefs", strings.NewReader(`{"playMode":"relay"}`))
 	req.AddCookie(cookieFor(t, s, relayUser))
 	rec = httptest.NewRecorder()
 	s.handleAuthPrefs(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("member prefs status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// admin can still switch their own default mode
+	adminUser := newTestUser("root2", store.RoleAdmin, true, true, true, "302")
+	if err := st.CreateUser(adminUser); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/prefs", strings.NewReader(`{"playMode":"relay"}`))
+	req.AddCookie(cookieFor(t, s, adminUser))
+	rec = httptest.NewRecorder()
+	s.handleAuthPrefs(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("relay prefs status=%d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("admin prefs status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var prefsResp struct {
 		User authUserView `json:"user"`
@@ -527,6 +550,96 @@ func TestAuthPrefsAndPlayInfoRelay(t *testing.T) {
 	}
 	if ext, _ := infoResp["externalDirectUrl"].(string); ext != "" {
 		t.Fatalf("plain member must not receive externalDirectUrl, got %q", ext)
+	}
+}
+
+func TestExpiredAccountBlockedFromLoginAndSessions(t *testing.T) {
+	st := newAuthStore(t)
+	_ = st.Update(func(d *store.Data) { d.Config.Auth.Secret = "test-secret-32" })
+	s := New(st)
+	u := newTestUser("expired", store.RoleMember, true, true, true, "302")
+	u.ExpireAt = time.Now().Add(-time.Hour)
+	if err := st.CreateUser(u); err != nil {
+		t.Fatal(err)
+	}
+	// 到期后已有会话立即失效
+	req := httptest.NewRequest(http.MethodGet, "/api/library", nil)
+	req.AddCookie(cookieFor(t, s, u))
+	if id := s.sessionIdentity(req); id != nil {
+		t.Fatalf("expired account session should be rejected, got %+v", id)
+	}
+	// 到期后禁止登录（密码正确也不行）
+	body := `{"username":"expired","password":"pass1234"}`
+	lreq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
+	lreq.Header.Set("X-Forwarded-For", "10.0.0.99")
+	rec := httptest.NewRecorder()
+	s.handleAuthLogin(rec, lreq)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "到期") {
+		t.Fatalf("expired login status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMetaNeededRefetchesMissingPoster(t *testing.T) {
+	complete := store.LibItem{
+		Title: "狗阵", Year: 2024, Category: "电影", OriginalLanguage: "zh",
+		Genres: []string{"剧情"}, Poster: "/api/img?p=x", Backdrop: "/api/img?p=y",
+		MetaAt: time.Now(),
+	}
+	if metaNeeded(complete) {
+		t.Fatal("complete item with poster should not need metadata")
+	}
+	noPoster := complete
+	noPoster.Poster = ""
+	noPoster.MetaAt = time.Time{}
+	if !metaNeeded(noPoster) {
+		t.Fatal("item missing poster should be refetched even when metadata is complete")
+	}
+	recentFail := noPoster
+	recentFail.MetaAt = time.Now()
+	if metaNeeded(recentFail) {
+		t.Fatal("missing-poster retry should respect the 24h cooldown")
+	}
+	oldFail := noPoster
+	oldFail.MetaAt = time.Now().Add(-25 * time.Hour)
+	if !metaNeeded(oldFail) {
+		t.Fatal("missing poster should be retried after the 24h cooldown")
+	}
+}
+
+func TestAuthStatusExposesThemeAndAccountRequiresExpiry(t *testing.T) {
+	st := newAuthStore(t)
+	_ = st.Update(func(d *store.Data) {
+		d.Config.UI.Theme = "light"
+		d.Config.UI.Accent = "#4c6ef5"
+		d.Config.Auth.Secret = "test-secret-32"
+	})
+	s := New(st)
+	rec := httptest.NewRecorder()
+	s.handleAuthStatus(rec, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
+	var stResp struct {
+		UI store.UI `json:"ui"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &stResp); err != nil {
+		t.Fatal(err)
+	}
+	if stResp.UI.Theme != "light" || stResp.UI.Accent != "#4c6ef5" {
+		t.Fatalf("auth status should carry public theme for login screen: %+v", stResp.UI)
+	}
+
+	admin := newTestUser("root", store.RoleAdmin, true, true, true, "302")
+	if err := st.CreateUser(admin); err != nil {
+		t.Fatal(err)
+	}
+	adminID := &authIdentity{User: admin}
+	for _, body := range []string{
+		`{"username":"noexp","password":"pw-1234","role":"member","allow302":true}`,
+		`{"username":"pasexp","password":"pw-1234","role":"member","allow302":true,"expireAt":"2020-01-01"}`,
+	} {
+		rec = httptest.NewRecorder()
+		s.handleAccountCreate(rec, withIdentity(httptest.NewRequest(http.MethodPost, "/api/accounts", strings.NewReader(body)), adminID))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("create without valid expiry status=%d body=%s", rec.Code, rec.Body.String())
+		}
 	}
 }
 

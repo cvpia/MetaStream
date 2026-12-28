@@ -15,8 +15,11 @@ type accountView struct {
 	Username    string    `json:"username"`
 	Role        string    `json:"role"`
 	CanAdd      bool      `json:"canAdd"`
+	Allow302    bool      `json:"allow302"`
 	AllowRelay  bool      `json:"allowRelay"`
 	PlayMode    string    `json:"playMode"`
+	ExpireAt    time.Time `json:"expireAt"`
+	Expired     bool      `json:"expired"`
 	Disabled    bool      `json:"disabled"`
 	IsSelf      bool      `json:"isSelf"`
 	CreatedAt   time.Time `json:"createdAt"`
@@ -29,8 +32,11 @@ func accountViewOf(u *store.User, selfID string) accountView {
 		Username:    u.Username,
 		Role:        u.Role,
 		CanAdd:      u.CanAdd,
+		Allow302:    u.Allow302,
 		AllowRelay:  u.AllowRelay,
 		PlayMode:    u.PlayMode,
+		ExpireAt:    u.ExpireAt,
+		Expired:     u.Expired(time.Now()),
 		Disabled:    u.Disabled,
 		IsSelf:      u.ID == selfID,
 		CreatedAt:   u.CreatedAt,
@@ -50,24 +56,59 @@ func normalizeRole(role string) (string, bool) {
 	return "", false
 }
 
+// parseAccountExpiry accepts RFC3339 / "YYYY-MM-DD HH:MM" / "YYYY-MM-DD".
+// Date-only values expire at the end of that day (local time). An empty value
+// returns the zero time (callers decide whether that is allowed); a past time
+// is always rejected.
+func parseAccountExpiry(raw string) (time.Time, string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, ""
+	}
+	layouts := []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02"}
+	var t time.Time
+	for _, layout := range layouts {
+		if v, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			t = v
+			if layout == "2006-01-02" {
+				t = t.Add(24*time.Hour - time.Second)
+			}
+			break
+		}
+	}
+	if t.IsZero() {
+		return time.Time{}, "到期时间格式应为 YYYY-MM-DD"
+	}
+	if !t.After(time.Now()) {
+		return time.Time{}, "到期时间必须晚于当前时间"
+	}
+	return t, ""
+}
+
 // applyRolePerms folds the role with the per-account switches so guest/admin
-// accounts can never carry contradictory flags.
-func applyRolePerms(u *store.User, canAdd, allowRelay bool) {
+// accounts can never carry contradictory flags. Members only get the playback
+// permissions an admin explicitly ticks.
+func applyRolePerms(u *store.User, canAdd, allowRelay, allow302 bool) {
 	switch u.Role {
 	case store.RoleAdmin:
 		u.CanAdd = true
+		u.Allow302 = true
 		u.AllowRelay = true
 	case store.RoleGuest:
 		u.CanAdd = false
+		u.Allow302 = false
 		u.AllowRelay = false
 		u.PlayMode = "302"
 	default:
 		u.CanAdd = canAdd
+		u.Allow302 = allow302
 		u.AllowRelay = allowRelay
-		if u.PlayMode != "relay" {
+		switch {
+		case !allow302 && allowRelay:
+			u.PlayMode = "relay"
+		case !allowRelay:
 			u.PlayMode = "302"
-		}
-		if !u.AllowRelay {
+		case u.PlayMode != "relay":
 			u.PlayMode = "302"
 		}
 	}
@@ -85,11 +126,34 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) *authIdent
 	return id
 }
 
+func adminActive(u *store.User, now time.Time) bool {
+	return u != nil && u.Role == store.RoleAdmin && !u.Disabled && !u.Expired(now)
+}
+
+// adminRemainsAfter reports whether, after replacing old with updated, at least
+// one enabled and unexpired admin account still exists.
+func (s *Server) adminRemainsAfter(old, updated *store.User) bool {
+	now := time.Now()
+	n, err := s.st.CountActiveAdmins(now)
+	if err != nil {
+		return true // fail open on read errors; other guards still apply
+	}
+	others := n
+	if adminActive(old, now) {
+		others--
+	}
+	if adminActive(updated, now) {
+		others++
+	}
+	return others >= 1
+}
+
 func (s *Server) isLastActiveAdmin(u *store.User) bool {
-	if u.Role != store.RoleAdmin || u.Disabled {
+	now := time.Now()
+	if !adminActive(u, now) {
 		return false
 	}
-	n, err := s.st.CountActiveAdmins()
+	n, err := s.st.CountActiveAdmins(now)
 	return err == nil && n <= 1
 }
 
@@ -124,8 +188,10 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		Password   string `json:"password"`
 		Role       string `json:"role"`
 		CanAdd     bool   `json:"canAdd"`
+		Allow302   bool   `json:"allow302"`
 		AllowRelay bool   `json:"allowRelay"`
 		PlayMode   string `json:"playMode"`
+		ExpireAt   string `json:"expireAt"`
 	}
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
@@ -149,6 +215,15 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "角色只能是 admin / member / guest")
 		return
 	}
+	expireAt, emsg := parseAccountExpiry(in.ExpireAt)
+	if emsg != "" {
+		writeErr(w, 400, emsg)
+		return
+	}
+	if expireAt.IsZero() {
+		writeErr(w, 400, "请设置账号到期时间")
+		return
+	}
 	if exist, err := s.st.GetUserByName(name); err == nil && exist != nil {
 		writeErr(w, 409, "用户名已存在")
 		return
@@ -161,15 +236,20 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		Salt:         salt,
 		Role:         role,
 		PlayMode:     strings.TrimSpace(in.PlayMode),
+		ExpireAt:     expireAt,
 		TokenVersion: 1,
 		CreatedAt:    time.Now(),
 	}
-	applyRolePerms(u, in.CanAdd, in.AllowRelay)
+	applyRolePerms(u, in.CanAdd, in.AllowRelay, in.Allow302)
 	if err := s.st.CreateUser(u); err != nil {
 		writeErr(w, 500, "创建账号失败："+err.Error())
 		return
 	}
-	fields := map[string]any{"username": u.Username, "role": u.Role, "canAdd": u.CanAdd, "allowRelay": u.AllowRelay, "requestId": requestIDFrom(r)}
+	fields := map[string]any{
+		"username": u.Username, "role": u.Role, "canAdd": u.CanAdd,
+		"allow302": u.Allow302, "allowRelay": u.AllowRelay,
+		"expireAt": u.ExpireAt.Format(time.RFC3339), "requestId": requestIDFrom(r),
+	}
 	if idn.User != nil {
 		fields["operator"] = idn.User.Username
 	}
@@ -192,14 +272,17 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "账号不存在")
 		return
 	}
+	orig := *u
 	var in struct {
 		Username   *string `json:"username"`
 		Password   *string `json:"password"`
 		Role       *string `json:"role"`
 		CanAdd     *bool   `json:"canAdd"`
+		Allow302   *bool   `json:"allow302"`
 		AllowRelay *bool   `json:"allowRelay"`
 		PlayMode   *string `json:"playMode"`
 		Disabled   *bool   `json:"disabled"`
+		ExpireAt   *string `json:"expireAt"`
 	}
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
@@ -226,10 +309,6 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "角色只能是 admin / member / guest")
 			return
 		}
-		if role != store.RoleAdmin && u.Role == store.RoleAdmin && s.isLastActiveAdmin(u) {
-			writeErr(w, 400, "至少需要保留一个启用的管理员账号")
-			return
-		}
 		u.Role = role
 	}
 	if in.Disabled != nil {
@@ -237,14 +316,22 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "不能停用当前登录的账号")
 			return
 		}
-		if *in.Disabled && !u.Disabled && s.isLastActiveAdmin(u) {
-			writeErr(w, 400, "至少需要保留一个启用的管理员账号")
-			return
-		}
 		if *in.Disabled && !u.Disabled {
 			u.TokenVersion++ // revoke the disabled account's sessions immediately
 		}
 		u.Disabled = *in.Disabled
+	}
+	if in.ExpireAt != nil {
+		expireAt, emsg := parseAccountExpiry(*in.ExpireAt)
+		if emsg != "" {
+			writeErr(w, 400, emsg)
+			return
+		}
+		if expireAt.IsZero() {
+			writeErr(w, 400, "请设置账号到期时间")
+			return
+		}
+		u.ExpireAt = expireAt
 	}
 	if in.Password != nil && *in.Password != "" {
 		if msg := validatePassword(*in.Password); msg != "" {
@@ -264,6 +351,10 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 	if in.AllowRelay != nil {
 		allowRelay = *in.AllowRelay
 	}
+	allow302 := u.Allow302
+	if in.Allow302 != nil {
+		allow302 = *in.Allow302
+	}
 	if in.PlayMode != nil {
 		mode := strings.TrimSpace(*in.PlayMode)
 		if mode != "302" && mode != "relay" {
@@ -272,12 +363,20 @@ func (s *Server) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		u.PlayMode = mode
 	}
-	applyRolePerms(u, canAdd, allowRelay)
+	applyRolePerms(u, canAdd, allowRelay, allow302)
+	if !s.adminRemainsAfter(&orig, u) {
+		writeErr(w, 400, "至少需要保留一个启用且未过期的管理员账号")
+		return
+	}
 	if err := s.st.UpdateUser(u); err != nil {
 		writeErr(w, 500, "保存账号失败")
 		return
 	}
-	fields := map[string]any{"username": u.Username, "role": u.Role, "canAdd": u.CanAdd, "allowRelay": u.AllowRelay, "disabled": u.Disabled, "requestId": requestIDFrom(r)}
+	fields := map[string]any{
+		"username": u.Username, "role": u.Role, "canAdd": u.CanAdd,
+		"allow302": u.Allow302, "allowRelay": u.AllowRelay, "disabled": u.Disabled,
+		"expireAt": u.ExpireAt.Format(time.RFC3339), "requestId": requestIDFrom(r),
+	}
 	if in.Password != nil && *in.Password != "" {
 		fields["passwordReset"] = true
 	}
@@ -308,7 +407,7 @@ func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.isLastActiveAdmin(u) {
-		writeErr(w, 400, "至少需要保留一个启用的管理员账号")
+		writeErr(w, 400, "至少需要保留一个启用且未过期的管理员账号")
 		return
 	}
 	if err := s.st.DeleteUser(u.ID); err != nil {

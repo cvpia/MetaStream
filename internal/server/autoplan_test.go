@@ -158,6 +158,30 @@ func TestAutoPlanAPIAndPacing(t *testing.T) {
 	}
 }
 
+func TestAutoPlanSaveAllowsMaxPerRunAbove50(t *testing.T) {
+	s := newTestServer(t, "")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/autoplan", bytes.NewReader([]byte(`{"maxPerRun":500,"onlyMissing":false}`)))
+	s.mux.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("maxPerRun=500 status %d: %s", rec.Code, rec.Body.String())
+	}
+	cfg := s.cfg().AutoPlan
+	if cfg.MaxPerRun != 500 {
+		t.Fatalf("maxPerRun = %d, want 500", cfg.MaxPerRun)
+	}
+	if !cfg.OnlyMissing {
+		t.Fatal("onlyMissing must stay forced on")
+	}
+	// 下限仍为 1
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/autoplan", bytes.NewReader([]byte(`{"maxPerRun":0}`)))
+	s.mux.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("maxPerRun=0 status %d, want 400", rec.Code)
+	}
+}
+
 func TestAutoPlanSeenMemorySkipsAndExpires(t *testing.T) {
 	now := time.Now()
 	idx := &libraryIndex{tmdb: map[string]string{}, titles: map[string]string{}, titleYr: map[string]bool{}}

@@ -335,10 +335,8 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 	iso := media.IsISO(item.FileName)
 	idn := s.currentIdentity(r)
 	canRelay := idn.CanRelay()
+	canDirect := idn.CanDirect()
 	playMode := idn.PlayMode()
-	if !canRelay {
-		playMode = "302"
-	}
 	directPath := "/api/play/" + id + "/direct"
 	externalDirectURL := ""
 	if idn.IsAdmin() {
@@ -360,7 +358,7 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 		"iso": iso, "duration": item.Duration, "position": item.PlayPos,
 		"directUrl": directPath, "externalDirectUrl": externalDirectURL, "streamUrl": "/api/play/" + id + "/stream",
 		"proxyUrl": "/api/play/" + id + "/proxy", "strm": item.STRMPath,
-		"canRelay": canRelay, "playMode": playMode,
+		"canRelay": canRelay, "canDirect": canDirect, "playMode": playMode,
 	}
 	if playMode == "relay" && canRelay && !iso {
 		resp["mode"] = "proxy"
@@ -431,6 +429,10 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlayDirect(w http.ResponseWriter, r *http.Request) {
+	if idn := s.currentIdentity(r); !idn.CanDirect() {
+		writeErr(w, 403, "当前账号未开通 302 直连播放权限，请联系管理员在账号管理中开启")
+		return
+	}
 	id := r.PathValue("id")
 	item, cfg := s.findItem(id)
 	if item == nil {
@@ -463,6 +465,10 @@ func (s *Server) handlePlayDirect(w http.ResponseWriter, r *http.Request) {
 // handlePlayProxy proxies the 115 file through the server (Range supported),
 // used as fallback when the browser cannot follow the 302 (e.g. header checks).
 func (s *Server) handlePlayProxy(w http.ResponseWriter, r *http.Request) {
+	if idn := s.currentIdentity(r); !idn.CanRelay() {
+		writeErr(w, 403, "当前账号未开通 NAS 纯转发权限，请联系管理员在账号管理中开启")
+		return
+	}
 	id := r.PathValue("id")
 	item, cfg := s.findItem(id)
 	if item == nil {
@@ -656,6 +662,10 @@ func setStreamHeaders(w http.ResponseWriter) {
 }
 
 func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
+	if idn := s.currentIdentity(r); !idn.CanRelay() {
+		writeErr(w, 403, "当前账号未开通 NAS 纯转发权限，请联系管理员在账号管理中开启")
+		return
+	}
 	id := r.PathValue("id")
 	item, cfg := s.findItem(id)
 	if item == nil {

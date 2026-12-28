@@ -1335,21 +1335,27 @@
     function playHTML() {
       const pl = boot().play || {};
       return `<div class="ds-card">
-        <div class="ds-card-head"><div class="ds-card-ico">${ic('chip')}</div><div><h3>播放与硬件加速</h3><p>所有非 ISO 文件默认先 302 跳转 115 CDN（按播放端 UA 取链，视频流不经过服务器上传带宽）。302 失败默认不自动回退到服务器中转/转码。</p></div></div>
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('chip')}</div><div><h3>播放与硬件加速</h3><p>非 ISO 文件默认先 302 跳转 115 CDN；302 失败默认不自动回退到服务器中转/转码。</p></div></div>
+        <div class="ds-label">播放行为</div>
+        <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:13px"><input type="checkbox" id="dsPlDirectFallback" ${pl.directFallback ? 'checked' : ''} ${tf} style="width:16px;height:16px;margin-top:2px"><span><b>302 失败自动回退服务器转封装 / 转码</b><span class="ds-hint" style="display:block;margin-top:4px">默认关闭：302 直连失败时只提示，可用外部播放器直接播 115 原画，或手动点击转封装兜底。开启后会占用 NAS 上行带宽。</span></span></label>
+      </div>
+      <div class="ds-card" style="margin-top:12px">
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('chip')}</div><div><h3>转码与硬件加速</h3><p>已内置 ffmpeg / ffprobe，无需填写路径；自动优先独显 NVENC，其次核显 QSV / AMF。</p></div></div>
         <div class="ds-form">
-          <div class="ds-field" style="grid-column:1/-1"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="dsPlDirectFallback" ${pl.directFallback ? 'checked' : ''} ${tf} style="width:16px;height:16px">302 失败自动回退服务器转封装/转码（会占 NAS 上行）</label><div class="ds-hint">默认关闭：302 直连失败时只提示，可用外部播放器直接播 115 原画，或手动点击转封装兜底。开启后浏览器播不了的格式才会自动由服务器处理。</div></div>
-          <div class="ds-field"><label>解码内核</label><div class="ds-hint">已内置 ffmpeg / ffprobe（随程序提供，启动时自动解压到数据目录 bin），无需填写路径；检测结果见下方。</div></div>
-          <div class="ds-field"><label>硬件编码器</label><select class="ds-input" id="dsPlEncoder" ${tf}>${selOpts([['auto', '自动选择（推荐）'], ['nvenc', 'NVIDIA NVENC'], ['qsv', 'Intel Quick Sync (QSV)'], ['amf', 'AMD AMF'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 x264（兼容优先）']], pl.encoder || 'auto')}</select><div class="ds-hint">自动模式优先独显 NVENC，其次核显 QSV / AMF；所选编码器不可用时会自动回退。</div></div>
+          <div class="ds-field"><label>硬件编码器</label><select class="ds-input" id="dsPlEncoder" ${tf}>${selOpts([['auto', '自动选择（推荐）'], ['nvenc', 'NVIDIA NVENC'], ['qsv', 'Intel Quick Sync (QSV)'], ['amf', 'AMD AMF'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 x264（兼容优先）']], pl.encoder || 'auto')}</select></div>
           <div class="ds-field"><label>转码画质上限</label><select class="ds-input" id="dsPlQuality" ${tf}>${selOpts([['original', '原画（不缩放）'], ['1080', '1080P'], ['720', '720P'], ['480', '480P']], pl.quality || '1080')}</select></div>
+        </div>
+        <details class="ds-details" style="margin-top:8px"><summary class="ds-label" style="cursor:pointer;margin:0">硬件加速检测结果（点击展开）</summary><div id="dsHwPanel" style="margin-top:8px">${renderHWHTML(pl.hwCache || boot().hw)}</div></details>
+        <div class="ds-actions" style="margin-top:12px"><button class="ds-btn primary" id="dsPlSave" ${tf}>${ic('check')} 保存并重新检测</button><button class="ds-btn" id="dsHwRefresh" ${tf}>${ic('refresh')} 仅重新检测硬件</button></div>
+      </div>
+      <div class="ds-card" style="margin-top:12px">
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('folder')}</div><div><h3>存储路径与字幕</h3><p>STRM 输出目录、ISO 缓存目录与在线字幕搜索 Key（三端共用）。</p></div></div>
+        <div class="ds-form">
           <div class="ds-field"><label>STRM 输出目录</label><input class="ds-input" id="dsPlStrm" value="${esc(pl.strmDir || './data/strm')}" ${tf}></div>
           <div class="ds-field"><label>ISO 缓存目录</label><input class="ds-input" id="dsPlCache" value="${esc(pl.cacheDir || './data/cache')}" ${tf}></div>
-          <div class="ds-field"><label>对外访问地址（可选，用于写入 STRM）</label><input class="ds-input" id="dsPlPublic" value="${esc(pl.publicUrl || '')}" placeholder="例如 http://192.168.1.10:8080（留空则使用当前访问地址）" ${tf}></div>
-          <div class="ds-field full" style="grid-column:1/-1"><label>在线字幕搜索 API Key（OpenSubtitles）</label><input class="ds-input" id="dsPlSubKey" type="password" value="${esc(pl.subKey || '')}" placeholder="留空则用本地上传 / 字幕链接导入（无需 Key）" autocomplete="off" ${tf}><div class="ds-hint">用于播放器字幕在线搜索（手机 / TV / 桌面共用）。可在 opensubtitles.com 免费注册后于 API Consumers 页面生成。</div></div>
+          <div class="ds-field" style="grid-column:1/-1"><label>对外访问地址（可选，用于写入 STRM）</label><input class="ds-input" id="dsPlPublic" value="${esc(pl.publicUrl || '')}" placeholder="例如 http://192.168.1.10:8080（留空则使用当前访问地址）" ${tf}></div>
+          <div class="ds-field" style="grid-column:1/-1"><label>在线字幕搜索 API Key（OpenSubtitles）</label><input class="ds-input" id="dsPlSubKey" type="password" value="${esc(pl.subKey || '')}" placeholder="留空则用本地上传 / 字幕链接导入（无需 Key）" autocomplete="off" ${tf}><div class="ds-hint">可在 opensubtitles.com 免费注册后于 API Consumers 页面生成；下载过的字幕缓存 6 小时。</div></div>
         </div>
-        <div class="ds-actions"><button class="ds-btn primary" id="dsPlSave" ${tf}>${ic('check')} 保存并重新检测</button><button class="ds-btn" id="dsHwRefresh" ${tf}>${ic('refresh')} 重新检测硬件加速</button></div>
-        <hr class="ds-hr">
-        <div class="ds-label">硬件加速检测结果</div>
-        <div id="dsHwPanel">${renderHWHTML(pl.hwCache || boot().hw)}</div>
       </div>`;
     }
 

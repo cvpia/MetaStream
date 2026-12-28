@@ -12,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const sqliteSchemaVersion = 3
+const sqliteSchemaVersion = 4
 
 // TransferRecord records a 115 share transfer or magnet offline download.
 type TransferRecord struct {
@@ -112,8 +112,10 @@ CREATE TABLE IF NOT EXISTS users (
   salt TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT 'member',
   can_add INTEGER NOT NULL DEFAULT 0,
+  allow302 INTEGER NOT NULL DEFAULT 0,
   allow_relay INTEGER NOT NULL DEFAULT 0,
   play_mode TEXT NOT NULL DEFAULT '302',
+  expire_at INTEGER NOT NULL DEFAULT 0,
   disabled INTEGER NOT NULL DEFAULT 0,
   token_version INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
@@ -131,6 +133,54 @@ CREATE TABLE IF NOT EXISTS autoplan_seen (
   next_try_at INTEGER NOT NULL DEFAULT 0
 );
 `
+
+// migrateUsers upgrades pre-existing users tables to carry the playback
+// permissions (allow302) and expiry (expire_at). Existing accounts receive the
+// default one-year expiry so nobody is locked out by the upgrade.
+func migrateUsers(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(users)`)
+	if err != nil {
+		return fmt.Errorf("读取 users 表结构失败: %w", err)
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid, notnull, pk int
+			name, ctype      string
+			dflt             sql.NullString
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !cols["allow302"] {
+		if _, err := db.Exec(`ALTER TABLE users ADD COLUMN allow302 INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("为 users 增加 allow302 列失败: %w", err)
+		}
+	}
+	if !cols["expire_at"] {
+		if _, err := db.Exec(`ALTER TABLE users ADD COLUMN expire_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("为 users 增加 expire_at 列失败: %w", err)
+		}
+	}
+	var zero int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE expire_at = 0`).Scan(&zero); err != nil {
+		return err
+	}
+	if zero > 0 {
+		if _, err := db.Exec(`UPDATE users SET expire_at = ? WHERE expire_at = 0`, time.Now().Add(DefaultAccountTTL).UnixNano()); err != nil {
+			return fmt.Errorf("初始化账号到期时间失败: %w", err)
+		}
+	}
+	return nil
+}
 
 // Open opens (creating if necessary) the SQLite database next to the legacy
 // config.json path, and migrates an existing config.json into SQLite once.
@@ -167,6 +217,10 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("初始化 SQLite 表失败: %w", err)
 		}
+	}
+	if err := migrateUsers(db); err != nil {
+		db.Close()
+		return nil, err
 	}
 
 	s := &Store{

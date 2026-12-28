@@ -2018,6 +2018,10 @@
     }
 
     function tryDirect(at, fresh) {
+      if (info && info.canDirect === false) {
+        toast('当前账号未开通 302 直连播放权限，请联系管理员在「账号管理」中开启', 'err', 4200);
+        return;
+      }
       manualServer = false;
       streamKind = 'direct';
       streamMode = '';
@@ -2869,28 +2873,52 @@
 
         <!-- 播放 -->
         <section class="pane ${tab === 'play' ? '' : 'hidden'}" data-pane="play">
-          <div class="pane-head"><div class="ico">${ICON.chip}</div><div><h3>播放与硬件加速</h3><p>所有非 ISO 文件默认先走 302 跳转 115 CDN（按播放端 UA 取链，视频流不经过服务器）。302 失败时默认停在提示页，不会偷偷改用服务器中转/转码消耗上行带宽。ISO 镜像会先缓存到本地再播放。</p></div></div>
-          <div class="form-grid">
-            <div class="field full" style="display:flex;align-items:flex-start;gap:10px"><input type="checkbox" id="setPlDirectFallback" ${pl.directFallback ? 'checked' : ''} style="margin-top:4px;width:16px;height:16px"><div><label for="setPlDirectFallback" style="margin:0">302 直连失败时自动回退到服务器转封装 / 转码</label><div class="hint">默认关闭（推荐）：关闭时 302 失败只提示并可用外部播放器播放，不产生 NAS 上行流量；开启后浏览器播不了的 MKV 等会自动由服务器转封装/转码，NAS 将承担视频上传流量。</div></div></div>
-            <div class="field full"><label>解码内核</label><div class="hint">已内置 ffmpeg / ffprobe（随程序提供，启动时自动解压到数据目录 bin），无需填写路径；检测结果见下方。</div></div>
-            <div class="field"><label>硬件编码器</label><select class="select" id="setPlEncoder">
-              ${selOpt([['auto', '自动选择（推荐）'], ['nvenc', 'NVIDIA NVENC'], ['qsv', 'Intel Quick Sync (QSV)'], ['amf', 'AMD AMF'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 x264（兼容优先）']], pl.encoder || 'auto')}
-            </select><div class="hint">自动模式优先独显 NVENC，其次核显 QSV / AMF；所选编码器不可用时会自动回退。</div></div>
-            <div class="field"><label>转码画质上限</label><select class="select" id="setPlQuality">
-              ${selOpt([['original', '原画（不缩放）'], ['1080', '1080P'], ['720', '720P'], ['480', '480P']], pl.quality || '1080')}
-            </select></div>
-            <div class="field"><label>STRM 输出目录</label><input class="input" id="setPlStrm" value="${esc(pl.strmDir || './data/strm')}"></div>
-            <div class="field"><label>ISO 缓存目录</label><input class="input" id="setPlCache" value="${esc(pl.cacheDir || './data/cache')}"></div>
-            <div class="field full"><label>对外访问地址（可选，用于写入 STRM）</label><input class="input" id="setPlPublic" value="${esc(pl.publicUrl || '')}" placeholder="例如 http://192.168.1.10:8080（留空则使用当前访问地址）"></div>
-            <div class="field full"><label>在线字幕搜索 API Key（OpenSubtitles）</label><input class="input" id="setPlSubKey" type="password" value="${esc(pl.subKey || '')}" placeholder="留空则使用本地上传 / 字幕链接导入（无需 Key）" autocomplete="off"><div class="hint">用于播放器内「字幕 → 在线搜索」（桌面 / 手机 / TV 共用此 Key）。可在 opensubtitles.com 免费注册后在 API Consumers 页面生成；下载过的字幕缓存 6 小时，不重复消耗每日下载额度。</div></div>
+          <div class="pane-head"><div class="ico">${ICON.chip}</div><div><h3>播放与硬件加速</h3><p>非 ISO 文件默认 302 跳转 115 CDN（视频流不经过服务器）；302 失败默认停在提示页，不会偷偷消耗 NAS 上行。ISO 镜像会先缓存到本地再播放。</p></div></div>
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div style="padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2)">
+              <div style="font-weight:700;margin-bottom:10px">播放行为</div>
+              <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer">
+                <input type="checkbox" id="setPlDirectFallback" ${pl.directFallback ? 'checked' : ''} style="margin-top:4px;width:16px;height:16px">
+                <span><b>302 直连失败时自动回退到服务器转封装 / 转码</b>
+                  <span class="hint" style="display:block;margin-top:4px">默认关闭（推荐）：关闭时 302 失败只提示并可用外部播放器播放，不产生 NAS 上行流量；开启后浏览器播不了的 MKV 等会自动由服务器转封装/转码。</span>
+                </span>
+              </label>
+            </div>
+            <div style="padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2)">
+              <div style="font-weight:700;margin-bottom:4px">转码与硬件加速</div>
+              <div class="hint" style="margin-bottom:10px">已内置 ffmpeg / ffprobe（启动时自动解压到数据目录 bin，无需填写路径）。自动模式优先独显 NVENC，其次核显 QSV / AMF，不可用时自动回退。</div>
+              <div class="form-grid">
+                <div class="field"><label>硬件编码器</label><select class="select" id="setPlEncoder">
+                  ${selOpt([['auto', '自动选择（推荐）'], ['nvenc', 'NVIDIA NVENC'], ['qsv', 'Intel Quick Sync (QSV)'], ['amf', 'AMD AMF'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 x264（兼容优先）']], pl.encoder || 'auto')}
+                </select></div>
+                <div class="field"><label>转码画质上限</label><select class="select" id="setPlQuality">
+                  ${selOpt([['original', '原画（不缩放）'], ['1080', '1080P'], ['720', '720P'], ['480', '480P']], pl.quality || '1080')}
+                </select></div>
+              </div>
+              <div class="form-actions" style="margin-top:12px">
+                <button class="btn primary" id="btnPlSave">${ICON.check} 保存全部播放设置并重新检测</button>
+                <button class="btn" id="btnHwRefresh">${ICON.refresh} 仅重新检测硬件</button>
+              </div>
+              <details style="margin-top:12px">
+                <summary style="cursor:pointer;color:var(--muted);font-weight:600;font-size:12.5px">硬件加速检测结果（点击展开）</summary>
+                <div id="hwPanel" style="margin-top:12px">${renderHW(pl.hwCache || b.hw)}</div>
+              </details>
+            </div>
+            <div style="padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2)">
+              <div style="font-weight:700;margin-bottom:10px">存储路径</div>
+              <div class="form-grid">
+                <div class="field"><label>STRM 输出目录</label><input class="input" id="setPlStrm" value="${esc(pl.strmDir || './data/strm')}"></div>
+                <div class="field"><label>ISO 缓存目录</label><input class="input" id="setPlCache" value="${esc(pl.cacheDir || './data/cache')}"></div>
+                <div class="field full"><label>对外访问地址（可选，用于写入 STRM）</label><input class="input" id="setPlPublic" value="${esc(pl.publicUrl || '')}" placeholder="例如 http://192.168.1.10:8080（留空则使用当前访问地址）"></div>
+              </div>
+            </div>
+            <div style="padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2)">
+              <div style="font-weight:700;margin-bottom:10px">在线字幕</div>
+              <div class="form-grid">
+                <div class="field full"><label>在线字幕搜索 API Key（OpenSubtitles）</label><input class="input" id="setPlSubKey" type="password" value="${esc(pl.subKey || '')}" placeholder="留空则使用本地上传 / 字幕链接导入（无需 Key）" autocomplete="off"><div class="hint">桌面 / 手机 / TV 共用此 Key；可在 opensubtitles.com 免费注册后在 API Consumers 页面生成。下载过的字幕缓存 6 小时。</div></div>
+              </div>
+            </div>
           </div>
-          <div class="form-actions">
-            <button class="btn primary" id="btnPlSave">${ICON.check} 保存并重新检测</button>
-            <button class="btn" id="btnHwRefresh">${ICON.refresh} 重新检测硬件加速</button>
-          </div>
-          <hr class="hr">
-          <div class="pane-head" style="margin-bottom:12px"><div class="ico" style="background:color-mix(in srgb,var(--blue,#5b9dff) 14%,transparent);color:#6ba4ff">${ICON.chip}</div><div><h3>硬件加速检测结果</h3><p>核显与独显单独识别，并对编码器做实际编码测试。</p></div></div>
-          <div id="hwPanel">${renderHW(pl.hwCache || b.hw)}</div>
         </section>
 
         <!-- 访问安全 -->
@@ -3412,6 +3440,12 @@
      ============================================================ */
   function accountsPaneHTML(data) {
     const users = data.users || [];
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const dateVal = (v) => {
+      const d = new Date(v); if (isNaN(d.getTime())) return '';
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    };
+    const oneYearLater = (() => { const d = new Date(); d.setFullYear(d.getFullYear() + 1); return dateVal(d); })();
     const roleSel = (u) => `<select class="select acc-role" data-uid="${esc(u.id)}" ${u.isSelf ? 'disabled' : ''}>
       ${[['admin', '管理员'], ['member', '成员'], ['guest', '访客']].map(([k, l]) => `<option value="${k}" ${u.role === k ? 'selected' : ''}>${l}</option>`).join('')}
     </select>`;
@@ -3419,15 +3453,23 @@
       const isGuest = u.role === 'guest';
       const isAdminU = u.role === 'admin';
       const canEdit = !u.isSelf && !isAdminU && !isGuest;
+      const canEditExp = !u.isSelf;
+      const canPickMode = canEdit && u.allow302 && u.allowRelay;
       return `<div class="acc-row" data-uid="${esc(u.id)}" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);${u.disabled ? 'opacity:.6' : ''}">
         <div style="min-width:150px;flex:1">
-          <div style="font-weight:700">${esc(u.username)} ${u.isSelf ? '<span class="badge accent">当前账号</span>' : ''} ${u.disabled ? '<span class="badge warn">已停用</span>' : ''}</div>
+          <div style="font-weight:700">${esc(u.username)} ${u.isSelf ? '<span class="badge accent">当前账号</span>' : ''} ${u.disabled ? '<span class="badge warn">已停用</span>' : ''} ${u.expired ? '<span class="badge warn">已到期</span>' : ''}</div>
           <div style="font-size:11.5px;color:var(--muted)">创建 ${esc(fmtDate(u.createdAt))}${u.lastLoginAt ? ' · 最近登录 ' + esc(fmtDate(u.lastLoginAt)) : ' · 从未登录'}</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <span style="font-size:11.5px;color:var(--muted)">角色</span>${roleSel(u)}
-          <label title="成员可查找资源并转存 / 云下载；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-canadd" data-uid="${esc(u.id)}" ${u.canAdd ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 允许添加/转存资源</label>
-          <label title="成员可用非 302 的 NAS 纯转发播放；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-relay" data-uid="${esc(u.id)}" ${u.allowRelay ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 允许 NAS 纯转发</label>
+          <label title="成员可查找资源并转存 / 云下载；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-canadd" data-uid="${esc(u.id)}" ${u.canAdd ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 添加/转存</label>
+          <label title="成员可经 115 CDN 302 直连播放；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-allow302" data-uid="${esc(u.id)}" ${u.allow302 ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 允许 302 直连</label>
+          <label title="成员可经 NAS 转发播放（proxy / 转封装 / 转码）；管理员恒允许；访客不可用" style="display:flex;gap:4px;align-items:center;font-size:12px;opacity:${canEdit ? 1 : .45}"><input type="checkbox" class="acc-relay" data-uid="${esc(u.id)}" ${u.allowRelay ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> 允许 NAS 转发</label>
+          <label style="display:flex;gap:4px;align-items:center;font-size:12px">到期 <input type="date" class="input acc-exp" data-uid="${esc(u.id)}" value="${dateVal(u.expireAt)}" ${canEditExp ? '' : 'disabled'} style="width:auto;padding:4px 8px"></label>
+          ${canPickMode ? `<select class="select acc-playmode" data-uid="${esc(u.id)}" title="默认起播方式" style="width:auto">
+            <option value="302" ${u.playMode !== 'relay' ? 'selected' : ''}>默认 302</option>
+            <option value="relay" ${u.playMode === 'relay' ? 'selected' : ''}>默认 NAS 转发</option>
+          </select>` : ''}
           <button class="btn sm" data-acc-pw="${esc(u.id)}">重置密码</button>
           ${u.isSelf ? '' : `<button class="btn sm" data-acc-toggle="${esc(u.id)}" data-disabled="${u.disabled ? 1 : 0}">${u.disabled ? '启用' : '停用'}</button>`}
           ${u.isSelf ? '' : `<button class="btn sm danger" data-acc-del="${esc(u.id)}" data-name="${esc(u.username)}">删除</button>`}
@@ -3440,18 +3482,20 @@
         <div class="field"><label>用户名</label><input class="input" id="accNewUser" placeholder="2–32 位字母/数字/中文" autocomplete="off"></div>
         <div class="field"><label>初始密码</label><input class="input" id="accNewPw" type="password" placeholder="4–64 位" autocomplete="new-password"></div>
         <div class="field"><label>角色</label><select class="select" id="accNewRole">
-          <option value="member">成员（可播放，可授权添加/纯转发）</option>
+          <option value="member">成员（按下方勾选授权）</option>
           <option value="guest">访客（仅浏览，不能播放）</option>
           <option value="admin">管理员（全部权限）</option>
         </select></div>
+        <div class="field"><label>到期时间</label><input class="input" id="accNewExpire" type="date" value="${oneYearLater}"></div>
       </div>
       <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;align-items:center">
         <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="accNewAdd" checked> 允许添加/转存资源（成员）</label>
-        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="accNewRelay"> 允许 NAS 纯转发（成员）</label>
+        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="accNew302"> 允许 302 直连播放（成员，观看必勾）</label>
+        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="accNewRelay"> 允许 NAS 转发（成员）</label>
         <span style="flex:1"></span>
         <button class="btn sm primary" id="accCreate">${ICON.check} 创建账号</button>
       </div>
-      <div class="hint" style="margin-top:8px">成员默认不能进入任何后台配置；关闭「允许添加/转存资源」后只能浏览与 302 播放。访客不可播放、不可添加、不可配置。至少保留一个启用的管理员，且不能停用或删除当前登录账号。</div>
+      <div class="hint" style="margin-top:8px">所有账号（含管理员）都必须设置到期时间；到期后禁止登录，已有会话立即失效。成员必须在「允许 302 直连 / 允许 NAS 转发」中至少勾选一项才能播放，两项都不勾只能浏览；管理员与访客权限固定。非管理员的播放方式在「个人设置」中只读显示。至少保留一个启用且未过期的管理员，且不能停用或删除当前登录账号。</div>
     </div>
     <div style="display:flex;flex-direction:column;gap:8px">${rows || '<div class="hint">暂无账号</div>'}</div>`;
   }
@@ -3468,10 +3512,12 @@
       const username = (pane.querySelector('#accNewUser').value || '').trim();
       const password = pane.querySelector('#accNewPw').value || '';
       const role = pane.querySelector('#accNewRole').value;
+      const expireAt = pane.querySelector('#accNewExpire').value || '';
       if (!username || !password) { toast('请填写用户名和初始密码', 'err'); return; }
+      if (!expireAt) { toast('请设置账号到期时间', 'err'); return; }
       createBtn.disabled = true;
       try {
-        await api('/api/accounts', { method: 'POST', body: { username, password, role, canAdd: pane.querySelector('#accNewAdd').checked, allowRelay: pane.querySelector('#accNewRelay').checked } });
+        await api('/api/accounts', { method: 'POST', body: { username, password, role, expireAt, canAdd: pane.querySelector('#accNewAdd').checked, allow302: pane.querySelector('#accNew302').checked, allowRelay: pane.querySelector('#accNewRelay').checked } });
         toast('账号已创建：' + username, 'ok', 2400);
         go('settings?tab=accounts');
       } catch (e) { toast(e.message || '创建失败', 'err', 4200); createBtn.disabled = false; }
@@ -3480,7 +3526,10 @@
       const t = e.target;
       if (t.classList.contains('acc-role')) { patch(t.dataset.uid, { role: t.value }, '角色已更新'); return; }
       if (t.classList.contains('acc-canadd')) { patch(t.dataset.uid, { canAdd: t.checked }, '权限已更新'); return; }
-      if (t.classList.contains('acc-relay')) { patch(t.dataset.uid, { allowRelay: t.checked }, '权限已更新'); }
+      if (t.classList.contains('acc-allow302')) { patch(t.dataset.uid, { allow302: t.checked }, '权限已更新'); return; }
+      if (t.classList.contains('acc-relay')) { patch(t.dataset.uid, { allowRelay: t.checked }, '权限已更新'); return; }
+      if (t.classList.contains('acc-exp')) { patch(t.dataset.uid, { expireAt: t.value }, '到期时间已更新'); return; }
+      if (t.classList.contains('acc-playmode')) { patch(t.dataset.uid, { playMode: t.value }, '默认播放方式已更新'); }
     });
     pane.addEventListener('click', async (e) => {
       const pwBtn = e.target.closest('[data-acc-pw]');
@@ -3512,22 +3561,18 @@
           <div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);margin-bottom:14px">
             <div style="font-weight:700;font-size:16px;margin-bottom:8px">${esc(u.username || '')} <span class="badge accent">${esc(ROLE_LABEL[u.role] || '')}</span></div>
             <div class="kv-line">浏览影视库与发现页：<b>${bool(true)}</b></div>
-            <div class="kv-line">播放视频：<b>${u.canPlay ? '是' : '否（访客仅浏览）'}</b></div>
+            <div class="kv-line">播放视频：<b>${u.canPlay ? '是' : '否（未授权播放）'}</b></div>
+            <div class="kv-line">302 直连播放：<b>${u.canDirect ? '允许' : '不允许'}</b></div>
+            <div class="kv-line">NAS 转发播放：<b>${u.canRelay ? '允许' : '不允许'}</b></div>
+            <div class="kv-line">默认播放方式：<b>${u.playMode === 'relay' ? 'NAS 转发' : '302 直连'}</b></div>
             <div class="kv-line">添加 / 转存资源：<b>${u.canAdd ? '是' : '否'}</b></div>
-            <div class="kv-line">NAS 纯转发播放：<b>${u.canRelay ? '是' : '否'}</b></div>
+            <div class="kv-line">账号到期时间：<b>${u.expireAt ? esc(fmtDate(u.expireAt)) : '—'}</b></div>
             <div class="kv-line" style="margin-bottom:0">后台配置与自动计划：<b>${u.isAdmin ? '是（管理员）' : '否（仅管理员可配置）'}</b></div>
           </div>
-          ${u.canPlay ? `<div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);margin-bottom:14px">
-            <div style="font-weight:700;margin-bottom:8px">我的默认播放方式</div>
-            <div class="field">
-              <select class="select" id="pfPlayMode" ${u.canRelay ? '' : 'disabled'}>
-                <option value="302" ${u.playMode !== 'relay' ? 'selected' : ''}>302 直连（推荐，视频流由 115 CDN 直发，不经 NAS）</option>
-                <option value="relay" ${u.playMode === 'relay' ? 'selected' : ''}>NAS 纯转发（不走 302，视频流经 NAS 转发）</option>
-              </select>
-              <div class="hint">${u.canRelay ? '在播放器内仍可手动切换；NAS 纯转发会占用服务器上传带宽。' : '当前账号未开通 NAS 纯转发权限，只能使用 302 直连；如需使用请联系管理员在「账号管理」中开启。'}</div>
-            </div>
-            <div class="form-actions"><button class="btn primary" id="pfPlaySave" ${u.canRelay ? '' : 'disabled'}>${ICON.check} 保存播放方式</button><span id="pfPlayResult"></span></div>
-          </div>` : `<div class="hint" style="margin-bottom:14px">访客账号仅可浏览影视库与发现页，不能播放或添加资源。</div>`}
+          <div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);margin-bottom:14px">
+            <div style="font-weight:700;margin-bottom:8px">播放权限（只读）</div>
+            <div class="hint" style="line-height:1.8">播放权限与默认播放方式由管理员在「账号管理」中设置，普通账号不能自行修改。${u.canPlay ? '' : '当前账号尚未开通任何播放方式，请联系管理员开启「允许 302 直连」或「允许 NAS 转发」。'}</div>
+          </div>
           <div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2)">
             <div style="font-weight:700;margin-bottom:8px">修改我的密码</div>
             <div class="form-grid">
@@ -3552,16 +3597,6 @@
       inp.type = show ? 'text' : 'password';
       b.innerHTML = show ? ICON.eyeOff : ICON.eye;
     }));
-    const pm = view.querySelector('#pfPlaySave');
-    if (pm) pm.addEventListener('click', async () => {
-      const box = view.querySelector('#pfPlayResult');
-      try {
-        const res = await api('/api/auth/prefs', { method: 'POST', body: { playMode: view.querySelector('#pfPlayMode').value } });
-        if (res.user) { S.auth.user = res.user; }
-        if (box) box.innerHTML = '<span class="test-result ok">已保存</span>';
-        toast('默认播放方式已保存', 'ok', 2200);
-      } catch (e) { if (box) box.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; toast(e.message, 'err'); }
-    });
     view.querySelector('#pfPwSave').addEventListener('click', async () => {
       const oldPw = view.querySelector('#pfPwOld').value, np = view.querySelector('#pfPwNew').value, np2 = view.querySelector('#pfPwNew2').value;
       const box = view.querySelector('#pfPwResult');
@@ -3597,6 +3632,12 @@
   function renderAuthScreen(expired = false) {
     const app = $('#app');
     const setup = !S.auth || !S.auth.configured;
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const defaultExpire = (() => {
+      const d = new Date();
+      d.setFullYear(d.getFullYear() + 1);
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    })();
     S.authScreen = true;
     app.innerHTML = `<div class="auth-page">
       <div class="auth-bg"></div>
@@ -3613,7 +3654,8 @@
             <div class="input-wrap"><input class="input" id="authPw" type="password" placeholder="${setup ? '设置 4–64 位密码' : '输入密码'}" autocomplete="${setup ? 'new-password' : 'current-password'}">
             <button class="reveal" type="button" id="authReveal">${ICON.eye}</button></div>
           </div>
-          ${setup ? `<div class="field"><label>确认密码</label><input class="input" id="authPw2" type="password" placeholder="再次输入密码" autocomplete="new-password"></div>` : ''}
+          ${setup ? `<div class="field"><label>确认密码</label><input class="input" id="authPw2" type="password" placeholder="再次输入密码" autocomplete="new-password"></div>
+          <div class="field"><label>管理员到期时间</label><input class="input" id="authExpire" type="date" value="${defaultExpire}"><div class="hint">所有账号（含管理员）都必须设置到期时间；到期后禁止登录，已有会话立即失效。</div></div>` : ''}
           <div class="auth-err hidden" id="authErr"></div>
           <button class="btn primary lg" id="authSubmit" type="submit" style="width:100%;margin-top:6px">${setup ? '创建管理员并进入' : '登录'}</button>
         </form>
@@ -3640,7 +3682,7 @@
       btn.disabled = true; btn.textContent = setup ? '正在创建…' : '正在登录…';
       err.classList.add('hidden');
       try {
-        const res = await api(setup ? '/api/auth/setup' : '/api/auth/login', { method: 'POST', body: { username, password: val } });
+        const res = await api(setup ? '/api/auth/setup' : '/api/auth/login', { method: 'POST', body: setup ? { username, password: val, expireAt: ($('#authExpire') || {}).value || '' } : { username, password: val } });
         S.authScreen = false;
         S.auth = { configured: true, authenticated: true, user: res.user || null };
         await bootApp();
@@ -3692,6 +3734,7 @@
     app.innerHTML = `<div style="min-height:100vh;display:grid;place-items:center"><div style="display:flex;flex-direction:column;align-items:center;gap:14px"><div class="brand-mark" style="width:52px;height:52px;font-size:24px;border-radius:15px">M</div><div class="spinner"></div><div style="color:var(--muted);font-size:13px">正在加载 MetaStream…</div></div></div>`;
     try {
       S.auth = await api('/api/auth/status');
+      if (S.auth && S.auth.ui) applyUI(S.auth.ui); // 登录页也跟随已保存的主题
       S.authScreen = false;
       if (!S.auth.configured) { renderAuthScreen(false); return; }
       if (!S.auth.authenticated) { renderAuthScreen(false); return; }

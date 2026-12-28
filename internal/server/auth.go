@@ -56,11 +56,25 @@ func (a *authIdentity) IsAdmin() bool {
 	return a.User != nil && a.User.Role == store.RoleAdmin
 }
 
+// CanDirect reports whether the identity may use 115 CDN 302 direct playback.
+// Members need the explicit allow302 grant from an admin.
+func (a *authIdentity) CanDirect() bool {
+	if a == nil {
+		return false
+	}
+	if a.IsAdmin() {
+		return true
+	}
+	return a.User != nil && a.User.Role == store.RoleMember && a.User.Allow302
+}
+
+// CanPlay reports whether the identity may play at all: a member needs at
+// least one of the playback grants (302 direct or NAS relay).
 func (a *authIdentity) CanPlay() bool {
 	if a == nil {
 		return false
 	}
-	return a.IsAdmin() || (a.User != nil && a.User.Role == store.RoleMember)
+	return a.IsAdmin() || a.CanDirect() || a.CanRelay()
 }
 
 func (a *authIdentity) CanAdd() bool {
@@ -90,7 +104,21 @@ func (a *authIdentity) PlayMode() string {
 	if a.System {
 		return "302"
 	}
-	if a.CanRelay() && a.User != nil && a.User.PlayMode == "relay" {
+	canDirect, canRelay := a.CanDirect(), a.CanRelay()
+	if a.IsAdmin() && a.User != nil {
+		// Admin may pick either mode freely.
+		if a.User.PlayMode == "relay" {
+			return "relay"
+		}
+		return "302"
+	}
+	if canRelay && !canDirect {
+		return "relay"
+	}
+	if canDirect && !canRelay {
+		return "302"
+	}
+	if canRelay && canDirect && a.User != nil && a.User.PlayMode == "relay" {
 		return "relay"
 	}
 	return "302"
@@ -171,8 +199,10 @@ func (s *Server) ensureAdminAccount() {
 			Salt:         salt,
 			Role:         store.RoleAdmin,
 			CanAdd:       true,
+			Allow302:     true,
 			AllowRelay:   true,
 			PlayMode:     "302",
+			ExpireAt:     time.Now().Add(store.DefaultAccountTTL),
 			TokenVersion: 1,
 			CreatedAt:    time.Now(),
 		}
@@ -249,7 +279,7 @@ func (s *Server) sessionIdentity(r *http.Request) *authIdentity {
 			return nil
 		}
 		u, err := s.st.GetUser(uid)
-		if err != nil || u == nil || u.Disabled || u.TokenVersion != ver {
+		if err != nil || u == nil || u.Disabled || u.TokenVersion != ver || u.Expired(time.Now()) {
 			return nil
 		}
 		return &authIdentity{User: u}
@@ -264,7 +294,7 @@ func (s *Server) sessionIdentity(r *http.Request) *authIdentity {
 			return nil
 		}
 		u, err := s.st.GetAdminUser()
-		if err != nil || u == nil {
+		if err != nil || u == nil || u.Expired(time.Now()) {
 			return nil
 		}
 		return &authIdentity{User: u, ViaLegacy: true}
@@ -366,7 +396,7 @@ func authorizeAPI(r *http.Request, id *authIdentity) (bool, string) {
 	m := r.Method
 	seg := strings.Split(strings.Trim(p, "/"), "/")
 
-	if m == http.MethodPost && (p == "/api/auth/password" || p == "/api/auth/prefs") {
+	if m == http.MethodPost && p == "/api/auth/password" {
 		return true, ""
 	}
 	if m == http.MethodGet {
@@ -385,8 +415,13 @@ func authorizeAPI(r *http.Request, id *authIdentity) (bool, string) {
 	// Member (or admin handled above).
 	if len(seg) >= 4 && seg[0] == "api" && seg[1] == "play" {
 		switch seg[3] {
-		case "info", "direct", "frame":
+		case "info", "frame":
 			return true, ""
+		case "direct":
+			if id.CanDirect() {
+				return true, ""
+			}
+			return false, "当前账号未开通 302 直连播放权限，请联系管理员在账号管理中开启"
 		case "proxy", "stream":
 			if id.CanRelay() {
 				return true, ""
@@ -453,14 +488,16 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 // frontend for permission-aware rendering. Permission fields are effective
 // values (already folded with the role).
 type authUserView struct {
-	ID       string `json:"id"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	IsAdmin  bool   `json:"isAdmin"`
-	CanPlay  bool   `json:"canPlay"`
-	CanAdd   bool   `json:"canAdd"`
-	CanRelay bool   `json:"canRelay"`
-	PlayMode string `json:"playMode"`
+	ID        string    `json:"id"`
+	Username  string    `json:"username"`
+	Role      string    `json:"role"`
+	IsAdmin   bool      `json:"isAdmin"`
+	CanPlay   bool      `json:"canPlay"`
+	CanDirect bool      `json:"canDirect"`
+	CanAdd    bool      `json:"canAdd"`
+	CanRelay  bool      `json:"canRelay"`
+	PlayMode  string    `json:"playMode"`
+	ExpireAt  time.Time `json:"expireAt,omitempty"`
 }
 
 func authUserViewOf(id *authIdentity) *authUserView {
@@ -469,14 +506,16 @@ func authUserViewOf(id *authIdentity) *authUserView {
 	}
 	u := id.User
 	return &authUserView{
-		ID:       u.ID,
-		Username: u.Username,
-		Role:     u.Role,
-		IsAdmin:  id.IsAdmin(),
-		CanPlay:  id.CanPlay(),
-		CanAdd:   id.CanAdd(),
-		CanRelay: id.CanRelay(),
-		PlayMode: id.PlayMode(),
+		ID:        u.ID,
+		Username:  u.Username,
+		Role:      u.Role,
+		IsAdmin:   id.IsAdmin(),
+		CanPlay:   id.CanPlay(),
+		CanDirect: id.CanDirect(),
+		CanAdd:    id.CanAdd(),
+		CanRelay:  id.CanRelay(),
+		PlayMode:  id.PlayMode(),
+		ExpireAt:  u.ExpireAt,
 	}
 }
 
@@ -487,6 +526,8 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		"configured":    configured,
 		"authenticated": configured && id != nil,
 		"setupRequired": !configured,
+		// Public appearance settings let the login screen follow the saved theme.
+		"ui": s.cfg().UI,
 	}
 	if configured && id != nil {
 		if uv := authUserViewOf(id); uv != nil {
@@ -518,6 +559,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		ExpireAt string `json:"expireAt"`
 	}
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
@@ -536,6 +578,14 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
+	expireAt, emsg := parseAccountExpiry(in.ExpireAt)
+	if emsg != "" {
+		writeErr(w, 400, emsg)
+		return
+	}
+	if expireAt.IsZero() {
+		expireAt = time.Now().Add(store.DefaultAccountTTL)
+	}
 	salt := store.RandomHex(16)
 	secret := store.RandomHex(32)
 	u := &store.User{
@@ -545,8 +595,10 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		Salt:         salt,
 		Role:         store.RoleAdmin,
 		CanAdd:       true,
+		Allow302:     true,
 		AllowRelay:   true,
 		PlayMode:     "302",
+		ExpireAt:     expireAt,
 		TokenVersion: 1,
 		CreatedAt:    time.Now(),
 	}
@@ -595,6 +647,12 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		recordLoginFail(ip)
 		s.log().Warn("audit", "停用账号尝试登录", map[string]any{"username": u.Username, "ip": ip, "requestId": requestIDFrom(r)})
 		writeErr(w, 403, "账号已停用，请联系管理员")
+		return
+	}
+	if u.Expired(time.Now()) {
+		recordLoginFail(ip)
+		s.log().Warn("audit", "到期账号尝试登录", map[string]any{"username": u.Username, "ip": ip, "requestId": requestIDFrom(r)})
+		writeErr(w, 403, "账号已到期，请联系管理员续期")
 		return
 	}
 	if legacy {
@@ -673,11 +731,16 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAuthPrefs updates the personal playback preference (302 direct vs NAS
-// pure relay). Relay requires the account to have the relay permission.
+// pure relay). Only admins may pick their own default mode; member defaults
+// are assigned by an admin in the account manager.
 func (s *Server) handleAuthPrefs(w http.ResponseWriter, r *http.Request) {
 	id := s.sessionIdentity(r)
 	if id == nil || id.User == nil {
 		writeErr(w, 401, "请先登录")
+		return
+	}
+	if !id.IsAdmin() {
+		writeErr(w, 403, "默认播放方式由管理员在「账号管理」中设置")
 		return
 	}
 	var in struct {

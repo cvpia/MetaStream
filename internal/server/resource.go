@@ -454,6 +454,11 @@ func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, 
 		if strings.HasPrefix(it.Backdrop, "http") {
 			it.Backdrop = s.proxyImg(it.Backdrop)
 		}
+		if it.Poster == "" || it.Backdrop == "" {
+			// Let the next metadata pass fetch artwork right away instead of
+			// waiting out the cooldown.
+			it.MetaAt = time.Time{}
+		}
 		if mediaType == "tv" {
 			se, ep := parseSeasonEpisode(v.Name)
 			if se > 0 {
@@ -469,6 +474,7 @@ func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, 
 	if err := s.st.UpsertLibrary(items...); err != nil {
 		return nil, fmt.Errorf("保存影视库失败：%w", err)
 	}
+	s.ensureLibraryMeta()
 	return items, nil
 }
 

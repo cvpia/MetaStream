@@ -573,9 +573,10 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 	seenMemo := s.st.AutoPlanSeenMap()
 
 	// 1) 扫描阶段：先把所有启用规则（豆瓣与 TMDB）的发现列表都取回来，
+	//    每条规则持续翻页直到最后一页/空页（翻的是豆瓣/TMDB，不访问聚影），
 	//    合成一个候选队列。相同影片只保留一条（优先用 TMDB 条目补全），
-	//    之前已转存 / 已跳过 / 失败冷却中的影片直接过滤（不访问聚影、不占
-	//    配额），影视库已有影片在扫描阶段同样丢弃，后续按列表顺序访问聚影。
+	//    之前已转存 / 已跳过 / 失败冷却中的影片直接过滤；影视库已有的影片
+	//    一律在扫描阶段丢弃（只把影视库里没有的送入后续聚影访问）。
 	ruleNames := make([]string, len(cfg.Rules))
 	q := newAutoPlanQueue(seenMemo)
 	for ri, rule := range cfg.Rules {
@@ -583,31 +584,46 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		if !rule.Enabled || ctx.Err() != nil {
 			continue
 		}
-		dctx, dcancel := context.WithTimeout(ctx, 35*time.Second)
-		items, _, _, _, err := s.fetchDiscover(dctx, s.ruleQuery(rule))
-		dcancel()
-		if err != nil {
-			s.pushAutoHistory(AutoPlanHistoryItem{RuleName: ruleNames[ri], Action: "failed", Reason: err.Error()})
-			s.log().Warn("autoplan", "发现页扫描失败", map[string]any{"rule": ruleNames[ri], "source": rule.Source, "error": err.Error()})
-			continue
-		}
-		s.log().Info("autoplan", "发现列表已获取", map[string]any{
-			"rule": ruleNames[ri], "source": rule.Source, "mediaType": rule.MediaType, "items": len(items),
-		})
-		for _, it := range items {
-			q.add(it, rule, ri, idx, cfg.OnlyMissing)
+		page := 1
+		for {
+			if ctx.Err() != nil {
+				break
+			}
+			dq := s.ruleQuery(rule)
+			dq.Set("page", strconv.Itoa(page))
+			dctx, dcancel := context.WithTimeout(ctx, 35*time.Second)
+			items, curPage, totalPages, total, err := s.fetchDiscover(dctx, dq)
+			dcancel()
+			if err != nil {
+				s.pushAutoHistory(AutoPlanHistoryItem{RuleName: ruleNames[ri], Action: "failed", Reason: err.Error()})
+				s.log().Warn("autoplan", "发现页扫描失败", map[string]any{"rule": ruleNames[ri], "source": rule.Source, "page": page, "error": err.Error()})
+				break
+			}
+			if len(items) == 0 {
+				break
+			}
+			for _, it := range items {
+				q.add(it, rule, ri, idx, true)
+			}
+			s.log().Info("autoplan", "发现列表已获取", map[string]any{
+				"rule": ruleNames[ri], "source": rule.Source, "mediaType": rule.MediaType,
+				"page": curPage, "totalPages": totalPages, "total": total, "items": len(items),
+			})
+			if totalPages > 0 && page >= totalPages {
+				break
+			}
+			if totalPages <= 0 && page >= 500 {
+				break
+			}
+			page++
 		}
 	}
 	queue := q.items
 	if q.skippedExisting > 0 {
-		s.autoMu.Lock()
-		s.autoStatus.Skipped += q.skippedExisting
-		s.autoMu.Unlock()
 		s.log().Info("autoplan", "扫描阶段跳过影视库已有影片", map[string]any{"count": q.skippedExisting})
 	}
 	if q.skippedCached > 0 {
 		s.autoMu.Lock()
-		s.autoStatus.Skipped += q.skippedCached
 		s.autoStatus.CachedSkip = q.skippedCached
 		s.autoMu.Unlock()
 		s.log().Info("autoplan", "扫描阶段命中已跳过缓存", map[string]any{"count": q.skippedCached})
@@ -638,10 +654,10 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 			continue
 		}
 		// 已被扫描阶段过滤的已入库影片不会走到这里；这里只兜底处理本轮
-		// 刚转存入库后剩余的重复条目——同样不消耗任何配额，也不访问聚影。
-		if cfg.OnlyMissing && idx.matchUnified(it) {
+		// 刚转存入库后剩余的重复条目——同样不消耗任何配额，也不访问聚影，
+		// 不写入执行记录（只入库影视库没有的影片）。
+		if idx.matchUnified(it) {
 			s.noteAutoSeen(cfg.DryRun, it, rn, "existing", "影视库已有该片", time.Now().Add(autoExistTTL))
-			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "skipped", Reason: "影视库已有该片"})
 			continue
 		}
 
@@ -742,6 +758,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 			"kind": resKind(*best), "priority": prioDesc,
 		})
 		idx = buildLibraryIndex(s.st)
+		s.ensureLibraryMeta()
 	}
 	return s.autoStatusSnapshot(), nil
 }
@@ -802,15 +819,14 @@ func (s *Server) handleAutoPlanSave(w http.ResponseWriter, r *http.Request) {
 		cur.ScanIntervalSec = *in.ScanIntervalSec
 	}
 	if in.MaxPerRun != nil {
-		if *in.MaxPerRun < 1 || *in.MaxPerRun > 50 {
-			writeErr(w, 400, "每轮最多转存数需在 1–50 之间")
+		if *in.MaxPerRun < 1 {
+			writeErr(w, 400, "每轮最多转存数至少为 1（不设上限）")
 			return
 		}
 		cur.MaxPerRun = *in.MaxPerRun
 	}
-	if in.OnlyMissing != nil {
-		cur.OnlyMissing = *in.OnlyMissing
-	}
+	// 始终只入库影视库里没有的影片，不再允许关闭。
+	cur.OnlyMissing = true
 	if in.DryRun != nil {
 		cur.DryRun = *in.DryRun
 	}
