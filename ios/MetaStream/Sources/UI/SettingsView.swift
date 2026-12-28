@@ -1246,7 +1246,7 @@ struct LogsPane: View {
 
             if !data.files.files.isEmpty {
                 SettingsCard(title: "日志文件（\(data.files.fileCount)）", subtitle: "存储目录：\(data.files.dir)", theme: theme) {
-                    ForEach(data.files.files) { f in
+                    ForEach(data.files.files, id: \.name) { f in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(f.name).font(.system(size: 12.5, weight: .medium)).foregroundColor(theme.text)

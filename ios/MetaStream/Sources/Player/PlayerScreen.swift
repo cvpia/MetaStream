@@ -494,7 +494,7 @@ struct PlayerScreen: View {
             }
             if let vers = controller.info?.versions, !vers.isEmpty {
                 Section("多版本（\(vers.count)）") {
-                    ForEach(vers) { v in
+                    ForEach(vers, id: \.id) { v in
                         Button {
                             if v.id != controller.id { switchToItem(v.id) }
                         } label: {
