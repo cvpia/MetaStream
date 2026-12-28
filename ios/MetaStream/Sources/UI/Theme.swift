@@ -40,16 +40,17 @@ struct ThemeColors {
         if !acc.hasPrefix("#") || acc.count != 7 { acc = "#00c8a0" }
         self.accent = Color(hex: acc)
         self.accentHex = acc
-        self.glass = !(ui.bgImage ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+        let g = !ui.bgImage.trimmingCharacters(in: .whitespaces).isEmpty
+        self.glass = g
 
-        let bgc = ui.bgColor?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        let bgc = ui.bgColor.trimmingCharacters(in: .whitespaces).lowercased()
         self.bgColorHex = bgc.range(of: "^#[0-9a-f]{6}$", options: .regularExpression) != nil ? bgc : ""
 
-        if glass {
+        if g {
             self.light = ui.theme == "light" ? true : (ui.theme == "dark" ? false : UITraitCollection.current.userInterfaceStyle == .light)
         } else if !self.bgColorHex.isEmpty {
             var v: UInt64 = 0
-            Scanner(string: String(bgc.dropFirst())).scanHexInt64(&v)
+            _ = Scanner(string: String(bgc.dropFirst())).scanHexInt64(&v)
             let r = Double((v >> 16) & 0xFF) / 255.0, g = Double((v >> 8) & 0xFF) / 255.0, b = Double(v & 0xFF) / 255.0
             self.light = (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.52
         } else {
@@ -145,8 +146,8 @@ struct AppBackground: View {
         GeometryReader { geo in
             ZStack {
                 theme.bg.ignoresSafeArea()
-                if theme.glass, let path = theme.ui.bgImage, !path.isEmpty {
-                    CachedImageView(path: path, contentMode: .fill, showPlaceholder: false)
+                if theme.glass, !theme.ui.bgImage.isEmpty {
+                    CachedImageView(path: theme.ui.bgImage, contentMode: .fill, showPlaceholder: false)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
                         .overlay(

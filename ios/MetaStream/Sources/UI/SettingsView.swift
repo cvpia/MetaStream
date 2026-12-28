@@ -307,15 +307,15 @@ struct AppearancePane: View {
             }
 
             SettingsCard(title: "液态玻璃背景图", subtitle: "上传一张高清壁纸开启液态玻璃毛玻璃卡片效果；移除后回到纯色主题。", theme: theme) {
-                if let path = state.ui.bgImage, !path.isEmpty {
-                    CachedImageView(path: path, contentMode: .fill).frame(height: 140).clipShape(RoundedRectangle(cornerRadius: 10))
+                if !state.ui.bgImage.isEmpty {
+                    CachedImageView(path: state.ui.bgImage, contentMode: .fill).frame(height: 140).clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 HStack(spacing: 10) {
                     PhotosPicker(selection: $photoItem, matching: .images, photoLibrary: .shared()) {
                         Text(busy ? "上传中…" : "从相册选择并上传").font(.system(size: 13, weight: .semibold)).foregroundColor(.black)
                             .padding(.horizontal, 14).padding(.vertical, 9).background(theme.accent).clipShape(Capsule())
                     }
-                    if state.ui.bgImage?.isEmpty == false {
+                    if !state.ui.bgImage.isEmpty {
                         SecondaryAction(title: "移除背景图", theme: theme, roleDanger: true, enabled: !busy) {
                             Task {
                                 busy = true
@@ -330,7 +330,7 @@ struct AppearancePane: View {
                 }
             }
         }
-        .onAppear { bgColorDraft = state.ui.bgColor ?? "" }
+        .onAppear { bgColorDraft = state.ui.bgColor }
         .onChange(of: photoItem) { item in
             guard let item else { return }
             Task {

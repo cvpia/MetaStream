@@ -139,9 +139,9 @@ final class PlayerController: NSObject, ObservableObject {
 
     init(id: String) {
         self.id = id
-        self.quality = prefs.quality
-        self.rate = prefs.rate
-        self.colorFix = prefs.colorFix
+        self.quality = PlayerPrefs(device: "mobile").quality
+        self.rate = PlayerPrefs(device: "mobile").rate
+        self.colorFix = PlayerPrefs(device: "mobile").colorFix
 
         let p = VLCMediaPlayer()
         p.delegate = nil // assigned after super.init
@@ -159,7 +159,7 @@ final class PlayerController: NSObject, ObservableObject {
 
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.allowAirPlay, .allowBluetoothA2DP])
         try? AVAudioSession.sharedInstance().setActive(true)
-        self.player.audio?.volume = Int32((prefs.volume * 100).rounded())
+        self.player.audio.volume = Int32((prefs.volume * 100).rounded())
         self.player.rate = Float(rate)
 
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -723,7 +723,7 @@ final class PlayerController: NSObject, ObservableObject {
     func setVolume(_ v: Float) {
         let vv = min(1, max(0, v))
         prefs.volume = vv
-        player.audio?.volume = Int32((vv * 100).rounded())
+        player.audio.volume = Int32((vv * 100).rounded())
     }
 
     func currentVolume() -> Float { prefs.volume }
@@ -733,7 +733,7 @@ final class PlayerController: NSObject, ObservableObject {
     }
 
     func setDolbyPassthrough(_ on: Bool) {
-        player.audio?.passthrough = on
+        player.audio.passthrough = on
         prefsAutoDolby(on)
     }
     private func prefsAutoDolby(_ on: Bool) {
@@ -991,7 +991,7 @@ final class PlayerController: NSObject, ObservableObject {
 
     private var lastTrackCount = -1
     private func refreshEmbeddedTracksIfNeeded() {
-        let cnt = player.videoSubTitlesIndexes?.count ?? 0
+        let cnt = player.videoSubTitlesIndexes.count
         if cnt != lastTrackCount {
             lastTrackCount = cnt
             refreshEmbeddedTracks()
