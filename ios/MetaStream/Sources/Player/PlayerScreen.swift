@@ -526,7 +526,7 @@ struct PlayerScreen: View {
     @State private var subSearchMode = "auto"
 
     private var subtitlesSheet: some View {
-        let sub = controller.subs
+        let sub = controller.subs!
         return List {
             Section("当前字幕") {
                 HStack {

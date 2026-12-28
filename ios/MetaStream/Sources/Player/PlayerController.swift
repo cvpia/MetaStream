@@ -107,7 +107,7 @@ final class PlayerController: NSObject, ObservableObject {
     @Published var resumeNotice: String = ""
 
     let player: VLCMediaPlayer
-    let subs: SubtitleController
+    var subs: SubtitleController!
     var onEndedPlayNext: ((String) -> Void)?
     var onCloseRequest: (() -> Void)?
 
