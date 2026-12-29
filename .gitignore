@@ -25,3 +25,11 @@
 !/internal/media/bundled/README.md
 
 /dist/
+
+# workbuddy local scratch / local toolchain (not part of repo)
+/.workbuddy/tmp/
+/.workbuddy/xtool-local/
+
+# local ios branch leftovers (ios/ source lives on the ios branch; these are downloaded build deps)
+/ios/Vendor/
+/ios/.github-tmp/
