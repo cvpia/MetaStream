@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +63,7 @@ func TestPlayInfoDefaultsTo302ForMKV(t *testing.T) {
 	}
 }
 
-func TestPlayDirectISOForwardsSTRMKeyToStream(t *testing.T) {
+func TestPlayDirectISOForwardsSTRMKeyToRawStream(t *testing.T) {
 	st, err := store.Open(t.TempDir() + "/config.json")
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -79,7 +81,7 @@ func TestPlayDirectISOForwardsSTRMKeyToStream(t *testing.T) {
 	if rec.Code != http.StatusFound {
 		t.Fatalf("expected 302, got %d body=%s", rec.Code, rec.Body.String())
 	}
-	if got, want := rec.Header().Get("Location"), "/api/play/iso1/stream?key=test%2Bsecret"; got != want {
+	if got, want := rec.Header().Get("Location"), "http://nas.local/api/play/iso1/iso/raw?key=test%2Bsecret"; got != want {
 		t.Fatalf("ISO redirect dropped STRM key: got %q want %q", got, want)
 	}
 	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
@@ -87,6 +89,59 @@ func TestPlayDirectISOForwardsSTRMKeyToStream(t *testing.T) {
 	}
 	if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
 		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
+	}
+}
+
+func TestPlayDirectFallsBackToProxyForBadPlayerUA(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	// Empty pickcode makes downURLForUA fail immediately without touching 115.
+	item := store.LibItem{ID: "mp2", FileName: "a.mkv"}
+	_ = st.Update(func(d *store.Data) {
+		d.Config.Auth.Secret = "test-secret"
+		d.Library = []store.LibItem{item}
+	})
+	s := New(st)
+	req := httptest.NewRequest(http.MethodGet, "http://nas.local/api/play/mp2/direct?key=test%2Bsecret", nil)
+	req.SetPathValue("id", item.ID)
+	req.Header.Set("User-Agent", "PotPlayer/1.7.22000")
+	rec := httptest.NewRecorder()
+	s.handlePlayDirect(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 fallback to proxy, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got, want := rec.Header().Get("Location"), "http://nas.local/api/play/mp2/proxy?key=test%2Bsecret"; got != want {
+		t.Fatalf("proxy fallback dropped key: got %q want %q", got, want)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+}
+
+func TestPlayDirectNoUserAgentUsesProxy(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	item := store.LibItem{ID: "mp3", PickCode: "pc-mp-3", FileName: "a.mkv"}
+	_ = st.Update(func(d *store.Data) {
+		d.Library = []store.LibItem{item}
+	})
+	s := New(st)
+	req := httptest.NewRequest(http.MethodGet, "http://nas.local/api/play/mp3/direct?key=k1", nil)
+	req.SetPathValue("id", item.ID)
+	req.Header.Del("User-Agent")
+	rec := httptest.NewRecorder()
+	s.handlePlayDirect(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 to proxy, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got, want := rec.Header().Get("Location"), "http://nas.local/api/play/mp3/proxy?key=k1"; got != want {
+		t.Fatalf("Location = %q want %q", got, want)
 	}
 }
 
@@ -123,5 +178,87 @@ func TestPlayDirectCacheIsolatedByUserAgent(t *testing.T) {
 		if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
 			t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
 		}
+	}
+}
+
+func TestPlayProxySupportsRangeAndHead(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 1024) // 16 KiB
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "a.mp4", time.Time{}, bytes.NewReader(payload))
+	}))
+	t.Cleanup(cdn.Close)
+
+	st, err := store.Open(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	item := store.LibItem{ID: "p1", PickCode: "pc-p-1", FileName: "a.mp4"}
+	_ = st.Update(func(d *store.Data) {
+		d.Library = []store.LibItem{item}
+	})
+	s := New(st)
+	s.downs[item.ID] = map[string]*downEntry{
+		playUA: {url: cdn.URL, expiresAt: time.Now().Add(time.Minute)},
+	}
+
+	// Range GET must be forwarded with 206 and Accept-Ranges exposed.
+	req := httptest.NewRequest(http.MethodGet, "http://nas.local/api/play/p1/proxy?key=k", nil)
+	req.SetPathValue("id", item.ID)
+	req.Header.Set("Range", "bytes=100-199")
+	rec := httptest.NewRecorder()
+	s.handlePlayProxy(rec, req)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("range status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload[100:200]) {
+		t.Fatalf("range body mismatch")
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("Accept-Ranges = %q, want bytes", got)
+	}
+	if got, want := rec.Header().Get("Content-Range"), "bytes 100-199/16384"; got != want {
+		t.Fatalf("Content-Range = %q, want %q", got, want)
+	}
+
+	// HEAD must return headers only.
+	req = httptest.NewRequest(http.MethodHead, "http://nas.local/api/play/p1/proxy?key=k", nil)
+	req.SetPathValue("id", item.ID)
+	rec = httptest.NewRecorder()
+	s.handlePlayProxy(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HEAD status=%d", rec.Code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("HEAD returned %d body bytes", rec.Body.Len())
+	}
+	if got, want := rec.Header().Get("Content-Length"), strconv.Itoa(len(payload)); got != want {
+		t.Fatalf("HEAD Content-Length = %q, want %q", got, want)
+	}
+}
+
+func TestPlayStreamHeadDoesNotStartFFmpeg(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	item := store.LibItem{ID: "v1", PickCode: "pc-v-1", FileName: "a.mkv"}
+	_ = st.Update(func(d *store.Data) {
+		d.Library = []store.LibItem{item}
+	})
+	s := New(st)
+	req := httptest.NewRequest(http.MethodHead, "http://nas.local/api/play/v1/stream?key=k", nil)
+	req.SetPathValue("id", item.ID)
+	rec := httptest.NewRecorder()
+	s.handlePlayStream(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HEAD status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "video/mp4" {
+		t.Fatalf("Content-Type = %q, want video/mp4", got)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("HEAD returned %d body bytes", rec.Body.Len())
 	}
 }

@@ -207,7 +207,7 @@ func (s *Server) writeSTRM(r *http.Request, cfg store.Config, it *store.LibItem)
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return ""
 	}
-	content := strings.TrimRight(baseURL(r, cfg), "/") + "/api/play/" + it.ID + "/direct"
+	content := strings.TrimRight(strmBaseURL(r, cfg), "/") + "/api/play/" + it.ID + "/direct"
 	if cfg.Auth.Secret != "" {
 		content += "?key=" + cfg.Auth.Secret
 	}

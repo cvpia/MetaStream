@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,7 @@ import (
 
 	"golift.io/udf"
 
+	"meta/internal/media"
 	"meta/internal/store"
 )
 
@@ -34,6 +36,7 @@ const (
 	isoRangeCacheMax  = 8       // 每个播放会话缓存的块数上限（16 MiB）
 	isoPlanTTL        = time.Hour
 	isoPlanFailTTL    = 2 * time.Minute
+	isoRawTTL         = 2 * time.Hour
 	isoMountTTL       = 6 * time.Hour
 	isoCacheTTL       = 24 * time.Hour
 	isoPartTTL        = 2 * time.Hour
@@ -685,6 +688,125 @@ type isoPlanCache struct {
 	err    string
 	ranges []ISOPlanRange
 	total  int64
+}
+
+// isoRawEntry keeps an opened virtual M2TS/VOB stream so generic players that
+// issue many Range requests (seek, probes) do not re-parse the UDF filesystem
+// from the CDN on every request.
+type isoRawEntry struct {
+	key    string
+	stream *isoStream
+	at     time.Time
+	cancel context.CancelFunc
+}
+
+// isoRawCall deduplicates concurrent first-time ISO opens triggered by a
+// player's parallel HEAD / Range probe requests.
+type isoRawCall struct {
+	done chan struct{}
+	st   *isoStream
+	err  error
+}
+
+func (s *Server) openISORawStream(cfg store.Config, item *store.LibItem) (*isoStream, error) {
+	key := fmt.Sprintf("%s|%d", item.PickCode, item.Size)
+	now := time.Now()
+	s.isoRawMu.Lock()
+	if s.isoRaws == nil {
+		s.isoRaws = map[string]*isoRawEntry{}
+	}
+	if s.isoRawOpen == nil {
+		s.isoRawOpen = map[string]*isoRawCall{}
+	}
+	if e := s.isoRaws[item.ID]; e != nil && e.key == key && now.Sub(e.at) < isoRawTTL {
+		e.at = now
+		st := e.stream
+		s.isoRawMu.Unlock()
+		return st, nil
+	}
+	if call := s.isoRawOpen[item.ID]; call != nil {
+		s.isoRawMu.Unlock()
+		<-call.done
+		return call.st, call.err
+	}
+	call := &isoRawCall{done: make(chan struct{})}
+	s.isoRawOpen[item.ID] = call
+	for id, e := range s.isoRaws {
+		if now.Sub(e.at) > isoRawTTL {
+			delete(s.isoRaws, id)
+			if e.cancel != nil {
+				e.cancel()
+			}
+		}
+	}
+	s.isoRawMu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(60*time.Second, cancel)
+	st, err := s.openISOStream(ctx, cfg, item)
+	stopped := timer.Stop()
+	if !stopped || err != nil {
+		cancel()
+	}
+	if !stopped && err == nil {
+		err = errors.New("解析 ISO 超时")
+	}
+	s.isoRawMu.Lock()
+	delete(s.isoRawOpen, item.ID)
+	call.st, call.err = st, err
+	if err == nil {
+		if old := s.isoRaws[item.ID]; old != nil && old.cancel != nil {
+			old.cancel()
+		}
+		s.isoRaws[item.ID] = &isoRawEntry{key: key, stream: st, at: time.Now(), cancel: cancel}
+	}
+	close(call.done)
+	s.isoRawMu.Unlock()
+	return st, err
+}
+
+// handleISORawStream exposes the ISO's main M2TS/VOB stream as a regular
+// seekable HTTP resource with Range/HEAD support for third-party players
+// (Emby/Jellyfin/VLC/Infuse/PotPlayer). It does not start FFmpeg.
+func (s *Server) handleISORawStream(w http.ResponseWriter, r *http.Request) {
+	if idn := s.currentIdentity(r); !idn.CanRelay() {
+		writeErr(w, http.StatusForbidden, "当前账号未开通 NAS 纯转发权限，请联系管理员在账号管理中开启")
+		return
+	}
+	id := r.PathValue("id")
+	item, cfg := s.findItem(id)
+	if item == nil {
+		writeErr(w, http.StatusNotFound, "影视库中不存在该文件")
+		return
+	}
+	if !media.IsISO(item.FileName) {
+		writeErr(w, http.StatusBadRequest, "该文件不是 ISO 光盘镜像")
+		return
+	}
+	st, err := s.openISORawStream(cfg, item)
+	if err != nil {
+		log.Printf("play iso raw %s: open failed, fallback to stream: %v", id, err)
+		target := strmBaseURL(r, cfg) + "/api/play/" + id + "/stream"
+		if key := r.URL.Query().Get("key"); key != "" {
+			target += "?key=" + url.QueryEscape(key)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+	serveISORawStream(w, r, st)
+}
+
+func serveISORawStream(w http.ResponseWriter, r *http.Request, st *isoStream) {
+	mime, name := "video/mp2t", "video.m2ts"
+	if strings.HasPrefix(strings.ToUpper(st.name), "VIDEO_TS/") {
+		mime, name = "video/mpeg", "video.mpg"
+	}
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", `inline; filename="`+name+`"`)
+	sr := io.NewSectionReader(st, 0, st.total)
+	http.ServeContent(w, r, name, time.Time{}, sr)
 }
 
 // handleISOClientPlan returns a signed CDN URL plus the physical extent map.

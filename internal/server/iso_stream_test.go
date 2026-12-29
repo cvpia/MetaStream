@@ -201,3 +201,87 @@ func TestISOVirtualHandlerSupportsRange(t *testing.T) {
 		t.Fatalf("unregister should cancel the mount context")
 	}
 }
+
+func TestServeISORawStreamSupportsRangeAndHead(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64 KiB
+	st := newISOStream("BDMV/STREAM/00000.m2ts", []isoStreamSegment{{r: fakeSegment{data: payload}, size: int64(len(payload))}})
+
+	// Full GET.
+	req := httptest.NewRequest(http.MethodGet, "http://nas.local/api/play/iso1/iso/raw?key=k", nil)
+	rec := httptest.NewRecorder()
+	serveISORawStream(rec, req, st)
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("full request: code=%d len=%d", rec.Code, rec.Body.Len())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "video/mp2t" {
+		t.Fatalf("Content-Type = %q, want video/mp2t", got)
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("Accept-Ranges = %q, want bytes", got)
+	}
+
+	// HEAD probe (third-party players send HEAD before playback).
+	req = httptest.NewRequest(http.MethodHead, "http://nas.local/api/play/iso1/iso/raw?key=k", nil)
+	rec = httptest.NewRecorder()
+	serveISORawStream(rec, req, st)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HEAD status=%d", rec.Code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("HEAD returned %d body bytes", rec.Body.Len())
+	}
+	if got := rec.Header().Get("Content-Length"); got != "65536" {
+		t.Fatalf("HEAD Content-Length = %q, want 65536", got)
+	}
+
+	// Range GET (seek).
+	req = httptest.NewRequest(http.MethodGet, "http://nas.local/api/play/iso1/iso/raw?key=k", nil)
+	req.Header.Set("Range", "bytes=1000-1999")
+	rec = httptest.NewRecorder()
+	serveISORawStream(rec, req, st)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("range status=%d", rec.Code)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload[1000:2000]) {
+		t.Fatalf("range body mismatch")
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes 1000-1999/65536" {
+		t.Fatalf("Content-Range = %q", got)
+	}
+
+	// DVD stream uses MPEG content type.
+	dvd := newISOStream("VIDEO_TS/VTS_01", []isoStreamSegment{{r: fakeSegment{data: payload[:128]}, size: 128}})
+	req = httptest.NewRequest(http.MethodHead, "http://nas.local/api/play/iso2/iso/raw?key=k", nil)
+	rec = httptest.NewRecorder()
+	serveISORawStream(rec, req, dvd)
+	if got := rec.Header().Get("Content-Type"); got != "video/mpeg" {
+		t.Fatalf("DVD Content-Type = %q, want video/mpeg", got)
+	}
+}
+
+func TestISORawHandlerValidatesItem(t *testing.T) {
+	st := newAuthStore(t)
+	_ = st.Update(func(d *store.Data) {
+		d.Library = []store.LibItem{
+			{ID: "mkv1", PickCode: "pc1", FileName: "a.mkv"},
+			{ID: "iso1", PickCode: "pc2", FileName: "a.iso"},
+		}
+	})
+	s := New(st)
+
+	req := httptest.NewRequest(http.MethodGet, "http://nas.local/api/play/missing/iso/raw?key=k", nil)
+	req.SetPathValue("id", "missing")
+	rec := httptest.NewRecorder()
+	s.handleISORawStream(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing item status=%d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "http://nas.local/api/play/mkv1/iso/raw?key=k", nil)
+	req.SetPathValue("id", "mkv1")
+	rec = httptest.NewRecorder()
+	s.handleISORawStream(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("non-ISO status=%d", rec.Code)
+	}
+}

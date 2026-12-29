@@ -428,7 +428,14 @@ func authorizeAPI(r *http.Request, id *authIdentity) (bool, string) {
 			}
 			return false, "当前账号未开通 NAS 纯转发权限，请联系管理员在账号管理中开启"
 		case "iso":
-			// 退出播放页时取消 ISO 回退缓存（与 stream 同样要求 NAS 转发权限）
+			// ISO 原始可寻址流（第三方播放器 STRM 兼容）按 NAS 转发权限放行；
+			// 退出播放页时取消 ISO 回退缓存仍走 POST cancel。
+			if len(seg) >= 5 && seg[4] == "raw" {
+				if id.CanRelay() {
+					return true, ""
+				}
+				return false, "当前账号未开通 NAS 纯转发权限，请联系管理员在账号管理中开启"
+			}
 			if m == http.MethodPost && len(seg) >= 5 && seg[4] == "cancel" && id.CanRelay() {
 				return true, ""
 			}
@@ -494,14 +501,14 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 // frontend for permission-aware rendering. Permission fields are effective
 // values (already folded with the role).
 type authUserView struct {
-	ID        string    `json:"id"`
-	Username  string    `json:"username"`
-	Role      string    `json:"role"`
-	IsAdmin   bool      `json:"isAdmin"`
-	CanPlay   bool      `json:"canPlay"`
-	CanDirect bool      `json:"canDirect"`
-	CanAdd    bool      `json:"canAdd"`
-	CanRelay  bool      `json:"canRelay"`
+	ID           string    `json:"id"`
+	Username     string    `json:"username"`
+	Role         string    `json:"role"`
+	IsAdmin      bool      `json:"isAdmin"`
+	CanPlay      bool      `json:"canPlay"`
+	CanDirect    bool      `json:"canDirect"`
+	CanAdd       bool      `json:"canAdd"`
+	CanRelay     bool      `json:"canRelay"`
 	PlayMode     string    `json:"playMode"`
 	ExpireAt     time.Time `json:"expireAt,omitempty"`
 	NeverExpires bool      `json:"neverExpires,omitempty"`

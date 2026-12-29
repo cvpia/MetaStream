@@ -45,6 +45,9 @@ type Server struct {
 	isos          map[string]*isoJob
 	isoPlanMu     sync.Mutex
 	isoPlans      map[string]*isoPlanCache
+	isoRawMu      sync.Mutex
+	isoRaws       map[string]*isoRawEntry
+	isoRawOpen    map[string]*isoRawCall
 	isoMountMu    sync.Mutex
 	isoMounts     map[string]*isoMount
 	hwRunning     bool
@@ -143,6 +146,7 @@ func (s *Server) Handler() http.Handler {
 		// Allow LAN access from other origins during MVP.
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Range")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Length,Content-Range,Accept-Ranges")
 		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -235,6 +239,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/play/{id}/info", s.handlePlayInfo)
 	s.mux.HandleFunc("GET /api/play/{id}/direct", s.handlePlayDirect)
 	s.mux.HandleFunc("GET /api/play/{id}/iso/plan", s.handleISOClientPlan)
+	s.mux.HandleFunc("GET /api/play/{id}/iso/raw", s.handleISORawStream)
 	s.mux.HandleFunc("GET /api/play/{id}/proxy", s.handlePlayProxy)
 	s.mux.HandleFunc("GET /api/play/{id}/stream", s.handlePlayStream)
 	s.mux.HandleFunc("GET /api/play/{id}/frame", s.handlePlayFrame)

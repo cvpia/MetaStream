@@ -332,7 +332,7 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 	if idn.IsAdmin() {
 		// The per-install secret key is an admin-level credential (also used by
 		// STRM files), so only admins receive it inside play info.
-		externalDirectURL = baseURL(r, cfg) + directPath
+		externalDirectURL = strmBaseURL(r, cfg) + directPath
 		if cfg.Auth.Secret != "" {
 			externalDirectURL += "?key=" + cfg.Auth.Secret
 		}
@@ -436,10 +436,10 @@ func (s *Server) handlePlayDirect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if media.IsISO(item.FileName) {
-		// ISO cannot be played natively by browsers or STRM consumers: fall
-		// back to the authenticated stream endpoint. Keep the per-install STRM
-		// key across the redirect; those players have no browser session cookie.
-		target := "/api/play/" + id + "/stream"
+		// ISO cannot be opened natively by browsers or generic STRM players:
+		// redirect to the seekable main M2TS/VOB stream (Range + HEAD supported).
+		// Keep the per-install STRM key; those players have no browser cookie.
+		target := strmBaseURL(r, cfg) + "/api/play/" + id + "/iso/raw"
 		if key := r.URL.Query().Get("key"); key != "" {
 			target += "?key=" + url.QueryEscape(key)
 		}
@@ -454,16 +454,31 @@ func (s *Server) handlePlayDirect(w http.ResponseWriter, r *http.Request) {
 	// 请求 302 接口的客户端 UA 取链，不能统一用 Windows Chrome UA（否则手机/TV 403）。
 	ua := strings.TrimSpace(r.UserAgent())
 	if ua == "" {
-		ua = playUA
+		// 没有 UA 的客户端 302 到 CDN 必然 UA 不匹配，直接走可 Range 的服务端转发。
+		s.redirectPlayProxy(w, r, cfg, id)
+		return
 	}
 	u, err := s.downURLForUA(ctx, cfg, item, ua, r.URL.Query().Get("fresh") == "1")
 	if err != nil {
-		writeErr(w, 502, "获取 115 直链失败："+err.Error())
+		// Some third-party players use a UA that 115's downurl API/WAF rejects.
+		// Fall back to the Range-capable server relay instead of returning 502.
+		log.Printf("play direct %s: downurl failed for client UA, fallback to proxy: %v", id, err)
+		s.redirectPlayProxy(w, r, cfg, id)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	http.Redirect(w, r, u, http.StatusFound)
+}
+
+func (s *Server) redirectPlayProxy(w http.ResponseWriter, r *http.Request, cfg store.Config, id string) {
+	target := strmBaseURL(r, cfg) + "/api/play/" + id + "/proxy"
+	if key := r.URL.Query().Get("key"); key != "" {
+		target += "?key=" + url.QueryEscape(key)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 // handlePlayProxy proxies the 115 file through the server (Range supported),
@@ -503,7 +518,13 @@ func (s *Server) handlePlayProxy(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(h, v)
 		}
 	}
+	if resp.Header.Get("Accept-Ranges") == "" {
+		w.Header().Set("Accept-Ranges", "bytes")
+	}
 	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
 	_, _ = io.Copy(w, resp.Body)
 }
 
@@ -713,6 +734,13 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 	item, cfg := s.findItem(id)
 	if item == nil {
 		writeErr(w, 404, "影视库中不存在该文件")
+		return
+	}
+	// Some STRM players probe with HEAD first. Do not start FFmpeg for a HEAD
+	// request; return the streaming headers immediately.
+	if r.Method == http.MethodHead {
+		setStreamHeaders(w)
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	ffmpeg := strings.TrimSpace(cfg.Play.FFmpeg)

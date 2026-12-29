@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -241,6 +243,95 @@ func baseURL(r *http.Request, cfg store.Config) string {
 		host = h
 	}
 	return scheme + "://" + host
+}
+
+// strmBaseURL returns the address written into .strm files. When the admin
+// generates STRM while browsing through localhost/127.0.0.1, other devices
+// (Emby/Jellyfin/Infuse/VLC/PotPlayer) cannot reach that loopback address, so
+// use the server's LAN IPv4 while keeping the current port.
+func strmBaseURL(r *http.Request, cfg store.Config) string {
+	if v := strings.TrimRight(strings.TrimSpace(cfg.Play.PublicURL), "/"); v != "" {
+		return v
+	}
+	raw := baseURL(r, cfg)
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if !isLoopbackHostname(u.Hostname()) {
+		return raw
+	}
+	ip := strmLANIPv4Lookup()
+	if ip == "" {
+		return raw
+	}
+	if port := u.Port(); port != "" {
+		u.Host = net.JoinHostPort(ip, port)
+	} else {
+		u.Host = ip
+	}
+	return u.String()
+}
+
+var strmLANIPv4Lookup = detectLANIPv4
+
+func isLoopbackHostname(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") || host == "0.0.0.0" || host == "::" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
+}
+
+// detectLANIPv4 picks a reachable non-loopback IPv4 address. Inside a Docker
+// bridge network that address would be the container IP (unreachable from the
+// LAN), so leave PublicURL configuration to the admin there.
+func detectLANIPv4() string {
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return ""
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	best := ""
+	bestRank := 99
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.To4() == nil || !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			v4 := ip.To4()
+			rank := 3
+			switch {
+			case v4[0] == 192 && v4[1] == 168:
+				rank = 0
+			case v4[0] == 10:
+				rank = 1
+			case v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31:
+				rank = 2
+			}
+			if rank < bestRank {
+				best, bestRank = v4.String(), rank
+			}
+		}
+	}
+	return best
 }
 
 func (s *Server) recursiveVideos(ctx context.Context, c *pan115.Client, cid string, depth int) ([]pan115.FileEntry, error) {

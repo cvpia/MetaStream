@@ -68,3 +68,62 @@ func TestClassifiedSTRMPathsAndCleanup(t *testing.T) {
 }
 
 func newTestReq() *http.Request { return httptest.NewRequest("GET", "http://nas.local:8080/", nil) }
+
+func TestSTRMBaseURLRewritesLoopback(t *testing.T) {
+	old := strmLANIPv4Lookup
+	strmLANIPv4Lookup = func() string { return "192.168.1.50" }
+	t.Cleanup(func() { strmLANIPv4Lookup = old })
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"http://127.0.0.1:8080/", "http://192.168.1.50:8080"},
+		{"http://localhost:19999/", "http://192.168.1.50:19999"},
+		{"http://localhost/", "http://192.168.1.50"},
+		{"http://[::1]:8080/", "http://192.168.1.50:8080"},
+		{"http://0.0.0.0:8080/", "http://192.168.1.50:8080"},
+		{"http://nas.local:8080/", "http://nas.local:8080"},
+	} {
+		r := httptest.NewRequest("GET", tc.raw, nil)
+		if got := strmBaseURL(r, store.Config{}); got != tc.want {
+			t.Fatalf("strmBaseURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// Configured PublicURL always wins, even for loopback requests.
+	cfg := store.Config{}
+	cfg.Play.PublicURL = "https://media.example.com/"
+	r := httptest.NewRequest("GET", "http://127.0.0.1:8080/", nil)
+	if got, want := strmBaseURL(r, cfg), "https://media.example.com"; got != want {
+		t.Fatalf("PublicURL override = %q, want %q", got, want)
+	}
+}
+
+func TestWriteSTRMUsesReachableLANAddress(t *testing.T) {
+	old := strmLANIPv4Lookup
+	strmLANIPv4Lookup = func() string { return "192.168.1.50" }
+	t.Cleanup(func() { strmLANIPv4Lookup = old })
+
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := st.Snapshot().Config
+	cfg.Play.STRMDir = filepath.Join(dir, "strm")
+	cfg.Auth.Secret = "secret1"
+	s := &Server{st: st}
+	it := store.LibItem{ID: "m1", Title: "测试", MediaType: "movie", FileName: "Test.2020.mkv", AddedAt: time.Now()}
+	r := httptest.NewRequest("GET", "http://127.0.0.1:19999/", nil)
+	p := s.writeSTRM(r, cfg, &it)
+	if p == "" {
+		t.Fatal("writeSTRM returned empty path")
+	}
+	b, _ := os.ReadFile(p)
+	want := "http://192.168.1.50:19999/api/play/m1/direct?key=secret1"
+	if strings.TrimSpace(string(b)) != want {
+		t.Fatalf("strm content = %q, want %q", strings.TrimSpace(string(b)), want)
+	}
+}

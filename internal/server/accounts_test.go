@@ -28,7 +28,7 @@ func newTestUser(name, role string, canAdd, allow302, relay bool, mode string) *
 	u := &store.User{
 		ID: store.RandomHex(8), Username: name, Salt: salt,
 		PasswordHash: hashPasswordStrong("pass1234", salt),
-		Role: role, PlayMode: mode, TokenVersion: 1, CreatedAt: time.Now(),
+		Role:         role, PlayMode: mode, TokenVersion: 1, CreatedAt: time.Now(),
 	}
 	applyRolePerms(u, canAdd, relay, allow302)
 	return u
@@ -790,4 +790,28 @@ func reqWithCookie(t *testing.T, s *Server, u *store.User) *http.Request {
 	req := httptest.NewRequest(http.MethodGet, "/api/library", nil)
 	req.AddCookie(cookieFor(t, s, u))
 	return req
+}
+
+func TestAuthorizePlayHeadAndISORaw(t *testing.T) {
+	relay := &authIdentity{User: newTestUser("relayuser", store.RoleMember, false, false, true, "relay")}
+	directOnly := &authIdentity{User: newTestUser("directuser", store.RoleMember, false, true, false, "302")}
+	for _, tc := range []struct {
+		method string
+		path   string
+		id     *authIdentity
+		want   bool
+	}{
+		{http.MethodHead, "/api/play/x/proxy", relay, true},
+		{http.MethodHead, "/api/play/x/stream", relay, true},
+		{http.MethodGet, "/api/play/x/iso/raw", relay, true},
+		{http.MethodHead, "/api/play/x/iso/raw", relay, true},
+		{http.MethodGet, "/api/play/x/iso/raw", directOnly, false},
+		{http.MethodPost, "/api/play/x/iso/cancel", relay, true},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		ok, msg := authorizeAPI(req, tc.id)
+		if ok != tc.want {
+			t.Fatalf("%s %s: ok=%v want %v (%s)", tc.method, tc.path, ok, tc.want, msg)
+		}
+	}
 }
