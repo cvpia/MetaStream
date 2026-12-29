@@ -26,10 +26,15 @@
 
 /dist/
 
+# iOS (XcodeGen / MobileVLCKit binary / build outputs)
+/ios/Vendor/
+/ios/.github-tmp/
+/ios/MetaStream.xcodeproj/
+/ios/MetaStream.xcworkspace/
+/ios/DerivedData/
+/ios/MetaStream/Info.plist
+/ios/build/
+
 # workbuddy local scratch / local toolchain (not part of repo)
 /.workbuddy/tmp/
 /.workbuddy/xtool-local/
-
-# local ios branch leftovers (ios/ source lives on the ios branch; these are downloaded build deps)
-/ios/Vendor/
-/ios/.github-tmp/

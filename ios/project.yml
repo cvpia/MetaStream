@@ -1,0 +1,90 @@
+name: MetaStream
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+packages: {}
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "0.4.8"
+    CURRENT_PROJECT_VERSION: "408"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+    ENABLE_BITCODE: "NO"
+    CLANG_ENABLE_MODULES: "YES"
+    FRAMEWORK_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Vendor"
+    CLANG_CXX_LANGUAGE_STANDARD: "c++14"
+    CLANG_CXX_LIBRARY: "libc++"
+    OTHER_LDFLAGS: "$(inherited) -lc++ -lxml2 -lz -lbz2 -liconv"
+    SWIFT_OBJC_BRIDGING_HEADER: MetaStream/Sources/MetaStream-Bridging-Header.h
+targets:
+  MetaStream:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: MetaStream/Sources
+      - path: MetaStream/Assets.xcassets
+    info:
+      path: MetaStream/Info.plist
+      properties:
+        CFBundleDisplayName: MetaStream
+        CFBundleName: $(PRODUCT_NAME)
+        CFBundleExecutable: $(EXECUTABLE_NAME)
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundlePackageType: APPL
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleInfoDictionaryVersion: "6.0"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIRequiresFullScreen: false
+        UIViewControllerBasedStatusBarAppearance: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationPortraitUpsideDown
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        NSCameraUsageDescription: "用于扫描 TV 端登录二维码并授权登录"
+        NSLocalNetworkUsageDescription: "用于连接局域网内的 MetaStream 服务器（NAS / 家庭影院主机）"
+        NSPhotoLibraryAddUsageDescription: "用于将播放器截图保存到相册"
+        UIBackgroundModes:
+          - audio
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.metastream.ios
+        PRODUCT_NAME: MetaStream
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: "NO"
+    dependencies:
+      - framework: Vendor/MobileVLCKit.xcframework
+        link: true
+        embed: true
+      - sdk: QuartzCore.framework
+      - sdk: CoreText.framework
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
+      - sdk: Security.framework
+      - sdk: CFNetwork.framework
+      - sdk: AudioToolbox.framework
+      - sdk: OpenGLES.framework
+      - sdk: CoreGraphics.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: MediaPlayer.framework
+      - sdk: Photos.framework
