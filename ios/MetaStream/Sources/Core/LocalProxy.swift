@@ -11,6 +11,8 @@ final class LocalProxy {
     private(set) var port: UInt16 = 0
     private var started = false
     private let startLock = NSLock()
+    private let isoLock = NSLock()
+    private var activeISO: (id: String, client: ISOStreamClient)?
 
     private init() {}
 
@@ -80,9 +82,7 @@ final class LocalProxy {
             setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-            let t = Thread { self.handleConnection(client) }
-            t.qualityOfService = .userInitiated
-            t.start()
+            DispatchQueue.global(qos: .userInitiated).async { self.handleConnection(client) }
         }
     }
 
@@ -96,19 +96,32 @@ final class LocalProxy {
         return s
     }
 
-    private func readLine(fd: Int32) -> String? {
-        var out: [UInt8] = []
-        var byte: UInt8 = 0
-        while out.count < 8192 {
-            let n = recv(fd, &byte, 1, 0)
-            if n <= 0 { return nil }
-            if byte == 10 { // \n
-                if out.last == 13 { out.removeLast() }
-                return String(bytes: out, encoding: .utf8) ?? ""
-            }
-            out.append(byte)
+    func isoLocalURL(id: String) -> String? {
+        startIfNeeded()
+        guard port != 0 else { return nil }
+        return "http://127.0.0.1:\(port)/iso-local/\(MetaAPI.enc(id))"
+    }
+
+    func closeISO(id: String) {
+        isoLock.lock()
+        let current = activeISO
+        if current?.id == id { activeISO = nil }
+        isoLock.unlock()
+        if current?.id == id { current?.client.invalidate() }
+    }
+
+    private func isoClient(id: String) -> ISOStreamClient {
+        isoLock.lock()
+        if let active = activeISO, active.id == id {
+            isoLock.unlock()
+            return active.client
         }
-        return String(bytes: out, encoding: .utf8)
+        let previous = activeISO
+        let client = ISOStreamClient(id: id)
+        activeISO = (id, client)
+        isoLock.unlock()
+        previous?.client.invalidate()
+        return client
     }
 
     private func sendAll(fd: Int32, data: Data) -> Bool {
@@ -135,14 +148,15 @@ final class LocalProxy {
 
     private func handleConnection(_ fd: Int32) {
         defer { close(fd) }
-        guard let requestLine = readLine(fd: fd) else { return }
+        let reader = LineReader(fd: fd)
+        guard let requestLine = reader.readLine() else { return }
         let parts = requestLine.components(separatedBy: " ")
         guard parts.count >= 2, parts[0].uppercased() == "GET" || parts[0].uppercased() == "HEAD" else {
             _ = sendString(fd: fd, "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             return
         }
         var rangeHeader = ""
-        while let line = readLine(fd: fd) {
+        while let line = reader.readLine() {
             if line.isEmpty { break }
             let lower = line.lowercased()
             if lower.hasPrefix("range:") {
@@ -155,6 +169,13 @@ final class LocalProxy {
             let body = Data("ok".utf8)
             _ = sendString(fd: fd, "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n")
             _ = sendAll(fd: fd, data: body)
+            return
+        }
+
+        if target.hasPrefix("/iso-local/") {
+            let rawID = String(target.dropFirst("/iso-local/".count))
+            let id = rawID.removingPercentEncoding ?? rawID
+            handleISOConnection(fd: fd, id: id, rangeHeader: rangeHeader, head: parts[0].uppercased() == "HEAD")
             return
         }
 
@@ -258,6 +279,100 @@ final class LocalProxy {
             if finished { break }
         }
     }
+
+    private func handleISOConnection(fd: Int32, id: String, rangeHeader: String, head: Bool) {
+        let client = isoClient(id: id)
+        let plan: ISOClientPlan
+        do {
+            plan = try client.currentPlan()
+        } catch {
+            let message = error.localizedDescription
+            let body = Data(message.utf8)
+            _ = sendString(fd: fd, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain;charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n")
+            if !head { _ = sendAll(fd: fd, data: body) }
+            return
+        }
+
+        var start: Int64 = 0
+        var end = plan.size - 1
+        var status = 200
+        if !rangeHeader.isEmpty {
+            status = 206
+            let value = rangeHeader.replacingOccurrences(of: "bytes=", with: "").trimmingCharacters(in: .whitespaces)
+            let parts = value.split(separator: "-", omittingEmptySubsequences: false)
+            if parts.count == 2, let first = Int64(parts[0]), !parts[1].isEmpty, let last = Int64(parts[1]) {
+                start = first
+                end = min(last, plan.size - 1)
+            } else if parts.count == 2, let first = Int64(parts[0]), parts[1].isEmpty {
+                start = first
+            } else if parts.count == 2, parts[0].isEmpty, let suffix = Int64(parts[1]), suffix > 0 {
+                start = max(0, plan.size - suffix)
+            } else {
+                start = -1
+            }
+            if start < 0 || start >= plan.size || end < start {
+                _ = sendString(fd: fd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(plan.size)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            }
+        }
+        let length = end - start + 1
+        var headers = ["HTTP/1.1 \(status) \(HTTPURLResponse.localizedString(forStatusCode: status))",
+                       "Content-Type: \(plan.mimeType)",
+                       "Content-Length: \(length)",
+                       "Accept-Ranges: bytes"]
+        if status == 206 { headers.append("Content-Range: bytes \(start)-\(end)/\(plan.size)") }
+        headers.append("Connection: close")
+        headers.append("")
+        headers.append("")
+        guard sendString(fd: fd, headers.joined(separator: "\r\n")), !head else { return }
+
+        var position = start
+        while position <= end {
+            let count = min(256 * 1024, Int(end - position + 1))
+            do {
+                let data = try client.read(at: position, maxCount: count)
+                if data.isEmpty || !sendAll(fd: fd, data: data) { return }
+                position += Int64(data.count)
+            } catch {
+                return
+            }
+        }
+    }
+}
+
+private final class LineReader {
+    private let fd: Int32
+    private var buf: [UInt8] = []
+    private var pos = 0
+    private var eof = false
+
+    init(fd: Int32) { self.fd = fd }
+
+    func readLine() -> String? {
+        while true {
+            if let nl = buf[pos...].firstIndex(of: 10) {
+                var line = Array(buf[pos..<nl])
+                pos = nl + 1
+                if line.last == 13 { line.removeLast() }
+                return String(bytes: line, encoding: .utf8) ?? ""
+            }
+            if pos > 0 {
+                buf.removeFirst(pos)
+                pos = 0
+            }
+            if buf.count >= 8192 { return nil }
+            if eof {
+                if buf.isEmpty { return nil }
+                let line = buf
+                buf = []
+                return String(bytes: line, encoding: .utf8)
+            }
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            let n = recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { eof = true; continue }
+            buf.append(contentsOf: chunk[0..<n])
+        }
+    }
 }
 
 private final class StreamState: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
@@ -324,12 +439,5 @@ private final class StreamState: NSObject, URLSessionDataDelegate, URLSessionTas
         let t = currentTask
         cond.unlock()
         t?.resume()
-    }
-
-    func takeAllData() -> Data {
-        var out = Data()
-        for c in pendingData { out.append(c) }
-        pendingData.removeAll()
-        return out
     }
 }

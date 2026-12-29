@@ -26,6 +26,7 @@ final class APIClient: NSObject {
         _server = APIClient.normalizeServerSafe(defaults.string(forKey: "ms_server_url"))
         super.init()
         let cfg = URLSessionConfiguration.default
+        cfg.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024)
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpCookieAcceptPolicy = .always
         cfg.httpShouldSetCookies = true
@@ -469,6 +470,9 @@ final class MetaAPI {
 
     // Playback URLs
     func playInfo(_ id: String) async throws -> PlayInfo { try await api.get("/api/play/\(MetaAPI.enc(id))/info", PlayInfo.self) }
+    func isoPlan(id: String, fresh: Bool = false) async throws -> ISOClientPlan {
+        try await api.get("/api/play/\(MetaAPI.enc(id))/iso/plan", query: fresh ? ["fresh": "1"] : nil, ISOClientPlan.self, timeout: 45)
+    }
     func isoCancel(_ id: String) async throws { _ = try await api.raw(method: "POST", path: "/api/play/\(MetaAPI.enc(id))/iso/cancel", body: [:]) }
 
     func streamURLPath(id: String, t: Int, quality: String, mode: String, audioIndex: Int, enc: String) -> String {

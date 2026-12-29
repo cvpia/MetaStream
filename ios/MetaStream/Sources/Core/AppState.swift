@@ -10,6 +10,18 @@ enum AppPhase: Equatable {
     case ready
 }
 
+private struct LibLookup {
+    let tmdb: Set<String>
+    let titles: Set<String>
+    let titleYears: Set<String>
+
+    init(_ st: LibStatus) {
+        tmdb = Set(st.tmdb)
+        titles = Set(st.titles)
+        titleYears = Set(st.titleYears)
+    }
+}
+
 struct PlayRequest: Identifiable, Equatable {
     let id: String
     var identity: String { id }
@@ -33,7 +45,10 @@ final class AppState: ObservableObject {
     @Published var auth: AuthStatus?
     @Published var boot: Bootstrap?
     @Published var metaData: MetaData?
-    @Published var libStatus: LibStatus?
+    @Published var libStatus: LibStatus? {
+        didSet { libIndex = nil }
+    }
+    private var libIndex: LibLookup?
     @Published var toastText: String?
     @Published var selectedTab: Int = 0
     @Published var discoverPath = NavigationPath()
@@ -212,25 +227,36 @@ final class AppState: ObservableObject {
     }
 
     func markInLibrary(_ items: inout [UnifiedItem]) {
-        guard let st = libStatus else { return }
-        for i in items.indices where isInLibrary(items[i], st) {
+        guard libStatus != nil else { return }
+        for i in items.indices where isInLibrary(items[i]) {
             items[i].inLibrary = true
         }
     }
 
     func isInLibrary(_ it: UnifiedItem, _ st: LibStatus? = nil) -> Bool {
-        let st = st ?? libStatus
-        guard let st else { return false }
+        let idx: LibLookup
+        if let st {
+            idx = LibLookup(st)
+        } else {
+            guard let cur = libStatus else { return false }
+            if let cached = libIndex {
+                idx = cached
+            } else {
+                let built = LibLookup(cur)
+                libIndex = built
+                idx = built
+            }
+        }
         let mt = it.mediaType == "tv" ? "tv" : "movie"
-        if it.source == "tmdb" && it.id > 0 && st.tmdb.contains("\(mt):\(it.id)") { return true }
+        if it.source == "tmdb" && it.id > 0 && idx.tmdb.contains("\(mt):\(it.id)") { return true }
         let nt = Fmt.normTitle(it.title)
-        guard !nt.isEmpty, st.titles.contains(nt) else { return false }
+        guard !nt.isEmpty, idx.titles.contains(nt) else { return false }
         let yr: String = {
             if let y = it.year, !y.isEmpty { return y }
             if let d = it.date, d.count >= 4 { return String(d.prefix(4)) }
             return ""
         }()
-        return yr.isEmpty || st.titleYears.contains("\(nt)|\(yr)")
+        return yr.isEmpty || idx.titleYears.contains("\(nt)|\(yr)")
     }
 
     func play(itemId: String) {

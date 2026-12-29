@@ -151,6 +151,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var resumeNoticeShown = false
     private var backgroundObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
+    private var volumePersistTask: Task<Void, Never>?
+    private var zoomPersistTask: Task<Void, Never>?
 
     init(id: String) {
         self.id = id
@@ -305,7 +307,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         appliedSubKey = ""
         let media = VLCMedia(url: url)
         media.addOption(":http-user-agent=\(Fmt.userAgent)")
-        media.addOption(":network-caching=3500")
+        let caching = streamKind == "iso" ? 6000 : streamKind == "direct" ? 2500 : streamKind == "stream" ? 1800 : 3500
+        media.addOption(":network-caching=\(caching)")
         media.addOption(":http-reconnect=true")
         // Pass resume offset directly to demuxer so VLC seeks via native Range at open time.
         if startAt > 0 {
@@ -374,6 +377,29 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private var pendingSeekMs: Int32? = nil
+
+    private func tryISO(at: Int) {
+        guard let local = LocalProxy.shared.isoLocalURL(id: id) else {
+            fatal(message: "无法启动本机 ISO 直读通道", at: at, directFailed: true)
+            return
+        }
+        manualServer = false
+        sourceGen += 1
+        directResolveTask?.cancel()
+        player.stop()
+        streamKind = "iso"
+        streamMode = ""
+        seekBase = 0
+        pendingResume = Double(at)
+        lastPos = Double(at)
+        position = Double(at)
+        hasRendered = false
+        stateLabel = "ISO 原画 · 115 CDN 直读"
+        setBuffer(true, "正在读取 ISO 主影片…", "视频由 115 CDN 直发本设备，不经过 NAS 转发或转码", true)
+        armWatchdog(seconds: 35)
+        playURL(local, startAt: at)
+        emitTime()
+    }
 
     private func tryDirect(at: Int, fresh: Bool) {
         manualServer = false
@@ -498,6 +524,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             startStreamWithMode("transcode", startAt: at)
             return
         }
+        if j.iso && encOverride.isEmpty && j.canDirect, let plan = j.isoPlanUrl, !plan.isEmpty {
+            tryISO(at: at)
+            return
+        }
         if !j.iso && encOverride.isEmpty && (j.canDirect || j.directUrl != nil) {
             tryDirect(at: at, fresh: false)
             return
@@ -533,15 +563,15 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
         // If video already played and dropped later (transient CDN reset), silently resume
         // from the actual current position without flashing scary 302 toasts/popups.
-        if hadRendered && streamKind == "direct" && !manualServer && silentRecoveries < 2 {
+        if hadRendered && (streamKind == "direct" || streamKind == "iso") && !manualServer && silentRecoveries < 2 {
             silentRecoveries += 1
             let resumePos = max(0, Int(floor(max(lastPos, position))))
-            tryDirect(at: resumePos, fresh: true)
+            if streamKind == "iso" { tryISO(at: resumePos) } else { tryDirect(at: resumePos, fresh: true) }
             return
         }
 
         let fallbackAt = max(0, Int(floor(
-            streamKind == "direct" || streamKind == "proxy"
+            streamKind == "direct" || streamKind == "proxy" || streamKind == "iso"
                 ? (lastPos > 0 ? lastPos : (pendingResume > 0 ? pendingResume : Double(seekBase)))
                 : Double(seekBase)
         )))
@@ -561,6 +591,18 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         }
 
         let relayOK = j.canRelay
+        if streamKind == "iso" {
+            if !directRetried {
+                directRetried = true
+                tryISO(at: fallbackAt)
+                return
+            }
+            var message = reason == "decoder" ? "ISO 主影片已直达本设备，但 VLC 暂不支持该光盘封装或编码。" : "115 ISO Range 读取失败或连接超时。"
+            if !detail.isEmpty { message += "（\(detail)）" }
+            message += relayOK ? " 未自动启动 NAS 转码；可手动选择服务器转码兜底。" : " 请检查 302 播放权限与设备解码能力。"
+            fatal(message: message, at: fallbackAt, directFailed: true)
+            return
+        }
         if streamKind == "direct" {
             if !directRetried {
                 directRetried = true
@@ -681,7 +723,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         guard info != nil, !destroyed else { return }
         if effectiveDuration() <= 0 { pollInfoIfNeeded() }
         let target = max(0, min(sec, effectiveDuration() > 0 ? effectiveDuration() : Double.greatestFiniteMagnitude))
-        if streamKind == "direct" || streamKind == "proxy" {
+        if streamKind == "direct" || streamKind == "proxy" || streamKind == "iso" {
             player.time = VLCTime(int: Int32(target * 1000))
             pendingSeekMs = nil
             if !player.isPlaying { player.play() }
@@ -734,7 +776,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         directRetried = false
         silentRecoveries = 0
         clearFatal()
-        tryDirect(at: max(0, Int(floor(displayTime()))), fresh: true)
+        let at = max(0, Int(floor(displayTime())))
+        if info?.iso == true && info?.isoPlanUrl?.isEmpty == false { tryISO(at: at) }
+        else { tryDirect(at: at, fresh: true) }
     }
 
     func startServerFallback(at: Double? = nil, transcode: Bool = false) {
@@ -835,14 +879,25 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     func setVolume(_ v: Float) {
         let vv = min(1, max(0, v))
-        prefs.volume = vv
         player.audio?.volume = Int32((vv * 100).rounded())
+        volumePersistTask?.cancel()
+        volumePersistTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled, !self.destroyed else { return }
+            self.prefs.volume = vv
+        }
     }
 
     func currentVolume() -> Float { prefs.volume }
 
     func setZoom(_ z: CGFloat) {
-        prefs.zoom = min(3, max(1, z))
+        let value = min(3, max(1, z))
+        zoomPersistTask?.cancel()
+        zoomPersistTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled, !self.destroyed else { return }
+            self.prefs.zoom = value
+        }
     }
 
     func setDolbyPassthrough(_ on: Bool) {
@@ -1034,9 +1089,12 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     // MARK: - Ticker & lifecycle
 
     private func emitTime() {
-        position = displayTime()
-        duration = effectiveDuration()
-        isPlaying = player.isPlaying
+        let nextPosition = displayTime()
+        let nextDuration = effectiveDuration()
+        let nextPlaying = player.isPlaying
+        if abs(position - nextPosition) >= 0.025 || nextPosition == 0 && position != 0 { position = nextPosition }
+        if duration != nextDuration { duration = nextDuration }
+        if isPlaying != nextPlaying { isPlaying = nextPlaying }
     }
 
     private func ensureDuration() {
@@ -1094,7 +1152,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             if let next, prefs.autoNext {
                 player.pause()
                 onEndedPlayNext?(next.id)
-            } else if streamKind == "direct" || streamKind == "proxy" {
+            } else if streamKind == "direct" || streamKind == "proxy" || streamKind == "iso" {
                 player.time = VLCTime(int: Int32(max(0, dur - 0.4) * 1000))
             }
         }
@@ -1149,6 +1207,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         clearWatchdog()
         timer?.invalidate()
         timer = nil
+        volumePersistTask?.cancel()
+        zoomPersistTask?.cancel()
         if let b = backgroundObserver { NotificationCenter.default.removeObserver(b) }
         if let f = foregroundObserver { NotificationCenter.default.removeObserver(f) }
 
@@ -1164,6 +1224,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         player.delegate = nil
         player.stop()
         player.drawable = nil
+        if streamKind == "iso" { LocalProxy.shared.closeISO(id: id) }
     }
 }
 
@@ -1174,6 +1235,10 @@ extension PlayerController {
             switch self.player.state.rawValue {
             case 5:
                 self.clearWatchdog()
+                if !self.hasRendered {
+                    let elapsed = Int(Date().timeIntervalSince(self.playStartedAt) * 1000)
+                    NSLog("[Player] firstPlaying=%dms kind=%@ item=%@", elapsed, self.streamKind, self.id)
+                }
                 self.hasRendered = true
                 self.setBuffer(false, "", "", false)
                 if self.streamKind != "stream" {
@@ -1217,13 +1282,18 @@ extension PlayerController {
     }
 
     @objc nonisolated func mediaPlayerTimeChanged(_ aNotification: Notification) {
-        // 0.5s timer already handles position/subtitles smoothly.
+        Task { @MainActor [weak self] in
+            guard let self, !self.destroyed else { return }
+            self.emitTime()
+            self.refreshSubtitleText()
+        }
     }
 
     private func bufferDescriptionText() -> String {
         let j = info
         let tone = j?.toneMap ?? false
         let hdr = Fmt.nonEmpty(j?.hdr, "HDR")
+        if streamKind == "iso" { return "正在从 115 CDN 预读 ISO 主影片，NAS 不参与视频传输或转码…" }
         if streamKind == "direct" { return tone ? "正在从 115 CDN 缓冲 \(hdr) 原画数据…" : "正在从 115 CDN 缓冲数据…" }
         if streamKind == "proxy" { return "服务器正在转发 115 数据流…" }
         if streamMode == "remux" { return tone ? "正在无损转封装 \(hdr) 原画并传输…" : "正在无损转封装并传输…" }

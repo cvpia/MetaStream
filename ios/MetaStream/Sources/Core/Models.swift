@@ -948,6 +948,26 @@ struct IsoState: Codable {
     var error: String?
 }
 
+struct ISOPlanRange: Codable {
+    var virtualOffset: Int64 = 0
+    var isoOffset: Int64 = 0
+    var length: Int64 = 0
+    var hole: Bool = false
+}
+
+struct ISOClientPlan: Codable {
+    var version: Int = 1
+    var itemId: String = ""
+    var title: String = ""
+    var mimeType: String = "video/mp2t"
+    var size: Int64 = 0
+    var isoSize: Int64 = 0
+    var url: String = ""
+    var userAgent: String = ""
+    var refreshUrl: String = ""
+    var ranges: [ISOPlanRange] = []
+}
+
 struct PlayInfo: Codable {
     var id: String = ""
     var title: String = ""
@@ -969,6 +989,7 @@ struct PlayInfo: Codable {
     var iso: Bool = false
     var isoDirect: Bool = false
     var isoTitle: String?
+    var isoPlanUrl: String?
     var isoState: IsoState?
     var duration: Double = 0
     var position: Double = 0
@@ -998,7 +1019,7 @@ struct PlayInfo: Codable {
     enum CodingKeys: String, CodingKey {
         case id, title, fileName, mediaType, season, episode, size, poster, backdrop, mode, reason
         case fallbackMode, compatMode, autoFallback, encoder, encoderLabel, quality, iso, isoDirect
-        case isoTitle, isoState, duration, position, directUrl, externalDirectUrl, streamUrl, proxyUrl
+        case isoTitle, isoPlanUrl, isoState, duration, position, directUrl, externalDirectUrl, streamUrl, proxyUrl
         case strm, canRelay, canDirect, playMode, versions, versionCount, episodes, prevId, nextId
         case episodeIndex, episodeCount, probe, preferredAudioIndex, probePending, durationPending
         case hdr, toneMap, audioDirect
@@ -1017,7 +1038,7 @@ struct PlayInfo: Codable {
         fallbackMode = c.o(.fallbackMode); compatMode = c.o(.compatMode)
         autoFallback = c.d(.autoFallback, false)
         encoder = c.o(.encoder); encoderLabel = c.o(.encoderLabel); quality = c.o(.quality)
-        iso = c.d(.iso, false); isoDirect = c.d(.isoDirect, false); isoTitle = c.o(.isoTitle); isoState = c.o(.isoState)
+        iso = c.d(.iso, false); isoDirect = c.d(.isoDirect, false); isoTitle = c.o(.isoTitle); isoPlanUrl = c.o(.isoPlanUrl); isoState = c.o(.isoState)
         duration = (try? c.decodeIfPresent(Double.self, forKey: .duration)) ?? 0
         position = (try? c.decodeIfPresent(Double.self, forKey: .position)) ?? 0
         directUrl = c.o(.directUrl); externalDirectUrl = c.o(.externalDirectUrl)
