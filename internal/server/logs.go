@@ -86,6 +86,13 @@ func (r *statusRecorder) Write(p []byte) (int, error) {
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
+// Flush forwards streaming flushes (fMP4 playback) to the underlying writer.
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 // requestLogger wraps auth middleware with request IDs, structured access logs
 // and panic recovery with stack traces.
 func (s *Server) requestLogger(next http.Handler) http.Handler {

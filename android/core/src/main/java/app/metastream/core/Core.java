@@ -8,7 +8,10 @@ import android.widget.Toast;
 import androidx.appcompat.app.AppCompatDelegate;
 import coil.Coil;
 import coil.ImageLoader;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
@@ -33,7 +36,20 @@ public final class Core {
     public volatile Models.Bootstrap boot;
     public volatile Models.MetaData metaData;
     public volatile Models.LibStatus libStatus;
+    private volatile LibIndex libIndex;
     private final CopyOnWriteArrayList<Runnable> uiListeners = new CopyOnWriteArrayList<>();
+
+    private static final class LibIndex {
+        final Models.LibStatus src;
+        final Set<String> tmdb, titles, titleYears;
+
+        LibIndex(Models.LibStatus s) {
+            src = s;
+            tmdb = s.tmdb == null ? Collections.emptySet() : new HashSet<>(s.tmdb);
+            titles = s.titles == null ? Collections.emptySet() : new HashSet<>(s.titles);
+            titleYears = s.titleYears == null ? Collections.emptySet() : new HashSet<>(s.titleYears);
+        }
+    }
 
     private Core(Context ctx, String defaultServer) {
         app = ctx.getApplicationContext();
@@ -125,6 +141,7 @@ public final class Core {
         boot = null;
         metaData = null;
         libStatus = null;
+        libIndex = null;
         notifyUi();
     }
 
@@ -282,16 +299,17 @@ public final class Core {
 
     public boolean isInLibrary(Models.LibStatus st, Models.UnifiedItem it) {
         if (st == null || it == null) return false;
+        LibIndex idx = libIndex;
+        if (idx == null || idx.src != st) {
+            idx = new LibIndex(st);
+            if (st == libStatus) libIndex = idx;
+        }
         String mt = "tv".equals(it.mediaType) ? "tv" : "movie";
-        if ("tmdb".equals(it.source) && it.id > 0 && contains(st.tmdb, mt + ":" + it.id)) return true;
+        if ("tmdb".equals(it.source) && it.id > 0 && idx.tmdb.contains(mt + ":" + it.id)) return true;
         String nt = Fmt.normTitle(it.title);
-        if (nt.isEmpty() || !contains(st.titles, nt)) return false;
+        if (nt.isEmpty() || !idx.titles.contains(nt)) return false;
         String year = it.year != null && !it.year.isEmpty() ? it.year : (it.date != null && it.date.length() >= 4 ? it.date.substring(0, 4) : "");
-        return year.isEmpty() || contains(st.titleYears, nt + "|" + year);
-    }
-
-    private static boolean contains(List<String> list, String v) {
-        return list != null && list.contains(v);
+        return year.isEmpty() || idx.titleYears.contains(nt + "|" + year);
     }
 
     // ---------- per-device player preferences ----------

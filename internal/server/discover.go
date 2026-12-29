@@ -841,6 +841,26 @@ func doubanImageCandidates(raw string) []string {
 	return out
 }
 
+var (
+	imageDirectOnce sync.Once
+	imageDirectHC   *http.Client
+)
+
+// imageDirectClient reuses one direct proxy-free transport for image fetches.
+func imageDirectClient() *http.Client {
+	imageDirectOnce.Do(func() {
+		imageDirectHC = &http.Client{
+			Timeout: 15 * time.Second,
+			Transport: &http.Transport{
+				Proxy:                 nil,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: 12 * time.Second,
+			},
+		}
+	})
+	return imageDirectHC
+}
+
 func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 	raw := r.URL.Query().Get("u")
 	if raw == "" {
@@ -889,15 +909,7 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		direct := &http.Client{
-			Timeout: 15 * time.Second,
-			Transport: &http.Transport{
-				Proxy:                 nil,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 12 * time.Second,
-			},
-		}
-		clients = append(clients, direct)
+		clients = append(clients, imageDirectClient())
 	}
 
 	var lastStatus int

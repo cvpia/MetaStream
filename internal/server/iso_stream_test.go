@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"golift.io/udf"
+
 	"meta/internal/store"
 )
 
@@ -116,6 +118,35 @@ func TestISOStreamConcatenatesSegments(t *testing.T) {
 	}
 	if _, err := st.ReadAt(make([]byte, 4), st.total); err != io.EOF {
 		t.Fatalf("read past end should return EOF, got %v", err)
+	}
+}
+
+func TestISOStreamBuildsClientRangeMap(t *testing.T) {
+	a := []byte("first-segment-data")
+	b := []byte("second-segment-data-longer")
+	st := newISOStream("VIDEO_TS/VTS_01", []isoStreamSegment{
+		{r: fakeSegment{data: a}, size: int64(len(a)), extents: []udf.PhysicalExtent{
+			{Offset: 4096, Length: 6}, {Offset: 12288, Length: int64(len(a) - 6)},
+		}},
+		{r: fakeSegment{data: b}, size: int64(len(b)), extents: []udf.PhysicalExtent{
+			{Offset: 65536, Length: int64(len(b))},
+		}},
+	})
+	if len(st.ranges) != 3 {
+		t.Fatalf("ranges=%d, want 3", len(st.ranges))
+	}
+	if got := st.ranges[1]; got.VirtualOffset != 6 || got.ISOOffset != 12288 || got.Length != int64(len(a)-6) {
+		t.Fatalf("fragment map mismatch: %+v", got)
+	}
+	if got := st.ranges[2]; got.VirtualOffset != int64(len(a)) || got.ISOOffset != 65536 || got.Length != int64(len(b)) {
+		t.Fatalf("next VOB map mismatch: %+v", got)
+	}
+	var total int64
+	for _, r := range st.ranges {
+		total += r.Length
+	}
+	if total != st.total {
+		t.Fatalf("mapped bytes=%d total=%d", total, st.total)
 	}
 }
 

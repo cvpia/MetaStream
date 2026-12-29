@@ -1,10 +1,17 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io/fs"
+	"mime"
 	"net/http"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -227,6 +234,7 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("GET /api/play/{id}/info", s.handlePlayInfo)
 	s.mux.HandleFunc("GET /api/play/{id}/direct", s.handlePlayDirect)
+	s.mux.HandleFunc("GET /api/play/{id}/iso/plan", s.handleISOClientPlan)
 	s.mux.HandleFunc("GET /api/play/{id}/proxy", s.handlePlayProxy)
 	s.mux.HandleFunc("GET /api/play/{id}/stream", s.handlePlayStream)
 	s.mux.HandleFunc("GET /api/play/{id}/frame", s.handlePlayFrame)
@@ -252,10 +260,12 @@ func (s *Server) routes() {
 		}
 		if f, err := sub.Open(p); err == nil {
 			_ = f.Close()
-			if p == "index.html" {
-				w.Header().Set("Cache-Control", "no-cache")
+			switch strings.ToLower(filepath.Ext(p)) {
+			case ".html", ".js", ".css", ".svg":
+				serveStaticAsset(w, r, sub, p)
+			default:
+				fileServer.ServeHTTP(w, r)
 			}
-			fileServer.ServeHTTP(w, r)
 			return
 		}
 		// SPA fallback
@@ -264,6 +274,62 @@ func (s *Server) routes() {
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(index)
 	})
+}
+
+type staticAsset struct {
+	etag string
+	ct   string
+	raw  []byte
+	gz   []byte
+}
+
+var staticAssetCache sync.Map // path -> *staticAsset
+
+// serveStaticAsset serves embedded text assets with a content ETag and
+// precompressed gzip, leaving index.html uncached so version bumps take effect.
+func serveStaticAsset(w http.ResponseWriter, r *http.Request, sub fs.FS, p string) {
+	v, ok := staticAssetCache.Load(p)
+	if !ok {
+		b, err := fs.ReadFile(sub, p)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "文件不存在")
+			return
+		}
+		sum := sha256.Sum256(b)
+		a := &staticAsset{etag: `"` + hex.EncodeToString(sum[:8]) + `"`, ct: mime.TypeByExtension(filepath.Ext(p)), raw: b}
+		if a.ct == "" {
+			a.ct = "application/octet-stream"
+		}
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		_, _ = gz.Write(b)
+		_ = gz.Close()
+		a.gz = buf.Bytes()
+		v, _ = staticAssetCache.LoadOrStore(p, a)
+	}
+	a := v.(*staticAsset)
+	w.Header().Set("ETag", a.etag)
+	w.Header().Add("Vary", "Accept-Encoding")
+	if p == "index.html" {
+		w.Header().Set("Cache-Control", "no-cache")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=86400, must-revalidate")
+	}
+	if r.Header.Get("If-None-Match") == a.etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	body := a.raw
+	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && len(a.gz) < len(a.raw) {
+		body = a.gz
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	w.Header().Set("Content-Type", a.ct)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -283,5 +349,5 @@ func decodeBody(r *http.Request, out any) error {
 }
 
 func (s *Server) cfg() store.Config {
-	return s.st.Snapshot().Config
+	return s.st.ConfigSnapshot()
 }

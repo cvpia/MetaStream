@@ -12,3 +12,16 @@ docker-compose.yml
 
 # embedded Windows binaries are not needed in the linux image
 internal/media/bundled
+
+# local clients, release artifacts and editor data are not part of the server build
+android
+ios
+dist/*
+!dist/meta-linux-amd64
+docs
+scripts
+xtool-local
+*.apk
+*.ipa
+*.bat
+.zmk_cookies

@@ -501,18 +501,17 @@ public class PlayerActivity extends AppCompatActivity {
 
         @Override
         public void onTime(double pos, double duration, boolean playing, boolean ended) {
+            boolean playChanged = playingNow != playing;
             posNow = pos;
             durNow = duration;
             playingNow = playing;
-            playPauseIcon.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
+            if (playChanged) playPauseIcon.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
             if (!seeking) {
-                curTimeTv.setText(Fmt.fmtTime(pos));
-                totalTimeTv.setText(duration > 0 ? Fmt.fmtTime(duration) : "--:--");
-                if (duration > 0) {
-                    seekBar.setProgress((int) Math.max(0, Math.min(1000, Math.round(pos / duration * 1000))));
-                } else {
-                    seekBar.setProgress(0);
-                }
+                setTextIfChanged(curTimeTv, Fmt.fmtTime(pos));
+                setTextIfChanged(totalTimeTv, duration > 0 ? Fmt.fmtTime(duration) : "--:--");
+                int progress = duration > 0
+                        ? (int) Math.max(0, Math.min(1000, Math.round(pos / duration * 1000))) : 0;
+                setProgressIfChanged(seekBar, progress);
             }
             if (!playing && !locked && blockMode == null && sheetOverlay == null
                     && nextOverlay.getVisibility() != View.VISIBLE && !controlsVisible && !pipMode) {
@@ -1024,6 +1023,14 @@ public class PlayerActivity extends AppCompatActivity {
     // ------------------------------------------------------------------
     // Chrome state helpers
     // ------------------------------------------------------------------
+    private static void setTextIfChanged(TextView view, String text) {
+        if (view != null && !TextUtils.equals(view.getText(), text)) view.setText(text);
+    }
+
+    private static void setProgressIfChanged(SeekBar bar, int progress) {
+        if (bar != null && bar.getProgress() != progress) bar.setProgress(progress);
+    }
+
     private void showBuffer(String title, String desc, boolean blocking) {
         if (blockMode != null) return;
         bufferLayer.setVisibility(View.VISIBLE);
@@ -1401,11 +1408,11 @@ public class PlayerActivity extends AppCompatActivity {
     private void setSubtitleText(String text) {
         if (subtitleOverlay == null) return;
         if (text == null || text.isEmpty() || pipMode) {
-            subtitleOverlay.setVisibility(View.GONE);
+            if (subtitleOverlay.getVisibility() != View.GONE) subtitleOverlay.setVisibility(View.GONE);
             return;
         }
-        subtitleOverlay.setText(text);
-        subtitleOverlay.setVisibility(View.VISIBLE);
+        setTextIfChanged(subtitleOverlay, text);
+        if (subtitleOverlay.getVisibility() != View.VISIBLE) subtitleOverlay.setVisibility(View.VISIBLE);
     }
 
     private void updateSubtitleOverlay() {

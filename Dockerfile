@@ -1,6 +1,6 @@
 # ---------- 构建阶段：编译 Go 单二进制（前端通过 go:embed 内嵌） ----------
 # SQLite 使用纯 Go 实现 modernc.org/sqlite，保持 CGO_ENABLED=0 静态编译
-FROM golang:1.25-alpine AS build
+FROM golang:1.26-alpine AS build
 ARG GOPROXY=https://goproxy.cn,direct
 ARG VERSION=dev
 ENV GOPROXY=${GOPROXY}

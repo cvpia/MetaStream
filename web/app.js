@@ -1350,14 +1350,49 @@
       // 时长可能是探测回填或浏览器原生 duration 后到的，随时校正可拖动范围
       const maxStr = String(Math.max(1, Math.floor(dur)));
       if (seek.max !== maxStr) seek.max = maxStr;
-      if (!dragging) seek.value = String(Math.floor(pos));
-      seek.style.setProperty('--pct', (dur > 0 ? Math.min(100, (pos / dur) * 100) : 0) + '%');
-      label.textContent = fmtTime(pos) + ' / ' + (dur > 0 ? fmtTime(dur) : '--:--');
-      if (btn) btn.innerHTML = video.paused ? ICON.play : ICON.pause;
-      const qp = $('#pQuality2'); if (qp) qp.textContent = qualityLabel();
-      const rp = $('#pRate'); if (rp) rp.textContent = rate + 'x';
+      if (!dragging) {
+        const value = String(Math.floor(pos));
+        if (seek.value !== value) seek.value = value;
+      }
+      const pct = (dur > 0 ? Math.min(100, (pos / dur) * 100) : 0).toFixed(3) + '%';
+      if (seek.style.getPropertyValue('--pct') !== pct) seek.style.setProperty('--pct', pct);
+      const timeText = fmtTime(pos) + ' / ' + (dur > 0 ? fmtTime(dur) : '--:--');
+      if (label.textContent !== timeText) label.textContent = timeText;
+      if (btn) {
+        const state = video.paused ? 'paused' : 'playing';
+        if (btn.dataset.playState !== state) { btn.dataset.playState = state; btn.innerHTML = video.paused ? ICON.play : ICON.pause; }
+      }
+      const qp = $('#pQuality2'); if (qp && qp.textContent !== qualityLabel()) qp.textContent = qualityLabel();
+      const rp = $('#pRate'); if (rp && rp.textContent !== rate + 'x') rp.textContent = rate + 'x';
       const pl = $('#plList .pl-item.active .pl-prog > i'); if (pl && dur > 0) pl.style.width = Math.min(100, (pos / dur) * 100) + '%';
     };
+    let frameHandle = null, frameKind = '';
+    const cancelFrameUpdates = () => {
+      if (frameHandle === null || !video) return;
+      try {
+        if (frameKind === 'video' && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frameHandle);
+        else if (frameKind === 'raf') cancelAnimationFrame(frameHandle);
+      } catch (e) {}
+      frameHandle = null; frameKind = '';
+    };
+    const scheduleFrameUpdates = () => {
+      if (left || !video || video.paused || video.ended || document.visibilityState === 'hidden' || frameHandle !== null) return;
+      const onFrame = () => {
+        frameHandle = null; frameKind = '';
+        if (left || video.paused || document.visibilityState === 'hidden') return;
+        updateControls();
+        scheduleFrameUpdates();
+      };
+      if (video.requestVideoFrameCallback) { frameKind = 'video'; frameHandle = video.requestVideoFrameCallback(onFrame); }
+      else if (window.requestAnimationFrame) { frameKind = 'raf'; frameHandle = requestAnimationFrame(onFrame); }
+    };
+    const onPlayerVisibility = () => {
+      if (document.visibilityState === 'hidden') cancelFrameUpdates();
+      else scheduleFrameUpdates();
+    };
+    onLeave(cancelFrameUpdates);
+    document.addEventListener('visibilitychange', onPlayerVisibility);
+    onLeave(() => document.removeEventListener('visibilitychange', onPlayerVisibility));
     const saveProgress = (beacon) => {
       if (!video || !info) return;
       const pos = Math.floor(displayTime());
@@ -1876,10 +1911,10 @@
       });
       video.addEventListener('loadeddata', () => { clearWatchdog(); if (streamKind !== 'stream') setOverlay(''); updateControls(); });
       video.addEventListener('canplay', () => { clearWatchdog(); if (streamKind !== 'stream') setOverlay(''); updateControls(); });
-      video.addEventListener('playing', () => { clearWatchdog(); setOverlay(''); try { video.playbackRate = rate; } catch (e) {} updateControls(); });
-      video.addEventListener('play', updateControls);
-      video.addEventListener('pause', () => { saveProgress(false); updateControls(); });
-      video.addEventListener('timeupdate', updateControls);
+      video.addEventListener('playing', () => { clearWatchdog(); setOverlay(''); try { video.playbackRate = rate; } catch (e) {} updateControls(); scheduleFrameUpdates(); });
+      video.addEventListener('play', () => { updateControls(); scheduleFrameUpdates(); });
+      video.addEventListener('pause', () => { cancelFrameUpdates(); saveProgress(false); updateControls(); });
+      video.addEventListener('timeupdate', () => { scheduleFrameUpdates(); if (video.paused || !video.requestVideoFrameCallback && !window.requestAnimationFrame) updateControls(); });
       video.addEventListener('waiting', () => {
         if (video && !video.paused && video.readyState < 3) {
           const desc = streamKind === 'direct' ? (info.toneMap ? `正在从 115 CDN 缓冲 ${info.hdr || 'HDR'} 原画数据…` : '正在从 115 CDN 缓冲数据…')
@@ -1945,8 +1980,6 @@
       window.addEventListener('resize', syncPlaylistHeight);
       onLeave(() => window.removeEventListener('resize', syncPlaylistHeight));
       if (playlistOpen && !(info.episodes && info.episodes.length > 1)) loadMoviePlaylist();
-      const tick = setInterval(updateControls, 500);
-      timers.push(tick);
     }
 
     function openEpisodeDrawer() {

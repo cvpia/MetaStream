@@ -2,6 +2,8 @@ module meta
 
 go 1.26.0
 
+replace golift.io/udf => ./third_party/udf
+
 require (
 	golift.io/udf v0.2.1
 	modernc.org/sqlite v1.46.1

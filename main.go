@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"meta/internal/media"
 	"meta/internal/server"
@@ -55,7 +56,12 @@ func main() {
 	}
 	srv := server.New(st)
 	log.Printf("MetaStream %s 已启动: %s  （数据目录 %s）", server.Version, displayURL(listen), abs)
-	httpServer := &http.Server{Addr: listen, Handler: srv.Handler()}
+	httpServer := &http.Server{
+		Addr:              listen,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("服务启动失败: %v", err)
 	}

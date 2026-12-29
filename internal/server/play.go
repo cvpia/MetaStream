@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -375,6 +376,9 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 		if derr == nil {
 			resp["isoDirect"] = true
 			resp["isoTitle"] = title
+			if canDirect {
+				resp["isoPlanUrl"] = "/api/play/" + id + "/iso/plan"
+			}
 			resp["reason"] = "ISO 光盘镜像：服务器直接按需读取镜像内主视频流（" + title + "）并硬件转码，无需整盘缓存"
 		} else {
 			resp["isoDirect"] = false
@@ -432,8 +436,16 @@ func (s *Server) handlePlayDirect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if media.IsISO(item.FileName) {
-		// ISO cannot be played natively by browsers: fall back to the stream endpoint.
-		http.Redirect(w, r, "/api/play/"+id+"/stream", http.StatusFound)
+		// ISO cannot be played natively by browsers or STRM consumers: fall
+		// back to the authenticated stream endpoint. Keep the per-install STRM
+		// key across the redirect; those players have no browser session cookie.
+		target := "/api/play/" + id + "/stream"
+		if key := r.URL.Query().Get("key"); key != "" {
+			target += "?key=" + url.QueryEscape(key)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)

@@ -584,6 +584,26 @@ public final class Models {
         public String error;
     }
 
+    public static class ISOPlanRange {
+        public long virtualOffset;
+        public long isoOffset;
+        public long length;
+        public boolean hole;
+    }
+
+    public static class ISOClientPlan {
+        public int version;
+        public String itemId = "";
+        public String title = "";
+        public String mimeType = "video/mp2t";
+        public long size;
+        public long isoSize;
+        public String url = "";
+        public String userAgent = Core.USER_AGENT;
+        public String refreshUrl = "";
+        public List<ISOPlanRange> ranges = new ArrayList<>();
+    }
+
     public static class PlayInfo {
         public String id = "";
         public String title = "";
@@ -605,6 +625,7 @@ public final class Models {
         public boolean iso;
         public boolean isoDirect;
         public String isoTitle;
+        public String isoPlanUrl;
         public IsoState isoState;
         public double duration;
         public double position;

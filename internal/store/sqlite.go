@@ -318,15 +318,21 @@ func (s *Store) saveLocked() error {
 	}
 	var upserts []rowChange
 	now := time.Now().UnixNano()
+	fullCheck := s.dirty == nil
 	for _, it := range s.data.Library {
 		if it.ID == "" {
 			continue
 		}
-		b, err := json.Marshal(it)
-		if err != nil {
-			continue
+		// rowHash holds the last persisted JSON; reuse it for untouched rows.
+		p := s.rowHash[it.ID]
+		_, isDirty := s.dirty[it.ID]
+		if fullCheck || p == "" || isDirty {
+			b, err := json.Marshal(it)
+			if err != nil {
+				continue
+			}
+			p = string(b)
 		}
-		p := string(b)
 		nextHash[it.ID] = p
 		if s.rowHash[it.ID] != p {
 			upserts = append(upserts, rowChange{it: it, payload: p})
@@ -377,6 +383,7 @@ ON CONFLICT(id) DO UPDATE SET media_type=excluded.media_type, title=excluded.tit
 		return err
 	}
 	s.rowHash = nextHash
+	s.dirty = nil
 	return nil
 }
 

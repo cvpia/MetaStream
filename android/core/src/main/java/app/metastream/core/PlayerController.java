@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
@@ -20,6 +21,8 @@ import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.SeekParameters;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.extractor.DefaultExtractorsFactory;
@@ -88,6 +91,7 @@ public class PlayerController {
     private String streamKind = "";   // "" | direct | proxy | stream
     private String streamMode = "";   // "" | remux | transcode
     private boolean directRetried;
+    private int silentRecoveries;
     private boolean manualServer;
     private int seekBase;
     private double pendingResume;
@@ -113,6 +117,10 @@ public class PlayerController {
     private String lastSubText;
     private String appliedTextSig = "";
     private String lastErrorDetail = "";
+    private long playRequestedAtMs;
+    private long bufferingStartedAtMs;
+    private int rebufferCount;
+    private int droppedFrames;
     private int pollGen;
     private int isoPollGen;
     private boolean isoWaiting;
@@ -134,9 +142,7 @@ public class PlayerController {
         try {
             ExoPlayer.Builder builder = new ExoPlayer.Builder(ctx)
                     .setRenderersFactory(new FfmpegRenderersFactory(ctx))
-                    .setLoadControl(new DefaultLoadControl.Builder()
-                            .setBufferDurationsMs(15000, 60000, 1500, 3000)
-                            .build());
+                    .setLoadControl(playbackLoadControl());
             player = builder.build();
             AudioAttributes attrs = new AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -146,11 +152,36 @@ public class PlayerController {
             player.setPlaybackSpeed((float) rate);
             player.setVolume(prefs.volume());
             player.addListener(playerListener);
+            player.addAnalyticsListener(playbackAnalytics);
         } catch (Throwable t) {
             Log.e(TAG, "Unable to create ExoPlayer", t);
             player = null;
         }
         handler.post(tickRunnable);
+    }
+
+    private DefaultLoadControl playbackLoadControl() {
+        boolean cellular = false;
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            android.net.Network active = cm == null ? null : cm.getActiveNetwork();
+            android.net.NetworkCapabilities caps = active == null || cm == null ? null : cm.getNetworkCapabilities(active);
+            cellular = caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
+        } catch (RuntimeException ignored) {
+        }
+        if (cellular) {
+            return new DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(20000, 120000, 2500, 4000)
+                    .setTargetBufferBytes(64 * 1024 * 1024)
+                    .setPrioritizeTimeOverSizeThresholds(false)
+                    .build();
+        }
+        int targetMb = "tv".equals(device) ? 128 : 96;
+        return new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(20000, 90000, 1200, 2500)
+                .setTargetBufferBytes(targetMb * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(false)
+                .build();
     }
 
     public String id() {
@@ -174,7 +205,7 @@ public class PlayerController {
         this.playerView = view;
         if (view != null) {
             view.setUseController(false);
-            view.setKeepContentOnPlayerReset(false);
+            view.setKeepContentOnPlayerReset(true);
             if (player != null) view.setPlayer(player);
         }
     }
@@ -270,7 +301,11 @@ public class PlayerController {
         if (info == null) return false;
         if (relay && !info.iso && (encOverride == null || encOverride.isEmpty()) && "relay".equals(info.playMode)) return false;
         if (relay && colorFix && info.toneMap) return false;
-        return !info.iso && (encOverride == null || encOverride.isEmpty());
+        if (info.iso) {
+            return info.canDirect && info.isoPlanUrl != null && !info.isoPlanUrl.isEmpty()
+                    && (encOverride == null || encOverride.isEmpty());
+        }
+        return encOverride == null || encOverride.isEmpty();
     }
 
     // ------------------------------------------------------------------
@@ -452,10 +487,13 @@ public class PlayerController {
     // Source building / strategy
     // ------------------------------------------------------------------
     private MediaSource buildSource(String url, String mime) {
-        OkHttpDataSource.Factory dsf = new OkHttpDataSource.Factory(core.api.okHttpClient()).setUserAgent(Core.USER_AGENT);
         DefaultExtractorsFactory ef = new DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true);
         MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(url));
         if (mime != null && !mime.isEmpty()) mb.setMimeType(mime);
+        if ("iso".equals(streamKind)) {
+            return new ProgressiveMediaSource.Factory(new IsoDataSource.Factory(core, id), ef).createMediaSource(mb.build());
+        }
+        OkHttpDataSource.Factory dsf = new OkHttpDataSource.Factory(core.api.okHttpClient()).setUserAgent(Core.USER_AGENT);
         return new ProgressiveMediaSource.Factory(dsf, ef).createMediaSource(mb.build());
     }
 
@@ -466,6 +504,10 @@ public class PlayerController {
             return;
         }
         hasRendered = false;
+        playRequestedAtMs = SystemClock.elapsedRealtime();
+        bufferingStartedAtMs = 0;
+        rebufferCount = 0;
+        droppedFrames = 0;
         appliedTextSig = "";
         lastErrorDetail = "";
         try {
@@ -478,6 +520,22 @@ public class PlayerController {
             lastErrorDetail = ApiClient.safeMessage(t);
             onPlaybackError("");
         }
+    }
+
+    private void tryISO(int at) {
+        manualServer = false;
+        streamKind = "iso";
+        streamMode = "";
+        seekBase = 0;
+        pendingResume = at;
+        lastPos = at;
+        emitState("iso", "", "ISO 原画 · 115 CDN 直读");
+        emitBuffer(true, "正在读取 ISO 主影片…", "视频由 115 CDN 直发本设备，不经过 NAS 转发或转码", true);
+        armWatchdog(30000, "timeout");
+        String mime = info != null && info.isoTitle != null && info.isoTitle.toUpperCase(Locale.ROOT).startsWith("VIDEO_TS/")
+                ? "video/mpeg" : "video/mp2t";
+        playSource("metastream-iso://" + Uri.encode(id), mime, at * 1000L, true);
+        emitTime();
     }
 
     private void tryDirect(int at, boolean fresh) {
@@ -555,6 +613,7 @@ public class PlayerController {
         started = true;
         manualServer = false;
         directRetried = false;
+        silentRecoveries = 0;
         introChecked = false;
         outroFired = false;
         clearFatal();
@@ -565,6 +624,10 @@ public class PlayerController {
         }
         if (relay && colorFix && info.toneMap) {
             startStreamWithMode("transcode", at);
+            return;
+        }
+        if (info.iso && encOverride.isEmpty() && info.canDirect && info.isoPlanUrl != null && !info.isoPlanUrl.isEmpty()) {
+            tryISO(at);
             return;
         }
         if (!info.iso && encOverride.isEmpty()) {
@@ -605,9 +668,16 @@ public class PlayerController {
         Models.PlayInfo j = info;
         if (j == null || destroyed) return;
         int fallbackAt = Math.max(0, (int) Math.floor(
-                "direct".equals(streamKind) ? (pendingResume > 0 ? pendingResume : (lastPos > 0 ? lastPos : seekBase))
+                ("direct".equals(streamKind) || "iso".equals(streamKind))
+                        ? (lastPos > 0 ? lastPos : (pendingResume > 0 ? pendingResume : seekBase))
                         : "proxy".equals(streamKind) ? (pendingResume > 0 ? pendingResume : seekBase)
                         : seekBase));
+        if (hasRendered && ("direct".equals(streamKind) || "iso".equals(streamKind)) && !manualServer && silentRecoveries < 2) {
+            silentRecoveries++;
+            if ("iso".equals(streamKind)) tryISO(fallbackAt);
+            else tryDirect(fallbackAt, true);
+            return;
+        }
         if (j.toneMap && "stream".equals(streamKind)) {
             if (!"transcode".equals(streamMode)) {
                 emitToast("设备无法解码原画，自动切换 GPU 色调映射转码");
@@ -622,25 +692,29 @@ public class PlayerController {
             }
         }
         boolean relayOK = j.canRelay;
-        if ("direct".equals(streamKind)) {
+        if ("direct".equals(streamKind) || "iso".equals(streamKind)) {
+            boolean isoDirect = "iso".equals(streamKind);
             if (!directRetried) {
                 directRetried = true;
-                emitToast("302 直链首次连接未成功，正在刷新签名重试（不经服务器中转）");
-                tryDirect(fallbackAt, true);
+                emitToast(isoDirect ? "ISO 直读连接中断，正在从当前位置恢复" : "302 直链首次连接未成功，正在刷新签名重试（不经服务器中转）");
+                if (isoDirect) tryISO(fallbackAt);
+                else tryDirect(fallbackAt, true);
                 return;
             }
-            if (j.autoFallback && relayOK) {
+            if (!isoDirect && j.autoFallback && relayOK) {
                 emitToast("302 直连失败，按设置回退到服务器转封装 / 转码（将占用 NAS 上传带宽）");
                 startStreamWithMode(colorFix && j.toneMap ? "transcode" : "remux", fallbackAt);
                 return;
             }
             String why;
-            if ("timeout".equals(reason)) why = "连接 115 直链超时。";
-            else if (isDecoderFailure()) why = "115 302 直链已返回，但当前设备原生解码器与内置 FFmpeg 均不支持该封装/编码。";
-            else why = "115 302 直链请求失败或被 CDN 拒绝。";
+            if ("timeout".equals(reason)) why = isoDirect ? "读取 115 ISO 数据超时。" : "连接 115 直链超时。";
+            else if (isDecoderFailure()) why = isoDirect
+                    ? "ISO 主影片已直达本设备，但当前设备不支持该光盘封装或编码。"
+                    : "115 302 直链已返回，但当前设备原生解码器与内置 FFmpeg 均不支持该封装/编码。";
+            else why = isoDirect ? "115 ISO Range 请求失败或被 CDN 拒绝。" : "115 302 直链请求失败或被 CDN 拒绝。";
             if (!lastErrorDetail.isEmpty()) why += "（" + lastErrorDetail + "）";
             String tail = relayOK
-                    ? " 已停止自动服务器中转/转码，NAS 不会因此产生上行视频流量。可改用外部播放器 302 原画播放，或手动开启服务器转封装。"
+                    ? (isoDirect ? " 未自动启动 NAS 转码；可手动选择服务器转码兜底。" : " 已停止自动服务器中转/转码，NAS 不会因此产生上行视频流量。可改用外部播放器 302 原画播放，或手动开启服务器转封装。")
                     : " 当前账号未开通 NAS 纯转发（转封装 / 转码）权限，只能 302 直连播放；请联系管理员开通权限，或换用支持该编码的外部播放器。";
             fatal(why + tail, fallbackAt, true);
             return;
@@ -721,8 +795,9 @@ public class PlayerController {
         if (p == null || info == null || destroyed) return;
         if (duration() <= 0) ensureDuration();
         double target = Math.max(0, Math.min(sec, duration() > 0 ? duration() : Double.MAX_VALUE));
-        if ("direct".equals(streamKind) || "proxy".equals(streamKind)) {
+        if ("direct".equals(streamKind) || "proxy".equals(streamKind) || "iso".equals(streamKind)) {
             try {
+                p.setSeekParameters(SeekParameters.CLOSEST_SYNC);
                 p.seekTo((long) (target * 1000));
                 p.setPlayWhenReady(true);
                 playWhenReady = true;
@@ -1106,20 +1181,31 @@ public class PlayerController {
     // ------------------------------------------------------------------
     // Player.Listener + periodic tick
     // ------------------------------------------------------------------
+    private final AnalyticsListener playbackAnalytics = new AnalyticsListener() {
+        @Override
+        public void onDroppedVideoFrames(EventTime eventTime, int dropped, long elapsedMs) {
+            droppedFrames += dropped;
+            Log.i(TAG, "droppedFrames=" + droppedFrames + " (+" + dropped + ") elapsed=" + elapsedMs + "ms item=" + id);
+        }
+
+        @Override
+        public void onVideoDecoderInitialized(EventTime eventTime, String decoderName, long initializedTimestampMs, long initializationDurationMs) {
+            Log.i(TAG, "videoDecoder=" + decoderName + " init=" + initializationDurationMs + "ms item=" + id);
+        }
+    };
+
     private final Player.Listener playerListener = new Player.Listener() {
         @Override
         public void onPlaybackStateChanged(int state) {
             if (state == Player.STATE_READY) {
-                clearWatchdog();
-                hasRendered = true;
                 if (!"stream".equals(streamKind) && player != null) {
                     long d = player.getDuration();
                     if (d > 0 && d != C.TIME_UNSET) setDuration(d / 1000.0);
                 }
-                emitBuffer(false, "", "", false);
                 emitTime();
             } else if (state == Player.STATE_BUFFERING) {
                 if (started && hasRendered && !fatal && !isoWaiting) {
+                    if (bufferingStartedAtMs == 0) bufferingStartedAtMs = SystemClock.elapsedRealtime();
                     emitBuffer(true, "缓冲中…", bufferDesc(), false);
                 }
             } else if (state == Player.STATE_ENDED) {
@@ -1130,13 +1216,32 @@ public class PlayerController {
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             if (isPlaying) {
-                clearWatchdog();
-                emitBuffer(false, "", "", false);
+                if (hasRendered) {
+                    clearWatchdog();
+                    emitBuffer(false, "", "", false);
+                }
                 emitTime();
             } else {
                 saveProgress(false);
                 emitTime();
             }
+        }
+
+        @Override
+        public void onRenderedFirstFrame() {
+            long firstFrameMs = playRequestedAtMs > 0 ? SystemClock.elapsedRealtime() - playRequestedAtMs : 0;
+            if (!hasRendered) {
+                hasRendered = true;
+                Log.i(TAG, "firstFrame=" + firstFrameMs + "ms kind=" + streamKind + " item=" + id);
+            }
+            clearWatchdog();
+            if (bufferingStartedAtMs > 0) {
+                rebufferCount++;
+                Log.i(TAG, "rebuffer=" + (SystemClock.elapsedRealtime() - bufferingStartedAtMs) + "ms count=" + rebufferCount + " item=" + id);
+                bufferingStartedAtMs = 0;
+            }
+            emitBuffer(false, "", "", false);
+            emitTime();
         }
 
         @Override
@@ -1165,6 +1270,7 @@ public class PlayerController {
         Models.PlayInfo j = info;
         boolean tone = j != null && j.toneMap;
         String hdr = j != null && j.hdr != null && !j.hdr.isEmpty() ? j.hdr : "HDR";
+        if ("iso".equals(streamKind)) return "正在从 115 CDN 预读 ISO 主影片，NAS 不参与视频传输或转码…";
         if ("direct".equals(streamKind)) return tone ? "正在从 115 CDN 缓冲 " + hdr + " 原画数据…" : "正在从 115 CDN 缓冲数据…";
         if ("proxy".equals(streamKind)) return "服务器正在转发 115 数据流…";
         if ("remux".equals(streamMode)) return tone ? "正在无损转封装 " + hdr + " 原画并传输…" : "正在无损转封装并传输…";
@@ -1222,7 +1328,7 @@ public class PlayerController {
                 } catch (RuntimeException ignored) {
                 }
                 emit(l -> l.onEnded(next, true, true));
-            } else if ("direct".equals(streamKind) || "proxy".equals(streamKind)) {
+            } else if ("direct".equals(streamKind) || "proxy".equals(streamKind) || "iso".equals(streamKind)) {
                 try {
                     p.seekTo((long) Math.max(0, (dur - 0.4) * 1000));
                 } catch (RuntimeException ignored) {

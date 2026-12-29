@@ -1,7 +1,8 @@
 # 内置 ffmpeg / ffprobe（Windows 构建）
 
-`bundled_windows.go` 通过 `go:embed` 把本目录下的 `ffmpeg.exe` 与 `ffprobe.exe`
-编进 `meta.exe`，启动时自动解压到 `<数据目录>/bin/` 并优先使用，因此设置页不再需要填写路径。
+`bundled_windows.go` 通过 `go:embed` 把本目录下的 `ffmpeg.exe.gz` 与 `ffprobe.exe.gz`
+编进 `meta.exe`（压缩内嵌以减小分发体积），启动时解压出字节完全一致的 `ffmpeg.exe` /
+`ffprobe.exe` 到 `<数据目录>/bin/` 并优先使用，因此设置页不再需要填写路径。
 
 二进制体积较大（各约 170 MB），**不提交到 git**（见 `.gitignore`）。构建前用脚本获取：
 

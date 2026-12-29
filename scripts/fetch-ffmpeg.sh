@@ -26,6 +26,7 @@ else
 fi
 
 python - "$tmp/ffmpeg.tar.xz" "$dest" <<'PY'
+import gzip
 import os
 import sys
 import tarfile
@@ -48,10 +49,18 @@ with tarfile.open(archive, "r:xz") as tf:
             found.add(base)
 if found != {"ffmpeg.exe", "ffprobe.exe"}:
     raise SystemExit(f"archive missing binaries, extracted only: {sorted(found)}")
+for base in ("ffmpeg.exe", "ffprobe.exe"):
+    src = os.path.join(dest, base)
+    with open(src, "rb") as fi, gzip.open(src + ".gz", "wb", compresslevel=6) as fo:
+        while True:
+            chunk = fi.read(1 << 20)
+            if not chunk:
+                break
+            fo.write(chunk)
 PY
 
 chmod +x "$dest/ffmpeg.exe" "$dest/ffprobe.exe"
-ls -lh "$dest/ffmpeg.exe" "$dest/ffprobe.exe"
+ls -lh "$dest/ffmpeg.exe.gz" "$dest/ffprobe.exe.gz"
 "$dest/ffmpeg.exe" -hide_banner -version | head -1
 "$dest/ffprobe.exe" -hide_banner -version | head -1
 "$dest/ffmpeg.exe" -hide_banner -filters | grep -E "libplacebo|zscale" >/dev/null || {

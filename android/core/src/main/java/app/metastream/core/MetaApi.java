@@ -332,6 +332,11 @@ public class MetaApi {
         return api.get("/api/play/" + enc(id) + "/info", Models.PlayInfo.class);
     }
 
+    public Models.ISOClientPlan isoPlan(String id, boolean fresh) throws ApiException {
+        String path = "/api/play/" + enc(id) + "/iso/plan";
+        return api.get(path, fresh ? ApiClient.map("fresh", "1") : null, Models.ISOClientPlan.class);
+    }
+
     public void isoCancel(String id) throws ApiException {
         api.postJson("/api/play/" + enc(id) + "/iso/cancel", new JsonObject());
     }

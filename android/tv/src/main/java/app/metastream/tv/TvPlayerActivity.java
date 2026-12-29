@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -471,14 +472,38 @@ public class TvPlayerActivity extends AppCompatActivity {
         }
     }
 
+    private double pendingSeekTarget;
+    private int pendingSeekDir;
+    private int seekBurst;
+    private long lastSeekInputAt;
+    private final Runnable commitSeek = new Runnable() {
+        @Override
+        public void run() {
+            if (controller != null && pendingSeekDir != 0) controller.seekTo(pendingSeekTarget);
+            pendingSeekDir = 0;
+            seekBurst = 0;
+        }
+    };
+
     private void stepSeek(int dir) {
         if (controller == null || info == null || blockMode != null) return;
         if (!controller.started()) return;
-        int step = controller.prefs().seekStep();
-        double target = controller.displayTime() + dir * step;
+        long now = SystemClock.elapsedRealtime();
+        if (pendingSeekDir != dir || now - lastSeekInputAt > 1200) {
+            pendingSeekTarget = controller.displayTime();
+            seekBurst = 0;
+        }
+        pendingSeekDir = dir;
+        lastSeekInputAt = now;
+        seekBurst++;
+        int configured = controller.prefs().seekStep();
+        int step = seekBurst >= 6 ? Math.max(60, configured) : seekBurst >= 3 ? Math.max(30, configured) : configured;
+        double target = pendingSeekTarget + dir * step;
         if (durNow > 0) target = Math.max(0, Math.min(Math.max(0, durNow - 1), target));
         else target = Math.max(0, target);
-        controller.seekTo(target);
+        pendingSeekTarget = target;
+        handler.removeCallbacks(commitSeek);
+        handler.postDelayed(commitSeek, 180);
         showToast((dir > 0 ? "快进 " : "快退 ") + step + " 秒 · " + Fmt.fmtTime(target));
     }
 
@@ -739,14 +764,21 @@ public class TvPlayerActivity extends AppCompatActivity {
         return s == null || s.isEmpty() ? "原画" : s;
     }
 
+    private static void setTextIfChanged(TextView view, String text) {
+        if (view != null && !TextUtils.equals(view.getText(), text)) view.setText(text);
+    }
+
+    private static void setProgressIfChanged(SeekBar bar, int progress) {
+        if (bar != null && bar.getProgress() != progress) bar.setProgress(progress);
+    }
+
     private void updateTimeUi() {
         if (!seeking) {
-            if (curTimeTv != null) curTimeTv.setText(Fmt.fmtTime(posNow));
-            if (totalTimeTv != null) totalTimeTv.setText(durNow > 0 ? Fmt.fmtTime(durNow) : "--:--");
-            if (seekBar != null) {
-                if (durNow > 0) seekBar.setProgress((int) Math.max(0, Math.min(1000, Math.round(posNow / durNow * 1000))));
-                else seekBar.setProgress(0);
-            }
+            setTextIfChanged(curTimeTv, Fmt.fmtTime(posNow));
+            setTextIfChanged(totalTimeTv, durNow > 0 ? Fmt.fmtTime(durNow) : "--:--");
+            int progress = durNow > 0
+                    ? (int) Math.max(0, Math.min(1000, Math.round(posNow / durNow * 1000))) : 0;
+            setProgressIfChanged(seekBar, progress);
         }
     }
 
@@ -816,11 +848,11 @@ public class TvPlayerActivity extends AppCompatActivity {
     private void setSubtitleText(String text) {
         if (subtitleOverlay == null) return;
         if (text == null || text.isEmpty()) {
-            subtitleOverlay.setVisibility(View.GONE);
+            if (subtitleOverlay.getVisibility() != View.GONE) subtitleOverlay.setVisibility(View.GONE);
             return;
         }
-        subtitleOverlay.setText(text);
-        subtitleOverlay.setVisibility(View.VISIBLE);
+        setTextIfChanged(subtitleOverlay, text);
+        if (subtitleOverlay.getVisibility() != View.VISIBLE) subtitleOverlay.setVisibility(View.VISIBLE);
     }
 
     private void updateSubtitleOverlay() {

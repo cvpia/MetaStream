@@ -63,3 +63,52 @@ func TestSQLiteMigrationAndPersistence(t *testing.T) {
 	}
 	st2.Stats()
 }
+
+func TestIncrementalPersistenceEquivalence(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "meta.db")
+	st, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertLibrary(
+		LibItem{ID: "a", Title: "A", MediaType: "movie", PlayPos: 1},
+		LibItem{ID: "b", Title: "B", MediaType: "movie", PlayPos: 7},
+	); err != nil {
+		t.Fatal(err)
+	}
+	snap := st.Snapshot()
+	if len(snap.Library) != 2 || snap.Library[0].ID != "b" || snap.Library[1].ID != "a" {
+		t.Fatalf("batch prepend order mismatch: %+v", snap.Library)
+	}
+	if err := st.UpdateItem("a", func(it *LibItem) { it.PlayPos = 99 }); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertLibrary(LibItem{ID: "b", Title: "B2", MediaType: "movie"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := st.ConfigSnapshot()
+	cfg.UI.Accent = "#112233"
+	if st.ConfigSnapshot().UI.Accent == "#112233" {
+		t.Fatal("ConfigSnapshot must return an independent copy")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	// Reload order follows added_at DESC, rowid DESC (b was inserted before a).
+	lib := st2.Snapshot().Library
+	if len(lib) != 2 || lib[0].ID != "a" || lib[0].PlayPos != 99 || lib[1].ID != "b" || lib[1].Title != "B2" || lib[1].PlayPos != 7 {
+		t.Fatalf("incremental persistence mismatch: %+v", lib)
+	}
+	if err := st2.RemoveItem("a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := st2.Snapshot().Library; len(got) != 1 || got[0].ID != "b" {
+		t.Fatalf("remove mismatch: %+v", got)
+	}
+}

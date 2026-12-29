@@ -82,6 +82,16 @@ public class PlayerPolicyTest {
     }
 
     @Test
+    public void useDirectFirst_isoUsesClientPlanWithoutRelay() {
+        Models.PlayInfo p = info(true, false, "302");
+        assertFalse(PlayerController.useDirectFirst(p, false, false, ""));
+        p.canDirect = true;
+        p.isoPlanUrl = "/api/play/disc/iso/plan";
+        assertTrue(PlayerController.useDirectFirst(p, false, false, ""));
+        assertFalse(PlayerController.useDirectFirst(p, true, false, "software"));
+    }
+
+    @Test
     public void useDirectFirst_matchesWebDirectFirstRule() {
         assertFalse(PlayerController.useDirectFirst(null, false, false, null));
 

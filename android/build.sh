@@ -47,7 +47,7 @@ echo "Gradle: $GRADLE_BIN"
 echo "任务: ${TASKS[*]}"
 "$GRADLE_BIN" "${ARGS[@]}" "${TASKS[@]}"
 
-VERSION_NAME="$(grep -m1 "versionName" mobile/build.gradle | sed -E "s/.*versionName[[:space:]]*'([^']+)'.*/\1/")"
+VERSION_NAME="$(tr -d ' \r\n' < ../VERSION)"
 DIST="dist"
 mkdir -p "$DIST"
 MOBILE_OUT="$DIST/MetaStream-Mobile-${VERSION_NAME}-debug.apk"

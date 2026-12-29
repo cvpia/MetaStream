@@ -178,6 +178,21 @@
     let pollGen = 0;
     let tickTimer = null;
     let lastTimeEmit = 0;
+    let frameHandle = null;
+    let frameKind = '';
+    let lastFrameEmit = 0;
+    let seekTimer = null;
+    let pendingSeekTarget = 0;
+    let pendingSeekDir = 0;
+    let seekBurst = 0;
+    let lastSeekInputAt = 0;
+    let hiddenAt = 0;
+    let resumeAfterVisible = false;
+    let silentRecoveries = 0;
+    let playStartedAt = 0;
+    let firstFrameLogged = false;
+    let bufferStartedAt = 0;
+    let rebufferCount = 0;
     let subCtl = null;
     if (window.MSSub) {
       subCtl = window.MSSub.create({
@@ -196,6 +211,50 @@
     const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
     const clearWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null; } };
     const armWatchdog = (ms, fn) => { clearWatchdog(); watchdog = setTimeout(fn, ms); };
+
+    function markSourceStart() {
+      playStartedAt = performance.now();
+      firstFrameLogged = false;
+      bufferStartedAt = 0;
+      rebufferCount = 0;
+      cancelFrameUpdates();
+    }
+    function logFirstFrame() {
+      if (firstFrameLogged) return;
+      firstFrameLogged = true;
+      console.info('[MSPlayer] firstFrame=' + Math.round(performance.now() - playStartedAt) + 'ms kind=' + streamKind + ' item=' + id);
+    }
+    function cancelFrameUpdates() {
+      if (frameHandle === null || !video) return;
+      try {
+        if (frameKind === 'video' && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frameHandle);
+        else if (frameKind === 'raf') cancelAnimationFrame(frameHandle);
+      } catch (e) {}
+      frameHandle = null;
+      frameKind = '';
+    }
+    function scheduleFrameUpdates() {
+      if (destroyed || !video || video.paused || video.ended || document.visibilityState === 'hidden' || frameHandle !== null) return;
+      const onFrame = () => {
+        frameHandle = null;
+        frameKind = '';
+        if (destroyed || video.paused || document.visibilityState === 'hidden') return;
+        logFirstFrame();
+        const now = performance.now();
+        if (now - lastFrameEmit >= 30) {
+          lastFrameEmit = now;
+          emit('time', snapshot());
+        }
+        scheduleFrameUpdates();
+      };
+      if (video.requestVideoFrameCallback) {
+        frameKind = 'video';
+        frameHandle = video.requestVideoFrameCallback(onFrame);
+      } else if (window.requestAnimationFrame) {
+        frameKind = 'raf';
+        frameHandle = requestAnimationFrame(onFrame);
+      }
+    }
 
     function nextEpInfo() {
       if (!info || !info.episodes || !info.nextId) return null;
@@ -356,6 +415,7 @@
       seekBase = 0;
       if (subCtl) subCtl.syncBase();
       pendingResume = at;
+      markSourceStart();
       emit('state', { kind: 'direct', mode: '', label: '115 CDN 302 直连', tone: false });
       setBuffer('正在 302 跳转 115 直链…', '视频流由 115 CDN 直发本设备，不经过服务器中转', true);
       armWatchdog(15000, () => onVideoError('timeout'));
@@ -377,6 +437,7 @@
       seekBase = 0;
       if (subCtl) subCtl.syncBase();
       pendingResume = at;
+      markSourceStart();
       emit('state', { kind: 'proxy', mode: '', label: '服务器转发', tone: false });
       setBuffer('正在切换服务器转发…', '不转码，仅转发原始数据', true);
       armWatchdog(10000, () => onVideoError('timeout'));
@@ -396,6 +457,7 @@
       seekBase = at;
       if (subCtl) subCtl.syncBase();
       pendingResume = 0;
+      markSourceStart();
       const tone = !!info.toneMap;
       const encName = encOverride === 'software' ? 'x264 软件编码' : (info.encoderLabel || info.encoder);
       const isRemux = mode === 'remux';
@@ -428,6 +490,7 @@
       started = true;
       manualServer = false;
       directRetried = false;
+      silentRecoveries = 0;
       introChecked = false;
       outroFired = false;
       const relay = relayOK();
@@ -491,6 +554,11 @@
         }
       }
       if (streamKind === 'direct') {
+        if (video.currentTime > 0 && silentRecoveries < 2 && !manualServer) {
+          silentRecoveries++;
+          tryDirect(Math.max(0, Math.floor(video.currentTime)), true);
+          return;
+        }
         // 首次 302 失败（Chromium 对 403 有时报 code 4 而非 code 2）先用全新签名重试一次，
         // 绝不直接甩给 /proxy 或 remux 偷跑 NAS 上传。
         if (!directRetried) {
@@ -544,6 +612,9 @@
 
     function seekTo(sec) {
       if (!video || !info || destroyed) return;
+      if (seekTimer) { clearTimeout(seekTimer); seekTimer = null; }
+      pendingSeekDir = 0;
+      seekBurst = 0;
       if (duration() <= 0) ensureDuration();
       const target = clamp(Number(sec) || 0, 0, duration() || Number.MAX_SAFE_INTEGER);
       emit('seeking', { target });
@@ -563,7 +634,23 @@
       startStreamWithMode(streamMode || 'remux', target);
     }
     function seekBy(delta) {
-      seekTo(displayTime() + (Number(delta) || 0));
+      const amount = Number(delta) || 0;
+      if (dev !== 'tv' || !amount) { seekTo(displayTime() + amount); return; }
+      const now = performance.now();
+      const dir = amount > 0 ? 1 : -1;
+      if (pendingSeekDir !== dir || now - lastSeekInputAt > 1200) {
+        pendingSeekTarget = displayTime();
+        seekBurst = 0;
+      }
+      pendingSeekDir = dir;
+      lastSeekInputAt = now;
+      seekBurst++;
+      const base = Math.abs(amount);
+      const step = seekBurst >= 6 ? Math.max(60, base) : seekBurst >= 3 ? Math.max(30, base) : base;
+      pendingSeekTarget = clamp(pendingSeekTarget + dir * step, 0, duration() > 0 ? Math.max(0, duration() - 1) : Number.MAX_SAFE_INTEGER);
+      if (seekTimer) clearTimeout(seekTimer);
+      seekTimer = setTimeout(() => { seekTimer = null; seekTo(pendingSeekTarget); }, 180);
+      emit('seeking', { target: pendingSeekTarget, pending: true });
     }
     function toggle() {
       if (!video) return;
@@ -735,17 +822,27 @@
     video.addEventListener('canplay', () => { clearWatchdog(); clearBuffer(); emit('time', snapshot()); }, { signal: sig });
     video.addEventListener('playing', () => {
       clearWatchdog(); clearBuffer(); applyRate();
+      if (!video.requestVideoFrameCallback) logFirstFrame();
+      if (bufferStartedAt > 0) {
+        rebufferCount++;
+        console.info('[MSPlayer] rebuffer=' + Math.round(performance.now() - bufferStartedAt) + 'ms count=' + rebufferCount + ' item=' + id);
+        bufferStartedAt = 0;
+      }
       if (!started) started = true;
+      scheduleFrameUpdates();
       emit('play', snapshot());
     }, { signal: sig });
-    video.addEventListener('play', () => { emit('play', snapshot()); }, { signal: sig });
-    video.addEventListener('pause', () => { saveProgress(false); emit('pause', snapshot()); }, { signal: sig });
+    video.addEventListener('play', () => { scheduleFrameUpdates(); emit('play', snapshot()); }, { signal: sig });
+    video.addEventListener('pause', () => { cancelFrameUpdates(); saveProgress(false); emit('pause', snapshot()); }, { signal: sig });
     video.addEventListener('timeupdate', () => {
+      scheduleFrameUpdates();
+      if (!video.paused && (video.requestVideoFrameCallback || window.requestAnimationFrame)) return;
       const now = Date.now();
       if (now - lastTimeEmit > 180) { lastTimeEmit = now; emit('time', snapshot()); }
     }, { signal: sig });
     video.addEventListener('waiting', () => {
       if (video.paused || video.readyState >= 3) return;
+      if (!bufferStartedAt) bufferStartedAt = performance.now();
       const tone = !!(info && info.toneMap), hdr = (info && info.hdr) || 'HDR';
       const desc = streamKind === 'direct' ? (tone ? ('正在从 115 CDN 缓冲 ' + hdr + ' 原画数据…') : '正在从 115 CDN 缓冲数据…')
         : streamKind === 'proxy' ? '服务器正在转发 115 数据流…'
@@ -774,13 +871,31 @@
     const onHide = () => saveProgress(true);
     window.addEventListener('pagehide', onHide, { signal: sig });
     window.addEventListener('beforeunload', onHide, { signal: sig });
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveProgress(true); }, { signal: sig });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = performance.now();
+        resumeAfterVisible = !!video && !video.paused && !video.ended;
+        cancelFrameUpdates();
+        saveProgress(true);
+        return;
+      }
+      if (!video || destroyed) return;
+      const hiddenMs = hiddenAt > 0 ? performance.now() - hiddenAt : 0;
+      hiddenAt = 0;
+      if (resumeAfterVisible && streamKind === 'direct' && hiddenMs > 30000 && video.readyState < 2) {
+        tryDirect(Math.max(0, Math.floor(displayTime())), true);
+      } else if (resumeAfterVisible && video.paused) {
+        video.play().catch(() => {});
+      }
+      resumeAfterVisible = false;
+      scheduleFrameUpdates();
+      tick();
+    }, { signal: sig });
 
     /* ---------- 定时检查：进度上报、跳过片头片尾 ---------- */
 
     function tick() {
       if (destroyed || !video) return;
-      emit('time', snapshot());
       const dur = duration();
       if (!started || dur <= 0 || video.ended) return;
       const pos = displayTime();
@@ -847,6 +962,8 @@
       pollGen++;
       clearWatchdog();
       clearSilentAudioCheck();
+      cancelFrameUpdates();
+      if (seekTimer) { clearTimeout(seekTimer); seekTimer = null; }
       if (isoPoll) { clearInterval(isoPoll); isoPoll = null; }
       if (infoPoll) { clearTimeout(infoPoll); infoPoll = null; }
       if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }

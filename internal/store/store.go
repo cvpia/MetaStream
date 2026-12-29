@@ -27,8 +27,8 @@ type Auth struct {
 
 // UI holds appearance preferences.
 type UI struct {
-	Theme   string `json:"theme"`             // dark | light | system
-	Accent  string `json:"accent"`            // #rrggbb
+	Theme   string `json:"theme"`   // dark | light | system
+	Accent  string `json:"accent"`  // #rrggbb
 	BgColor string `json:"bgColor"` // #rrggbb custom page background (empty = theme default)
 	BgImage string `json:"bgImage"` // token of uploaded background image; non-empty enables liquid glass skin
 }
@@ -151,14 +151,14 @@ type AutoPlanRule struct {
 
 // AutoPlan holds the scheduler settings discovered from the Discover page.
 type AutoPlan struct {
-	Enabled         bool          `json:"enabled"`
-	IntervalSec     int           `json:"intervalSec"`     // seconds between two resource transfers
-	ScanIntervalSec int           `json:"scanIntervalSec"` // seconds between two discovery scans
-	MaxPerRun       int           `json:"maxPerRun"`       // max transfers per scan round
-	OnlyMissing     bool          `json:"onlyMissing"`     // skip titles already in library
-	DryRun          bool          `json:"dryRun"`          // log decisions without transferring
+	Enabled         bool           `json:"enabled"`
+	IntervalSec     int            `json:"intervalSec"`     // seconds between two resource transfers
+	ScanIntervalSec int            `json:"scanIntervalSec"` // seconds between two discovery scans
+	MaxPerRun       int            `json:"maxPerRun"`       // max transfers per scan round
+	OnlyMissing     bool           `json:"onlyMissing"`     // skip titles already in library
+	DryRun          bool           `json:"dryRun"`          // log decisions without transferring
 	Rules           []AutoPlanRule `json:"rules"`
-	Priority        AutoPriority  `json:"priority"`
+	Priority        AutoPriority   `json:"priority"`
 }
 
 // Config is the persisted application configuration.
@@ -173,7 +173,7 @@ type Config struct {
 	Mount    string `json:"mount"` // root folder created in the user's 115 pan
 	MountCID string `json:"mountCid,omitempty"`
 	// CategoryMode: "moviepilot" (default, <Mount>/<一级>/<二级>/<片名>) or "flat".
-	CategoryMode string `json:"categoryMode,omitempty"`
+	CategoryMode string   `json:"categoryMode,omitempty"`
 	AutoPlan     AutoPlan `json:"autoPlan,omitempty"`
 }
 
@@ -263,6 +263,9 @@ type Store struct {
 	db      *sql.DB
 	data    Data
 	rowHash map[string]string
+	// dirty restricts rows that must be re-serialized on the next saveLocked;
+	// nil means full verification (used by the generic Update path).
+	dirty map[string]struct{}
 }
 
 func (s *Store) fillDefaults() {
@@ -346,12 +349,24 @@ func (s *Store) Snapshot() Data {
 	return out
 }
 
+// ConfigSnapshot returns a deep copy of Config alone, avoiding a full library
+// marshal/unmarshal for read-heavy configuration lookups.
+func (s *Store) ConfigSnapshot() Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	b, _ := json.Marshal(s.data.Config)
+	var out Config
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
 // Update mutates data under a write lock and persists it.
 func (s *Store) Update(fn func(d *Data)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn(&s.data)
 	s.fillDefaultsLocked()
+	s.dirty = nil
 	return s.saveLocked()
 }
 
@@ -365,50 +380,78 @@ func (s *Store) fillDefaultsLocked() {
 
 // UpsertLibrary inserts or updates items keyed by ID.
 func (s *Store) UpsertLibrary(items ...LibItem) error {
-	return s.Update(func(d *Data) {
-		for _, it := range items {
-			found := false
-			for i := range d.Library {
-				if d.Library[i].ID == it.ID {
-					// preserve play history fields
-					it.LastPlayed = d.Library[i].LastPlayed
-					it.PlayPos = d.Library[i].PlayPos
-					it.Duration = d.Library[i].Duration
-					d.Library[i] = it
-					found = true
-					break
-				}
-			}
-			if !found {
-				d.Library = append([]LibItem{it}, d.Library...)
-			}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := make(map[string]int, len(s.data.Library))
+	for i := range s.data.Library {
+		idx[s.data.Library[i].ID] = i
+	}
+	dirty := make(map[string]struct{}, len(items))
+	added := make([]LibItem, 0, len(items))
+	addedIdx := map[string]int{}
+	for _, it := range items {
+		if it.ID == "" {
+			continue
 		}
-	})
+		if i, ok := idx[it.ID]; ok {
+			// preserve play history fields
+			it.LastPlayed = s.data.Library[i].LastPlayed
+			it.PlayPos = s.data.Library[i].PlayPos
+			it.Duration = s.data.Library[i].Duration
+			s.data.Library[i] = it
+			dirty[it.ID] = struct{}{}
+			continue
+		}
+		if i, ok := addedIdx[it.ID]; ok {
+			added[i] = it
+			dirty[it.ID] = struct{}{}
+			continue
+		}
+		addedIdx[it.ID] = len(added)
+		added = append(added, it)
+		dirty[it.ID] = struct{}{}
+	}
+	if len(added) > 0 {
+		// Match the original prepend-one-by-one ordering in reverse.
+		for i, j := 0, len(added)-1; i < j; i, j = i+1, j-1 {
+			added[i], added[j] = added[j], added[i]
+		}
+		s.data.Library = append(added, s.data.Library...)
+	}
+	s.fillDefaultsLocked()
+	s.dirty = dirty
+	return s.saveLocked()
 }
 
 // UpdateItem mutates one library item.
 func (s *Store) UpdateItem(id string, fn func(*LibItem)) error {
-	return s.Update(func(d *Data) {
-		for i := range d.Library {
-			if d.Library[i].ID == id {
-				fn(&d.Library[i])
-				return
-			}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Library {
+		if s.data.Library[i].ID == id {
+			fn(&s.data.Library[i])
+			break
 		}
-	})
+	}
+	s.fillDefaultsLocked()
+	s.dirty = map[string]struct{}{id: {}}
+	return s.saveLocked()
 }
 
 // RemoveItem deletes a library item.
 func (s *Store) RemoveItem(id string) error {
-	return s.Update(func(d *Data) {
-		out := d.Library[:0]
-		for _, it := range d.Library {
-			if it.ID != id {
-				out = append(out, it)
-			}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.data.Library[:0]
+	for _, it := range s.data.Library {
+		if it.ID != id {
+			out = append(out, it)
 		}
-		d.Library = out
-	})
+	}
+	s.data.Library = out
+	s.fillDefaultsLocked()
+	s.dirty = map[string]struct{}{id: {}}
+	return s.saveLocked()
 }
 
 // Save persists current data.

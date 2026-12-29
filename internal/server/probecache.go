@@ -7,11 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"meta/internal/media"
 	"meta/internal/store"
 )
+
+// probeDiskMu serializes persistence of probes.json so concurrent storeProbe
+// calls cannot write an older snapshot over a newer one.
+var probeDiskMu sync.Mutex
 
 // ---------- persisted probe cache ----------
 
@@ -70,6 +75,8 @@ func (s *Server) loadProbeCache() {
 }
 
 func (s *Server) storeProbe(id string, e *probeEntry) {
+	probeDiskMu.Lock()
+	defer probeDiskMu.Unlock()
 	s.probeMu.Lock()
 	s.probes[id] = e
 	disk := struct {

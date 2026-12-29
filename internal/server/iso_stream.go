@@ -353,8 +353,33 @@ func (r *isoRangeReader) ReadAt(p []byte, off int64) (int, error) {
 // ---------- virtual stream ----------
 
 type isoStreamSegment struct {
-	r    io.ReaderAt
-	size int64
+	r       io.ReaderAt
+	size    int64
+	extents []udf.PhysicalExtent
+}
+
+// ISOPlanRange maps bytes in the contiguous virtual video stream to absolute
+// byte offsets in the source ISO. Hole ranges are zero-filled by the client.
+type ISOPlanRange struct {
+	VirtualOffset int64 `json:"virtualOffset"`
+	ISOOffset     int64 `json:"isoOffset"`
+	Length        int64 `json:"length"`
+	Hole          bool  `json:"hole,omitempty"`
+}
+
+// ISOClientPlan contains only playback metadata and a short-lived media URL.
+// No MetaStream admin key or 115 account cookie is exposed to the client.
+type ISOClientPlan struct {
+	Version    int            `json:"version"`
+	ItemID     string         `json:"itemId"`
+	Title      string         `json:"title"`
+	MimeType   string         `json:"mimeType"`
+	Size       int64          `json:"size"`
+	ISOSize    int64          `json:"isoSize"`
+	URL        string         `json:"url"`
+	UserAgent  string         `json:"userAgent"`
+	RefreshURL string         `json:"refreshUrl"`
+	Ranges     []ISOPlanRange `json:"ranges"`
 }
 
 // isoStream is a contiguous virtual byte stream made of one or more file
@@ -364,6 +389,7 @@ type isoStream struct {
 	segments []isoStreamSegment
 	ends     []int64
 	total    int64
+	ranges   []ISOPlanRange
 }
 
 func newISOStream(name string, segs []isoStreamSegment) *isoStream {
@@ -371,6 +397,24 @@ func newISOStream(name string, segs []isoStreamSegment) *isoStream {
 	for _, s := range segs {
 		if s.r == nil || s.size <= 0 {
 			continue
+		}
+		base := st.total
+		left := s.size
+		for _, ext := range s.extents {
+			if left <= 0 {
+				break
+			}
+			n := ext.Length
+			if n > left {
+				n = left
+			}
+			if n > 0 {
+				st.ranges = append(st.ranges, ISOPlanRange{
+					VirtualOffset: base + (s.size - left), ISOOffset: ext.Offset,
+					Length: n, Hole: ext.Hole,
+				})
+				left -= n
+			}
 		}
 		st.segments = append(st.segments, s)
 		st.total += s.size
@@ -432,6 +476,18 @@ func findISODir(files []udf.File, name string) *udf.File {
 	return nil
 }
 
+func isoSegmentFromFile(f *udf.File) (isoStreamSegment, error) {
+	r, err := f.NewReader()
+	if err != nil {
+		return isoStreamSegment{}, err
+	}
+	extents, err := f.PhysicalExtents()
+	if err != nil {
+		return isoStreamSegment{}, err
+	}
+	return isoStreamSegment{r: r, size: f.Size(), extents: extents}, nil
+}
+
 func isoStreamFromBluray(bdmv *udf.File) (*isoStream, error) {
 	sub, err := bdmv.ReadDir()
 	if err != nil {
@@ -467,11 +523,11 @@ func isoStreamFromBluray(bdmv *udf.File) (*isoStream, error) {
 	if best == nil || bestSize <= 0 {
 		return nil, errors.New("BDMV/STREAM 中没有可播放的 m2ts 视频流")
 	}
-	r, err := best.NewReader()
+	seg, err := isoSegmentFromFile(best)
 	if err != nil {
 		return nil, err
 	}
-	return newISOStream("BDMV/STREAM/"+best.Name(), []isoStreamSegment{{r: r, size: bestSize}}), nil
+	return newISOStream("BDMV/STREAM/"+best.Name(), []isoStreamSegment{seg}), nil
 }
 
 func isoVOBNumber(name string) int {
@@ -532,11 +588,11 @@ func isoStreamFromDVD(vd *udf.File) (*isoStream, error) {
 		if size <= 0 {
 			continue
 		}
-		r, err := f.NewReader()
+		seg, err := isoSegmentFromFile(&f)
 		if err != nil {
 			return nil, err
 		}
-		segs = append(segs, isoStreamSegment{r: r, size: size})
+		segs = append(segs, seg)
 	}
 	if len(segs) == 0 {
 		return nil, errors.New("VIDEO_TS 中没有可播放的 VOB 视频流")
@@ -605,6 +661,10 @@ func (s *Server) isoDirectPlan(ctx context.Context, cfg store.Config, item *stor
 		pc.err = err.Error()
 	} else {
 		pc.title = st.name
+		// Cache metadata only. Readers and their CDN block caches belong to the
+		// probing context and must not be retained for the plan TTL.
+		pc.ranges = append([]ISOPlanRange(nil), st.ranges...)
+		pc.total = st.total
 	}
 	s.isoPlanMu.Lock()
 	if s.isoPlans == nil {
@@ -619,10 +679,71 @@ func (s *Server) isoDirectPlan(ctx context.Context, cfg store.Config, item *stor
 }
 
 type isoPlanCache struct {
-	key   string
-	at    time.Time
-	title string
-	err   string
+	key    string
+	at     time.Time
+	title  string
+	err    string
+	ranges []ISOPlanRange
+	total  int64
+}
+
+// handleISOClientPlan returns a signed CDN URL plus the physical extent map.
+// Native clients use it to play the main M2TS/VOB stream directly from 115.
+// This endpoint never starts ffmpeg and never relays media bytes.
+func (s *Server) handleISOClientPlan(w http.ResponseWriter, r *http.Request) {
+	if idn := s.currentIdentity(r); !idn.CanDirect() {
+		writeErr(w, http.StatusForbidden, "当前账号未开通 302 直连播放权限，请联系管理员在账号管理中开启")
+		return
+	}
+	id := r.PathValue("id")
+	item, cfg := s.findItem(id)
+	if item == nil {
+		writeErr(w, http.StatusNotFound, "影视库中不存在该文件")
+		return
+	}
+	if !strings.HasSuffix(strings.ToLower(item.FileName), ".iso") {
+		writeErr(w, http.StatusBadRequest, "该文件不是 ISO 光盘镜像")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+	title, err := s.isoDirectPlan(ctx, cfg, item)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "解析 ISO 播放计划失败："+err.Error())
+		return
+	}
+	s.isoPlanMu.Lock()
+	pc := s.isoPlans[item.ID]
+	var ranges []ISOPlanRange
+	var total int64
+	if pc != nil {
+		ranges = append(ranges, pc.ranges...)
+		total = pc.total
+	}
+	s.isoPlanMu.Unlock()
+	if total <= 0 || len(ranges) == 0 {
+		writeErr(w, http.StatusBadGateway, "ISO 播放计划缺少物理分段映射")
+		return
+	}
+	ua := strings.TrimSpace(r.UserAgent())
+	if ua == "" {
+		ua = playUA
+	}
+	u, err := s.downURLForUA(ctx, cfg, item, ua, r.URL.Query().Get("fresh") == "1")
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "获取 115 直链失败："+err.Error())
+		return
+	}
+	mime := "video/mp2t"
+	if strings.HasPrefix(strings.ToUpper(title), "VIDEO_TS/") {
+		mime = "video/mpeg"
+	}
+	refresh := "/api/play/" + id + "/iso/plan?fresh=1"
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, ISOClientPlan{
+		Version: 1, ItemID: id, Title: title, MimeType: mime, Size: total, ISOSize: item.Size,
+		URL: u, UserAgent: ua, RefreshURL: refresh, Ranges: ranges,
+	})
 }
 
 // ---------- virtual HTTP mount for ffmpeg ----------

@@ -14,6 +14,7 @@ import java.io.InputStream;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +46,7 @@ public class ApiClient {
     private final OkHttpClient http;
     private final OkHttpClient imageHttp;
     private final PrefCookieJar cookieJar = new PrefCookieJar();
+    private final Map<String, List<Cookie>> cookieCache = new HashMap<>();
     private String server;
     private Runnable onUnauthorized;
 
@@ -323,6 +325,10 @@ public class ApiClient {
         }
 
         private List<Cookie> load(String host) {
+            synchronized (PrefCookieJar.class) {
+                List<Cookie> cached = cookieCache.get(host);
+                if (cached != null) return cached;
+            }
             String raw = prefs.getString(K_COOKIES + host, "");
             if (raw == null || raw.isEmpty()) return Collections.emptyList();
             List<Cookie> out = new ArrayList<>();
@@ -340,7 +346,11 @@ public class ApiClient {
                 } catch (RuntimeException ignored) {
                 }
             }
-            return out;
+            List<Cookie> snapshot = Collections.unmodifiableList(out);
+            synchronized (PrefCookieJar.class) {
+                cookieCache.put(host, snapshot);
+            }
+            return snapshot;
         }
 
         private void save(String host, List<Cookie> cookies) {
@@ -351,6 +361,9 @@ public class ApiClient {
                         .append(c.secure() ? "1" : "0").append('\t').append(c.httpOnly() ? "1" : "0").append('\n');
             }
             prefs.edit().putString(K_COOKIES + host, sb.toString()).apply();
+            synchronized (PrefCookieJar.class) {
+                cookieCache.put(host, Collections.unmodifiableList(new ArrayList<>(cookies)));
+            }
         }
 
         String headerFor(String serverUrl) {
@@ -371,10 +384,13 @@ public class ApiClient {
     public void clearCookies() {
         HttpUrl u = HttpUrl.parse(server);
         if (u == null) return;
-        prefs.edit().remove(K_COOKIES + u.host() + "_" + u.port()).apply();
+        String hk = cookieJar.hostKey(u);
+        synchronized (PrefCookieJar.class) { cookieCache.remove(hk); }
+        prefs.edit().remove(K_COOKIES + hk).apply();
     }
 
     public void clearAllCookies() {
+        synchronized (PrefCookieJar.class) { cookieCache.clear(); }
         Map<String, ?> all = prefs.getAll();
         SharedPreferences.Editor ed = prefs.edit();
         for (String k : all.keySet()) {

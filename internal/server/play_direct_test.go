@@ -61,6 +61,35 @@ func TestPlayInfoDefaultsTo302ForMKV(t *testing.T) {
 	}
 }
 
+func TestPlayDirectISOForwardsSTRMKeyToStream(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/config.json")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	item := store.LibItem{ID: "iso1", PickCode: "pc-iso-1", FileName: "Movie.2026.iso"}
+	_ = st.Update(func(d *store.Data) {
+		d.Library = []store.LibItem{item}
+	})
+	s := New(st)
+	req := httptest.NewRequest(http.MethodGet, "http://nas.local/api/play/iso1/direct?key=test%2Bsecret", nil)
+	req.SetPathValue("id", item.ID)
+	rec := httptest.NewRecorder()
+	s.handlePlayDirect(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got, want := rec.Header().Get("Location"), "/api/play/iso1/stream?key=test%2Bsecret"; got != want {
+		t.Fatalf("ISO redirect dropped STRM key: got %q want %q", got, want)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
+	}
+}
+
 func TestPlayDirectCacheIsolatedByUserAgent(t *testing.T) {
 	st, err := store.Open(t.TempDir() + "/config.json")
 	if err != nil {
