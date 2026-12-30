@@ -59,11 +59,19 @@ for base in ("ffmpeg.exe", "ffprobe.exe"):
             fo.write(chunk)
 PY
 
-chmod +x "$dest/ffmpeg.exe" "$dest/ffprobe.exe"
 ls -lh "$dest/ffmpeg.exe.gz" "$dest/ffprobe.exe.gz"
-"$dest/ffmpeg.exe" -hide_banner -version | head -1
-"$dest/ffprobe.exe" -hide_banner -version | head -1
-"$dest/ffmpeg.exe" -hide_banner -filters | grep -E "libplacebo|zscale" >/dev/null || {
-  echo "error: downloaded ffmpeg lacks libplacebo/zscale" >&2
-  exit 1
-}
+# 仅 Windows 主机可直接执行校验；Linux/macOS 交叉编译 Windows 包时跳过执行。
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW*|MSYS*|CYGWIN*)
+    chmod +x "$dest/ffmpeg.exe" "$dest/ffprobe.exe"
+    "$dest/ffmpeg.exe" -hide_banner -version | head -1
+    "$dest/ffprobe.exe" -hide_banner -version | head -1
+    "$dest/ffmpeg.exe" -hide_banner -filters | grep -E "libplacebo|zscale" >/dev/null || {
+      echo "error: downloaded ffmpeg lacks libplacebo/zscale" >&2
+      exit 1
+    }
+    ;;
+  *)
+    echo "non-Windows host: skip executing Windows ffmpeg/ffprobe binaries"
+    ;;
+esac
