@@ -12,11 +12,11 @@ import (
 
 func TestServeStaticAssetETagAndGzip(t *testing.T) {
 	content := strings.Repeat("console.log('meta');\n", 50)
-	sub := fstest.MapFS{"app.js": &fstest.MapFile{Data: []byte(content)}}
+	sub := fstest.MapFS{"static-etag-test.js": &fstest.MapFile{Data: []byte(content)}}
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	req := httptest.NewRequest(http.MethodGet, "/static-etag-test.js", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
-	serveStaticAsset(rec, req, sub, "app.js")
+	serveStaticAsset(rec, req, sub, "static-etag-test.js")
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" || rec.Header().Get("ETag") == "" {
 		t.Fatalf("unexpected response: code=%d headers=%v", rec.Code, rec.Header())
 	}
@@ -30,9 +30,9 @@ func TestServeStaticAssetETagAndGzip(t *testing.T) {
 		t.Fatalf("gzip body mismatch: err=%v len=%d", err, len(body))
 	}
 	rec2 := httptest.NewRecorder()
-	req2 := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	req2 := httptest.NewRequest(http.MethodGet, "/static-etag-test.js", nil)
 	req2.Header.Set("If-None-Match", rec.Header().Get("ETag"))
-	serveStaticAsset(rec2, req2, sub, "app.js")
+	serveStaticAsset(rec2, req2, sub, "static-etag-test.js")
 	if rec2.Code != http.StatusNotModified {
 		t.Fatalf("expected 304, got %d", rec2.Code)
 	}
