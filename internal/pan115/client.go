@@ -100,6 +100,35 @@ func (e *CodeError) Error() string {
 	return fmt.Sprintf("115: %s (code=%d)", e.Msg, e.Code)
 }
 
+// IsAuthError reports whether err means the 115 cookie is missing, expired or
+// rejected. Callers should stop treating this as a transient CDN/UA failure
+// and prompt the administrator to log in again (QR / new cookie).
+func IsAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ce *CodeError
+	if errors.As(err, &ce) {
+		switch ce.Code {
+		case 99, 401, 990001, 990002:
+			return true
+		}
+		// 115 uses several "not logged in" messages across endpoints.
+		if strings.Contains(ce.Msg, "重新登录") || strings.Contains(ce.Msg, "未登录") ||
+			strings.Contains(ce.Msg, "请先登录") || strings.Contains(ce.Msg, "登录失效") ||
+			strings.Contains(ce.Msg, "登录已过期") {
+			return true
+		}
+	}
+	msg := err.Error()
+	for _, k := range []string{"请重新登录", "重新登录", "未登录", "请先登录", "登录已失效", "登录失效", "登录已过期"} {
+		if strings.Contains(msg, k) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *basicResp) err() error {
 	if bool(r.State) {
 		return nil

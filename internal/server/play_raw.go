@@ -49,6 +49,11 @@ func (s *Server) handlePlayRawDirect(w http.ResponseWriter, r *http.Request) {
 		client := pan115.New(cfg.Pan115.Cookie)
 		pickCode, err = s.resolveRawPickCode(ctx, client, normPath)
 		if err != nil {
+			if pan115.IsAuthError(err) {
+				s.markPan115AuthError(err)
+				s.writePan115AuthRequired(w)
+				return
+			}
 			writeErr(w, 502, "定位 115 文件失败："+err.Error())
 			return
 		}
@@ -57,6 +62,10 @@ func (s *Server) handlePlayRawDirect(w http.ResponseWriter, r *http.Request) {
 	tmp := &store.LibItem{ID: cacheKey, PickCode: pickCode, FileName: filepath.Base(normPath)}
 	u, err := s.downURLForUA(ctx, cfg, tmp, ua, r.URL.Query().Get("fresh") == "1")
 	if err != nil {
+		if pan115.IsAuthError(err) {
+			s.writePan115AuthRequired(w)
+			return
+		}
 		writeErr(w, 502, "获取 115 直链失败："+err.Error())
 		return
 	}

@@ -534,20 +534,23 @@
       if (act === 'retry') { clearOverlay(); if (core) core.retry(false); return; }
       if (act === 'remux') { clearOverlay(); if (core) core.startServerFallback(at, false); return; }
       if (act === 'soft') { clearOverlay(); if (core) core.startServerFallback(at, true); return; }
+      if (act === 'login') { go('tv/settings?tab=pan115'); return; }
     }
-    function showFatal(message, fileName, at, directFailed) {
+    function showFatal(message, fileName, at, directFailed, authRequired) {
       overlayKind = 'fatal';
       fatalAt = Number(at) || 0;
       overlayEl.hidden = false;
       tvp.classList.add('has-overlay');
       const relayOK = !!(info && info.canRelay);
       const hasExt = !!(info && info.externalDirectUrl);
-      const acts = directFailed
-        ? [['retry', '重试 302 直连'], ...(hasExt ? [['external', '外部播放器 302 原画']] : []), ...(relayOK ? [['remux', '服务器转封装（耗上行）']] : [])]
-        : [['retry', '重试直连'], ...(relayOK ? [['soft', '服务器转码兜底']] : [])];
+      const acts = authRequired
+        ? [['login', '去重新登录'], ['retry', '重试']]
+        : directFailed
+          ? [['retry', '重试 302 直连'], ...(hasExt ? [['external', '外部播放器 302 原画']] : []), ...(relayOK ? [['remux', '服务器转封装（耗上行）']] : [])]
+          : [['retry', '重试直连'], ...(relayOK ? [['soft', '服务器转码兜底']] : [])];
       overlayEl.innerHTML = `<div class="tvp-box">
         <div class="tvp-fatal-ico">${ICON.alert}</div>
-        <div class="po-title">${directFailed ? '302 直连未建立' : '无法播放'}</div>
+        <div class="po-title">${authRequired ? '115 网盘登录已失效' : (directFailed ? '302 直连未建立' : '无法播放')}</div>
         <div class="po-desc">${esc(message)}${fileName ? '<br><span class="tvp-file">' + esc(fileName) + '</span>' : ''}</div>
         <div style="display:flex;gap:0.6em;justify-content:center;flex-wrap:wrap;margin-top:0.9em">${acts.map(([a, label], i) => `<button class="tvp-btn ${i === 0 ? 'tv-focused' : ''}" data-fatal-act="${a}" data-tv-focus>${label}</button>`).join('')}</div>
         <div class="tvp-box-keys"><kbd>方向键</kbd> 选择 <kbd>OK</kbd> 确认 <kbd>返回</kbd> 退出</div>
@@ -1267,7 +1270,7 @@
             break;
           case 'fatal':
             bufferEl.hidden = true;
-            showFatal(data.message, data.fileName, data.at, data.directFailed);
+            showFatal(data.message, data.fileName, data.at, data.directFailed, data.authRequired);
             break;
           case 'play':
             state = Object.assign({}, state, data);

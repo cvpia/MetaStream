@@ -156,6 +156,7 @@
     let streamKind = '';      // direct | proxy | stream
     let streamMode = '';      // remux | transcode
     let directRetried = false; // 302 失败后是否已用全新签名重试过一次
+    let directCheckSeq = 0;    // 直连预检序号：防止旧请求覆盖新的播放/切集
     let manualServer = false; // 用户已明确选择服务器转封装/转码兜底
     let seekBase = 0;         // -ss offset for restarted fMP4 stream
     let pendingResume = 0;    // seek target applied when a direct stream loads
@@ -417,14 +418,49 @@
       pendingResume = at;
       markSourceStart();
       emit('state', { kind: 'direct', mode: '', label: '115 CDN 302 直连', tone: false });
-      setBuffer('正在 302 跳转 115 直链…', '视频流由 115 CDN 直发本设备，不经过服务器中转', true);
-      armWatchdog(15000, () => onVideoError('timeout'));
-      try { video.referrerPolicy = 'no-referrer'; } catch (e) {}
-      video.src = info.directUrl + '?k=' + Date.now() + (fresh ? '&fresh=1' : '');
-      video.load();
-      applyRate();
-      video.play().catch(() => {});
-      armSilentAudioCheck();
+      const seq = ++directCheckSeq;
+      setBuffer('正在验证 115 直连…', '正在通过服务端检查 115 登录状态并获取直链', true);
+      // Preflight with ?check=1 so an expired 115 cookie is reported as such
+      // instead of surfacing as a generic codec/302 failure from <video>.
+      (async () => {
+        let authErr = false, errMsg = '';
+        try {
+          const res = await fetch(info.directUrl + '?check=1&k=' + Date.now() + (fresh ? '&fresh=1' : ''), { credentials: 'same-origin', cache: 'no-store' });
+          let data = {};
+          try { data = await res.json(); } catch (e) {}
+          if (!res.ok) {
+            authErr = data.code === 'pan115_login_required' || res.status === 401;
+            errMsg = data.error || ('获取 115 直链失败（HTTP ' + res.status + '）');
+          }
+        } catch (e) {
+          errMsg = '无法连接服务获取 115 直链：' + (e.message || e);
+        }
+        if (destroyed || seq !== directCheckSeq) return;
+        if (authErr) {
+          clearBuffer();
+          emit('fatal', {
+            message: errMsg + ' 请管理员在服务端「系统设置 → 115 网盘」重新扫码登录（或粘贴新的 Cookie），保存后立即恢复播放。',
+            fileName: info.fileName, at: at, directFailed: false, authRequired: true,
+          });
+          return;
+        }
+        if (errMsg) {
+          clearBuffer();
+          emit('fatal', {
+            message: errMsg + ' 未开始播放，服务器未代传视频流。',
+            fileName: info.fileName, at: at, directFailed: true, directCheckFailed: true,
+          });
+          return;
+        }
+        setBuffer('正在 302 跳转 115 直链…', '视频流由 115 CDN 直发本设备，不经过服务器中转', true);
+        armWatchdog(15000, () => onVideoError('timeout'));
+        try { video.referrerPolicy = 'no-referrer'; } catch (e) {}
+        video.src = info.directUrl + '?k=' + Date.now() + (fresh ? '&fresh=1' : '');
+        video.load();
+        applyRate();
+        video.play().catch(() => {});
+        armSilentAudioCheck();
+      })();
     }
 
     function relayOK() { return !!(info && info.canRelay); }

@@ -81,6 +81,15 @@ type Server struct {
 
 	logger *logx.Logger
 
+	// authMu guards pan115AuthExpiredAt: set when 115 rejects the stored cookie
+	// (errno 99 / 请重新登录) so bootstrap and playback can clearly prompt for a
+	// fresh QR login instead of misreporting a 302 / codec failure. Cleared on
+	// any successful downurl/account call or when a new cookie is saved.
+	authMu              sync.Mutex
+	pan115AuthExpiredAt time.Time
+	// downURLFetch overrides the 115 downurl call in tests.
+	downURLFetch func(ctx context.Context, cookie, pickCode, userAgent string) (*pan115.DownloadInfo, error)
+
 	autoMu         sync.Mutex
 	autoRunning    bool
 	autoCancel     context.CancelFunc

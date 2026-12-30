@@ -1241,7 +1241,8 @@
     function panHTML() {
       const p = boot().pan115 || {};
       const acc = p.account, has = p.hasCookie;
-      let accHtml = '';
+      const expired = !!(has && p.authExpired);
+      let accHtml = expired ? `<div class="ds-note" style="border-color:color-mix(in srgb,var(--danger) 42%,var(--border));background:color-mix(in srgb,var(--danger) 9%,var(--panel))">${ic('alert')} <div><b style="color:var(--danger)">115 网盘登录已失效</b><br>服务端保存的 Cookie 已过期（115 返回「请重新登录」），影视库所有影片都无法获取 302 直连地址。请在下方重新扫码登录或粘贴新的 Cookie，保存后立即恢复播放。</div></div>` : '';
       if (has) {
         if (acc) {
           const total = acc.spaceTotal || 0, use = acc.spaceUse || 0, remain = acc.spaceRemain || Math.max(0, total - use);
@@ -1275,11 +1276,11 @@
       } else {
         accHtml = `<div class="ds-note">${ic('cloud')} <div><b>尚未登录 115 网盘</b><br>扫码登录或粘贴 Cookie 后才能转存 115 分享链接并生成 STRM。</div></div>`;
       }
-      const showQR = !has || qr.show;
+      const showQR = !has || qr.show || expired;
       return `<div class="ds-card">
           <div class="ds-card-head"><div class="ds-card-ico">${ic('cloud')}</div><div><h3>115 网盘</h3><p>扫码登录后自动保存 Cookie，用于 115 分享转存与 302 直链播放；账号信息仅展示头像、昵称、容量与到期时间，不展示手机号。</p></div></div>
           ${accHtml}
-          ${has && !qr.show ? `<div class="ds-actions"><button class="ds-btn sm" ${tf} data-qr-show="1">${ic('qr')} 重新扫码 / 切换账号</button></div>` : ''}
+          ${has && !showQR ? `<div class="ds-actions"><button class="ds-btn sm" ${tf} data-qr-show="1">${ic('qr')} 重新扫码 / 切换账号</button></div>` : ''}
         </div>
         ${showQR ? `<div class="ds-card" id="dsQrCard">
           <div class="ds-card-head"><div class="ds-card-ico">${ic('qr')}</div><div><h3>扫码登录 115 网盘</h3><p>选择扫码渠道后获取登录二维码，用对应 App 扫一扫并确认登录。</p></div></div>
@@ -1718,7 +1719,10 @@
           panBtn.disabled = true;
           try {
             const res = await api('/api/115/account');
-            if (sh().boot && sh().boot.pan115) sh().boot.pan115.account = res.account;
+            if (sh().boot && sh().boot.pan115) {
+              sh().boot.pan115.account = res.account;
+              sh().boot.pan115.authExpired = res.stale ? !!res.authExpired : false;
+            }
             if (res.stale) toast('115 信息刷新失败（已显示缓存）：' + res.warning, 'err', 5000);
             else toast('账号信息已更新', 'ok', 2200);
             repaintPane('pan115', '[data-pan="refresh"]');

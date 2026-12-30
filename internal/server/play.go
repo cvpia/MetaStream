@@ -114,17 +114,27 @@ func (s *Server) downURLForUA(ctx context.Context, cfg store.Config, item *store
 			return "", ctx.Err()
 		}
 	}
-	client := pan115.New(cfg.Pan115.Cookie)
-	info, err := client.DownURLWithUA(ctx, item.PickCode, userAgent)
+	var (
+		info *pan115.DownloadInfo
+		err  error
+	)
+	if s.downURLFetch != nil {
+		info, err = s.downURLFetch(ctx, cfg.Pan115.Cookie, item.PickCode, userAgent)
+	} else {
+		client := pan115.New(cfg.Pan115.Cookie)
+		info, err = client.DownURLWithUA(ctx, item.PickCode, userAgent)
+	}
 	s.downMu.Lock()
 	s.lastDownFetch = time.Now()
 	s.downMu.Unlock()
 	if err != nil {
+		s.markPan115AuthError(err)
 		return "", err
 	}
 	if info.URL == "" {
 		return "", errors.New("115 未返回下载地址")
 	}
+	s.clearPan115AuthError()
 	s.downMu.Lock()
 	if s.downs[item.ID] == nil {
 		s.downs[item.ID] = map[string]*downEntry{}
@@ -349,6 +359,7 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 		"directUrl": directPath, "externalDirectUrl": externalDirectURL, "streamUrl": "/api/play/" + id + "/stream",
 		"proxyUrl": "/api/play/" + id + "/proxy", "strm": item.STRMPath,
 		"canRelay": canRelay, "canDirect": canDirect, "playMode": playMode,
+		"pan115AuthExpired": s.pan115AuthExpired(),
 	}
 	if playMode == "relay" && canRelay && !iso {
 		resp["mode"] = "proxy"
@@ -436,6 +447,10 @@ func (s *Server) handlePlayDirect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if media.IsISO(item.FileName) {
+		if r.URL.Query().Get("check") == "1" {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "iso": true})
+			return
+		}
 		// ISO cannot be opened natively by browsers or generic STRM players:
 		// redirect to the seekable main M2TS/VOB stream (Range + HEAD supported).
 		// Keep the per-install STRM key; those players have no browser cookie.
@@ -458,12 +473,29 @@ func (s *Server) handlePlayDirect(w http.ResponseWriter, r *http.Request) {
 		s.redirectPlayProxy(w, r, cfg, id)
 		return
 	}
+	// ?check=1 is a JSON preflight used by the web/mobile/TV players before they
+	// set <video src>. A <video> element hides HTTP status codes and reports any
+	// failed 302 (expired 115 cookie -> /proxy 502 JSON) as "codec unsupported";
+	// this endpoint lets the UI surface "115 登录已失效" with a login shortcut.
+	checkOnly := r.URL.Query().Get("check") == "1"
 	u, err := s.downURLForUA(ctx, cfg, item, ua, r.URL.Query().Get("fresh") == "1")
 	if err != nil {
+		if pan115.IsAuthError(err) {
+			s.writePan115AuthRequired(w)
+			return
+		}
+		if checkOnly {
+			writeErr(w, http.StatusBadGateway, "获取 115 直链失败："+err.Error())
+			return
+		}
 		// Some third-party players use a UA that 115's downurl API/WAF rejects.
 		// Fall back to the Range-capable server relay instead of returning 502.
 		log.Printf("play direct %s: downurl failed for client UA, fallback to proxy: %v", id, err)
 		s.redirectPlayProxy(w, r, cfg, id)
+		return
+	}
+	if checkOnly {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -498,6 +530,10 @@ func (s *Server) handlePlayProxy(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	u, err := s.downURL(ctx, cfg, item)
 	if err != nil {
+		if pan115.IsAuthError(err) {
+			s.writePan115AuthRequired(w)
+			return
+		}
 		writeErr(w, 502, "获取 115 直链失败："+err.Error())
 		return
 	}

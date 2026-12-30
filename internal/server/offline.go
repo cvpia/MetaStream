@@ -295,6 +295,7 @@ func (s *Server) reconcileOfflineTransfers() {
 
 	tasks, terr := listRecentOfflineTasks(ctx, client)
 	if terr != nil {
+		s.markPan115AuthError(terr)
 		// Never guess task disappearance when the API itself failed: importing
 		// from folder contents while the task is still running risks partial files.
 		log.Printf("[offline] list cloud-download tasks failed, skip tick: %v", terr)

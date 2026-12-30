@@ -204,7 +204,7 @@
       overlay.innerHTML = `<div class="mp-box"><div class="spinner"></div><div class="po-title">${esc(title)}</div>${desc ? `<div class="po-desc">${esc(desc)}</div>` : ''}</div>`;
     }
     let fatalAt = 0;
-    function showFatal(message, fileName, directFailed, at) {
+    function showFatal(message, fileName, directFailed, at, authRequired) {
       overlayKind = 'fatal';
       fatalAt = Number(at) || 0;
       clearInterval(nextTimer); nextTimer = null;
@@ -213,7 +213,12 @@
       const relayOK = !!(info && info.canRelay);
       const hasExt = !!(info && info.externalDirectUrl);
       let btns;
-      if (directFailed) {
+      if (authRequired) {
+        btns = `<div class="mp-next-btns" style="flex-wrap:wrap">
+          <button class="mp-btn primary" data-auth-login>去重新登录</button>
+          <button class="mp-btn" data-retry>重试</button>
+        </div>`;
+      } else if (directFailed) {
         const row1 = [];
         if (hasExt) row1.push(`<button class="mp-btn primary" data-ext>${ICON.play || ''} 外部播放器 302 原画</button>`);
         row1.push(`<button class="mp-btn ${hasExt ? '' : 'primary'}" data-retry>重试 302 直连</button>`);
@@ -230,7 +235,7 @@
       }
       overlay.innerHTML = `<div class="mp-box">
         <div class="mp-fatal-ico">${ICON.alert}</div>
-        <div class="po-title">${directFailed ? '302 直连未建立' : '无法播放'}</div>
+        <div class="po-title">${authRequired ? '115 网盘登录已失效' : (directFailed ? '302 直连未建立' : '无法播放')}</div>
         <div class="po-desc">${esc(message)}${fileName ? '<br><span class="mp-file">' + esc(fileName) + '</span>' : ''}</div>
         ${btns}
       </div>`;
@@ -296,6 +301,7 @@
       if (e.target.closest('[data-remux]')) { clearOverlay(); if (core) core.startServerFallback(fatalAt, false); return; }
       if (e.target.closest('[data-retry]')) { clearOverlay(); if (core) core.retry(false); return; }
       if (e.target.closest('[data-soft]')) { clearOverlay(); if (core) core.retry(true); return; }
+      if (e.target.closest('[data-auth-login]')) { go('m/settings?tab=pan115'); return; }
       if (e.target.closest('[data-back-list]')) { go('m'); }
     });
     function nextEpisode() {
@@ -840,7 +846,7 @@
             break;
           case 'fatal':
             bufferEl.hidden = true;
-            showFatal(data.message, data.fileName, data.directFailed, data.at);
+            showFatal(data.message, data.fileName, data.directFailed, data.at, data.authRequired);
             break;
           case 'play':
             state = Object.assign({}, state, data);

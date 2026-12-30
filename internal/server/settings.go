@@ -37,9 +37,10 @@ type bootstrapResp struct {
 		Disabled      bool   `json:"disabled"`
 	} `json:"pansou"`
 	Pan115 struct {
-		HasCookie bool              `json:"hasCookie"`
-		Account   *store.Account115 `json:"account"`
-		Cookie    string            `json:"cookie"`
+		HasCookie   bool              `json:"hasCookie"`
+		Account     *store.Account115 `json:"account"`
+		Cookie      string            `json:"cookie"`
+		AuthExpired bool              `json:"authExpired"`
 	} `json:"pan115"`
 	Play         store.Play     `json:"play"`
 	Mount        string         `json:"mount"`
@@ -69,6 +70,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	resp.Pan115.HasCookie = strings.TrimSpace(cfg.Pan115.Cookie) != ""
 	resp.Pan115.Account = cfg.Pan115.Account
 	resp.Pan115.Cookie = cfg.Pan115.Cookie
+	resp.Pan115.AuthExpired = s.pan115AuthExpired()
 	if !s.currentIdentity(r).IsAdmin() {
 		// Non-admin accounts never receive backend credentials, cookies or
 		// auto-plan rules; they only need UI and playback defaults.
@@ -358,6 +360,7 @@ func (s *Server) handleSavePanCookie(w http.ResponseWriter, r *http.Request) {
 			d.Config.Pan115.Account = nil
 			d.Config.MountCID = ""
 		})
+		s.clearPan115AuthError()
 		writeJSON(w, 200, map[string]any{"ok": true, "account": nil})
 		return
 	}
@@ -382,6 +385,7 @@ func (s *Server) handleSavePanCookie(w http.ResponseWriter, r *http.Request) {
 		d.Config.Pan115.Account = acc
 		d.Config.MountCID = ""
 	})
+	s.clearPan115AuthError()
 	s.log().Info("audit", "115 Cookie 已保存并验证", map[string]any{"userId": acc.UserID, "ip": clientIP(r), "requestId": requestIDFrom(r)})
 	writeJSON(w, 200, map[string]any{"ok": true, "account": acc})
 }
@@ -578,6 +582,7 @@ func (s *Server) handleQRStatus(w http.ResponseWriter, r *http.Request) {
 		d.Config.Pan115.Account = acc
 		d.Config.MountCID = ""
 	})
+	s.clearPan115AuthError()
 	s.qrMu.Lock()
 	delete(s.qr, uid)
 	s.qrMu.Unlock()
@@ -594,14 +599,21 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	info, err := s.client115().Account(ctx)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"account": cfg.Pan115.Account, "stale": true, "warning": err.Error()})
+		s.markPan115AuthError(err)
+		msg := err.Error()
+		authErr := pan115.IsAuthError(err)
+		if authErr {
+			msg = pan115LoginRequiredMsg
+		}
+		writeJSON(w, 200, map[string]any{"account": cfg.Pan115.Account, "stale": true, "warning": msg, "authExpired": authErr})
 		return
 	}
+	s.clearPan115AuthError()
 	acc := toAccount115(info)
 	_ = s.st.Update(func(d *store.Data) {
 		d.Config.Pan115.Account = acc
 	})
-	writeJSON(w, 200, map[string]any{"account": acc, "stale": false})
+	writeJSON(w, 200, map[string]any{"account": acc, "stale": false, "authExpired": false})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -610,6 +622,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		d.Config.Pan115.Account = nil
 		d.Config.MountCID = ""
 	})
+	s.clearPan115AuthError()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

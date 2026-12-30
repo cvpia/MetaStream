@@ -353,6 +353,12 @@
     const logged = b.pan115 && b.pan115.hasCookie;
     const acc = b.pan115 && b.pan115.account;
     if (logged) {
+      if (b.pan115.authExpired) {
+        return `<div style="display:flex;align-items:center;gap:10px;flex:1;min-width:0">
+          <span class="dot" style="background:var(--danger);box-shadow:0 0 0 3px color-mix(in srgb,var(--danger) 22%,transparent)"></span>
+          <div style="flex:1;min-width:0"><div class="t1" style="color:var(--danger)">115 登录已失效</div><div class="t2">点击重新扫码登录</div></div>
+        </div>`;
+      }
       const sub = acc ? `${fmtSize(acc.spaceUse)} / ${fmtSize(acc.spaceTotal)}` : (tmdbConfigured() ? 'TMDB 已配置' : '点击查看账号');
       return `<div style="display:flex;align-items:center;gap:10px;flex:1;min-width:0">
         <span class="dot ok"></span>
@@ -2066,11 +2072,13 @@
       try { window.open(u, '_blank', 'noopener'); } catch (e) { window.location.href = u; }
     }
 
-    function tryDirect(at, fresh) {
+    let directCheckSeq = 0;
+    async function tryDirect(at, fresh) {
       if (info && info.canDirect === false) {
         toast('当前账号未开通 302 直连播放权限，请联系管理员在「账号管理」中开启', 'err', 4200);
         return;
       }
+      const seq = ++directCheckSeq;
       manualServer = false;
       streamKind = 'direct';
       streamMode = '';
@@ -2078,6 +2086,24 @@
       if (subCtl) subCtl.syncBase();
       pendingResume = at;
       setStrategy('115 CDN 302 直连', 'ok', '302 跳转 115 CDN 原画：视频流直接发给浏览器，不经过服务器上传带宽');
+      setOverlay(overlayHTML('spin', '正在验证 115 直连…', '正在通过服务端检查 115 登录状态并获取直链'));
+      // Preflight with ?check=1: <video> hides HTTP status codes, so an expired
+      // 115 cookie would otherwise surface as a misleading "codec unsupported".
+      let checkErr = '', authErr = false;
+      try {
+        const res = await fetch(info.directUrl + '?check=1&k=' + Date.now() + (fresh ? '&fresh=1' : ''), { credentials: 'same-origin', cache: 'no-store' });
+        let data = {};
+        try { data = await res.json(); } catch (e) {}
+        if (!res.ok) {
+          authErr = data.code === 'pan115_login_required' || res.status === 401;
+          checkErr = data.error || ('获取 115 直链失败（HTTP ' + res.status + '）');
+        }
+      } catch (e) {
+        checkErr = '无法连接服务获取 115 直链：' + (e.message || e);
+      }
+      if (left || seq !== directCheckSeq) return;
+      if (authErr) { showPan115LoginExpired(); return; }
+      if (checkErr) { showDirectCheckError(checkErr, at); return; }
       setOverlay(overlayHTML('spin', '正在 302 跳转 115 直链…', '视频流由 115 CDN 直发本机，不经 NAS 中转'));
       armWatchdog(15000, () => onVideoError('timeout'));
       try { video.referrerPolicy = 'no-referrer'; } catch (e) {}
@@ -2087,6 +2113,39 @@
       video.play().catch(() => {});
       updateControls();
       armSilentAudioCheck();
+    }
+
+    function showPan115LoginExpired() {
+      clearWatchdog(); clearSilentAudioCheck();
+      if (S.boot && S.boot.pan115) S.boot.pan115.authExpired = true;
+      const sf = $('#sideFoot'); if (sf) sf.innerHTML = sidebarFootHTML();
+      setStrategy('115 登录已失效', 'err', '服务端保存的 115 Cookie 已过期，无法获取 302 播放直链');
+      const u = authUser() || {};
+      const isAdmin = !!(u.isAdmin || u.role === 'admin');
+      setOverlay(overlayHTML('err', '115 网盘登录已失效',
+        '服务端保存的 115 Cookie 已过期（115 返回「请重新登录」），影视库所有影片都无法获取 302 直连地址。'
+        + (isAdmin ? '请重新扫码登录或粘贴新的 Cookie，保存后立即恢复播放与转存。' : '请联系管理员在「系统设置 → 115 网盘」重新扫码登录后再试。'),
+        `<div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
+          ${isAdmin ? '<button class="btn primary" id="errGoPan115">去重新登录</button>' : ''}
+          <button class="btn" id="errAuthRetry">重试</button>
+        </div>`));
+      const goBtn = $('#errGoPan115');
+      if (goBtn) goBtn.addEventListener('click', () => go('settings?tab=pan115'));
+      const retry = $('#errAuthRetry');
+      if (retry) retry.addEventListener('click', () => startPlayback(pendingResume || 0));
+    }
+
+    function showDirectCheckError(msg, at) {
+      clearWatchdog(); clearSilentAudioCheck();
+      setStrategy('获取 115 直链失败', 'warn', '未开始播放，服务器未代传视频流');
+      const relayOK = !!(info && info.canRelay);
+      setOverlay(overlayHTML('err', '无法获取 115 直连地址', msg + ' 未开始播放，服务器未代传视频流。',
+        `<div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
+          <button class="btn primary" id="errRetryCheck">重试</button>
+          ${relayOK ? '<button class="btn" id="errRemuxCheck">服务器转封装（耗 NAS 上行）</button>' : ''}
+        </div>`));
+      const r = $('#errRetryCheck'); if (r) r.addEventListener('click', () => startPlayback(at || 0));
+      const m = $('#errRemuxCheck'); if (m) m.addEventListener('click', () => startStreamWithMode(colorFix && info.toneMap ? 'transcode' : 'remux', at || 0));
     }
 
     function tryProxy(at) {
@@ -2753,7 +2812,17 @@
     const b = S.boot;
     const acc = b.pan115.account;
     const has = b.pan115.hasCookie;
+    const expired = !!(b.pan115.hasCookie && b.pan115.authExpired);
     let html = '';
+    if (expired) {
+      html += `<div class="acc-card" style="border-color:color-mix(in srgb,var(--danger) 42%,var(--border));background:color-mix(in srgb,var(--danger) 9%,var(--panel));align-items:center">
+        <div class="acc-avatar" style="background:color-mix(in srgb,var(--danger) 18%,transparent);color:var(--danger)">!</div>
+        <div class="acc-main">
+          <div class="acc-name" style="color:var(--danger)">115 网盘登录已失效</div>
+          <div class="acc-sub">服务端保存的 115 Cookie 已过期（115 返回「请重新登录」），影视库所有影片都将无法获取 302 直连地址。请重新扫码登录或粘贴新的 Cookie，保存后立即恢复播放与转存。</div>
+        </div>
+      </div>`;
+    }
     if (has) {
       if (acc) {
         const total = acc.spaceTotal || 0, use = acc.spaceUse || 0, remain = acc.spaceRemain || Math.max(0, total - use);
@@ -2790,7 +2859,9 @@
         </div>`;
       }
     }
-    html += `<div class="fb-title" style="font-size:11.5px;letter-spacing:1px;color:var(--muted);margin:4px 0 10px">${has ? '重新扫码登录' : '扫码登录 115 网盘'}</div>` + qrBoxHTML(has);
+    const qrExpanded = !has || expired;
+    const qrTitle = !has ? '扫码登录 115 网盘' : (expired ? '115 登录已失效 · 重新扫码登录' : '重新扫码登录');
+    html += `<div class="fb-title" style="font-size:11.5px;letter-spacing:1px;color:var(--muted);margin:4px 0 10px">${qrTitle}</div>` + qrBoxHTML(!qrExpanded);
     html += `<hr class="hr">
       <div class="fb-title" style="font-size:11.5px;letter-spacing:1px;color:var(--muted);margin-bottom:8px">或手动填写 Cookie</div>
       <div class="field">
@@ -3244,6 +3315,7 @@
             try {
               const res = await api('/api/115/account');
               S.boot.pan115.account = res.account;
+              if (S.boot.pan115) S.boot.pan115.authExpired = res.stale ? !!res.authExpired : false;
               if (res.stale) toast('115 信息刷新失败（已显示缓存）：' + res.warning, 'err', 5000); else toast('账号信息已更新', 'ok', 2200);
               body.innerHTML = panBodyHTML();
               $('#sideFoot').innerHTML = sidebarFootHTML();
