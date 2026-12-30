@@ -8,6 +8,7 @@ ARG VERSION=dev
 ENV GOPROXY=${GOPROXY}
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY third_party ./third_party
 RUN go mod download
 COPY main.go ./
 COPY internal ./internal
@@ -16,6 +17,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldfl
 
 # ---------- 运行阶段：alpine 最小体积，含 ffmpeg 与 Intel QSV/VAAPI/Vulkan 驱动 ----------
 FROM alpine:3.20
+ARG TARGETARCH=amd64
 ARG VERSION=dev
 LABEL org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="https://github.com/cvpia/MetaStream"
@@ -26,11 +28,12 @@ LABEL org.opencontainers.image.version="${VERSION}" \
 # - mesa-vulkan-intel + vulkan-loader: libplacebo Vulkan 色调映射所需的 Intel ANV 驱动
 # - pciutils: 上报核显型号名称（lspci）
 RUN sed -i 's#https://dl-cdn.alpinelinux.org#https://mirrors.aliyun.com#g' /etc/apk/repositories \
-    && apk add --no-cache \
-        ffmpeg libdrm \
-        intel-media-driver libva-intel-driver intel-media-sdk libva-utils \
-        mesa-vulkan-intel vulkan-loader \
-        pciutils ca-certificates tzdata \
+    && apk add --no-cache ffmpeg libdrm pciutils ca-certificates tzdata \
+    && if [ "$TARGETARCH" = "amd64" ]; then \
+         apk add --no-cache \
+           intel-media-driver libva-intel-driver intel-media-sdk libva-utils \
+           mesa-vulkan-intel vulkan-loader; \
+       fi \
     && mkdir -p /app /data \
     && ln -s /data /app/data
 
