@@ -21,6 +21,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -
 # ---------- 运行阶段：alpine 最小体积，含 ffmpeg 与 Intel QSV/VAAPI/Vulkan 驱动 ----------
 FROM alpine:3.20
 ARG TARGETARCH
+# 国内可传 --build-arg ALPINE_MIRROR=https://mirrors.aliyun.com 加速 apk
+ARG ALPINE_MIRROR=https://dl-cdn.alpinelinux.org
 ARG VERSION=dev
 LABEL org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="https://github.com/cvpia/MetaStream"
@@ -30,7 +32,7 @@ LABEL org.opencontainers.image.version="${VERSION}" \
 # - intel-media-sdk: libvpl.so.2 加载的 /usr/lib/libmfxhw64.so.1 硬件运行时（自动带出 libmfx）
 # - mesa-vulkan-intel + vulkan-loader: libplacebo Vulkan 色调映射所需的 Intel ANV 驱动
 # - pciutils: 上报核显型号名称（lspci）
-RUN sed -i 's#https://dl-cdn.alpinelinux.org#https://mirrors.aliyun.com#g' /etc/apk/repositories \
+RUN sed -i "s#https://dl-cdn.alpinelinux.org#${ALPINE_MIRROR}#g" /etc/apk/repositories \
     && apk add --no-cache ffmpeg libdrm pciutils ca-certificates tzdata \
     && if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
          apk add --no-cache \
