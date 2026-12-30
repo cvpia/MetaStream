@@ -1,8 +1,11 @@
 # ---------- 构建阶段：编译 Go 单二进制（前端通过 go:embed 内嵌） ----------
 # SQLite 使用纯 Go 实现 modernc.org/sqlite，保持 CGO_ENABLED=0 静态编译
+ARG TARGETOS
+ARG TARGETARCH
+
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 ARG GOPROXY=https://goproxy.cn,direct
 ARG VERSION=dev
 ENV GOPROXY=${GOPROXY}
@@ -13,11 +16,11 @@ RUN go mod download
 COPY main.go ./
 COPY internal ./internal
 COPY web ./web
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X meta/internal/server.Version=${VERSION}" -o /out/meta .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w -X meta/internal/server.Version=${VERSION}" -o /out/meta .
 
 # ---------- 运行阶段：alpine 最小体积，含 ffmpeg 与 Intel QSV/VAAPI/Vulkan 驱动 ----------
 FROM alpine:3.20
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 ARG VERSION=dev
 LABEL org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="https://github.com/cvpia/MetaStream"
@@ -29,7 +32,7 @@ LABEL org.opencontainers.image.version="${VERSION}" \
 # - pciutils: 上报核显型号名称（lspci）
 RUN sed -i 's#https://dl-cdn.alpinelinux.org#https://mirrors.aliyun.com#g' /etc/apk/repositories \
     && apk add --no-cache ffmpeg libdrm pciutils ca-certificates tzdata \
-    && if [ "$TARGETARCH" = "amd64" ]; then \
+    && if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
          apk add --no-cache \
            intel-media-driver libva-intel-driver intel-media-sdk libva-utils \
            mesa-vulkan-intel vulkan-loader; \
