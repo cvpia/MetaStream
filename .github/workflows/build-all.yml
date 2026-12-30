@@ -67,7 +67,7 @@ jobs:
 
       - name: Unit tests (core / mobile / tv)
         working-directory: android
-        run: gradle --no-daemon :core:testDebugUnitTest :mobile:testDebugUnitTest :tv:testDebugUnitTest
+        run: gradle --no-daemon -Drobolectric.repo.url=https://maven.aliyun.com/repository/public :core:testDebugUnitTest :mobile:testDebugUnitTest :tv:testDebugUnitTest
 
       - name: Build Release APKs for all ABIs
         working-directory: android

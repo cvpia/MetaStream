@@ -15,8 +15,9 @@ def androidTestDefaults = { proj ->
     unitTests.includeAndroidResources = true
     unitTests.returnDefaultValues = true
     unitTests.all {
-        // Robolectric fetches android-all-instrumented from Maven Central; forward proxy settings if present.
-        systemProperty 'robolectric.dependency.repo.url', 'https://repo1.maven.org/maven2'
+        // Robolectric fetches android-all-instrumented from Maven Central; allow a mirror override
+        // (e.g. -Drobolectric.repo.url=https://maven.aliyun.com/repository/public) and forward proxy settings if present.
+        systemProperty 'robolectric.dependency.repo.url', System.getProperty('robolectric.repo.url', 'https://repo1.maven.org/maven2')
         ['http.proxyHost', 'http.proxyPort', 'https.proxyHost', 'https.proxyPort'].each { k ->
             def v = System.getProperty(k)
             if (v) systemProperty k, v
