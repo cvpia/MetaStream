@@ -17,4 +17,7 @@ public interface TvHost {
     void logout();
 
     void reconnect();
+
+    /** Locks the app immediately and shows the launch lock screen. */
+    void lockNow();
 }

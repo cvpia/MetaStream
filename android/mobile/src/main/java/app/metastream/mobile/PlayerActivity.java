@@ -1948,7 +1948,7 @@ public class PlayerActivity extends AppCompatActivity {
         if (!isEmpty(j.encoderLabel)) pKvInto(pc, "编码器", j.encoderLabel);
         if (j.toneMap) pKvInto(pc, "HDR 色调映射", c.colorFix() ? "已开启（转码正色）" : "关闭（HDR 原画直通）");
         if (!isEmpty(j.reason)) pKvInto(pc, "策略说明", j.reason);
-        pKvInto(pc, "STRM", isEmpty(j.strm) ? "未生成（可在影视库中补生成）" : j.strm);
+        pKvInto(pc, "STRM", isEmpty(j.strm) ? "未生成" : "已生成");
         sheetBody.addView(pc);
     }
 
@@ -2215,7 +2215,7 @@ public class PlayerActivity extends AppCompatActivity {
         pKvInto(infoCard, "音频流", Fmt.probeAudioDesc(j.probe));
         if (j.encoderLabel != null && !j.encoderLabel.isEmpty()) pKvInto(infoCard, "编码器", j.encoderLabel);
         if (j.size > 0) pKvInto(infoCard, "文件大小", Fmt.fmtSize(j.size));
-        pKvInto(infoCard, "STRM", j.strm == null || j.strm.isEmpty() ? "未生成（可在影视库中补生成）" : j.strm);
+        pKvInto(infoCard, "STRM", j.strm == null || j.strm.isEmpty() ? "未生成" : "已生成");
         pKvInto(infoCard, "文件名", j.fileName == null ? "" : j.fileName);
         sheetBody.addView(infoCard);
     }

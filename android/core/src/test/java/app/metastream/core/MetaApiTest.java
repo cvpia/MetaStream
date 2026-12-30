@@ -285,7 +285,7 @@ public class MetaApiTest {
     }
 
     @Test
-    public void tmdbJyingPlaySubtitleLibraryPanSettings() throws Exception {
+    public void tmdbCuePlaySubtitleLibraryPanSettings() throws Exception {
         Models.TMDBConfig cfg = new Models.TMDBConfig();
         cfg.apiKey = "tmdb-key";
         cfg.proxy = "http://127.0.0.1:7890";
@@ -307,13 +307,12 @@ public class MetaApiTest {
         take();
 
         ok("{\"ok\":true}");
-        api.saveJying("https://j.example", "user1", "pass1");
+        api.saveCue("https://gateway.example", "tok-1");
         RecordedRequest r2 = take();
-        assertEquals("/api/settings/jying", r2.getRequestUrl().encodedPath());
+        assertEquals("/api/settings/cue", r2.getRequestUrl().encodedPath());
         JsonObject b2 = body(r2);
-        assertEquals("https://j.example", b2.get("baseUrl").getAsString());
-        assertEquals("user1", b2.get("username").getAsString());
-        assertEquals("pass1", b2.get("password").getAsString());
+        assertEquals("https://gateway.example", b2.get("baseUrl").getAsString());
+        assertEquals("tok-1", b2.get("token").getAsString());
 
         Map<String, Object> playBody = new LinkedHashMap<>();
         playBody.put("encoder", "nvenc");

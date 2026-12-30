@@ -136,6 +136,17 @@ public final class Core {
         resetSession();
     }
 
+    public boolean isLocalMode() {
+        return api.isLocalMode();
+    }
+
+    /** Switches between server mode and local-only mode; callers re-run bootFlow afterwards. */
+    public void setLocalMode(boolean enabled) {
+        api.setLocalMode(enabled, app);
+        if (enabled) applyThemeMode();
+        resetSession();
+    }
+
     public void resetSession() {
         auth = null;
         boot = null;

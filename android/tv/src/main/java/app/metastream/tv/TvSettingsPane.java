@@ -3,6 +3,7 @@ package app.metastream.tv;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Handler;
@@ -10,6 +11,7 @@ import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -22,11 +24,13 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import app.metastream.core.ApiClient;
 import app.metastream.core.ApiException;
+import app.metastream.core.AppLock;
 import app.metastream.core.Core;
 import app.metastream.core.Fmt;
 import app.metastream.core.Models;
 import app.metastream.core.R;
 import app.metastream.core.Ui;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -43,7 +47,7 @@ import java.util.function.Consumer;
 import okhttp3.Request;
 import okhttp3.Response;
 
-/** TV 设置中心：左侧分类列表 + 右侧可遥控表单。管理员 12 个分类，普通账号仅个人设置。 */
+/** TV 设置中心：左侧分类列表 + 右侧可遥控表单。管理员分类与普通账号 / 本地独立模式分别呈现。 */
 public class TvSettingsPane {
     private final Activity act;
     private final TvHost host;
@@ -58,8 +62,8 @@ public class TvSettingsPane {
     private boolean shown = false, wasPaused = false;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    private static final String[] ADMIN_TABS = {"appearance", "pan115", "jying", "tmdb", "play", "dirs", "autoplan", "accounts", "security", "logs", "about", "server"};
-    private static final String[] ADMIN_LABELS = {"外观皮肤", "115 网盘", "聚影账号", "TMDB 与代理", "播放与加速", "目录分类", "自动转存", "账号管理", "访问安全", "日志中心", "关于", "服务器地址"};
+    private static final String[] ADMIN_TABS = {"appearance", "pan115", "cue", "pansou", "tmdb", "play", "dirs", "autoplan", "accounts", "security", "logs", "about", "server"};
+    private static final String[] ADMIN_LABELS = {"外观皮肤", "115 网盘", "Cue 检索网关", "PanSou 搜索", "TMDB 与代理", "播放与 STRM", "目录分类", "自动转存", "账号管理", "访问安全", "日志中心", "关于", "运行模式"};
     private static final String[] USER_TABS = {"profile"};
     private static final String[] USER_LABELS = {"个人设置"};
 
@@ -75,6 +79,9 @@ public class TvSettingsPane {
     private int qrStatusKind = 0;
     private boolean qrBusy = false, qrExpired = false, qrActive = false, qrShow = false;
     private int qrGen = 0;
+    /** 防止重复投递 qrTick 造成多条并发轮询链同时换票。 */
+    private boolean qrTickInFlight = false;
+    private String qrRenderedKey = "";
     private FrameLayout qrFrameBox;
     private TextView qrStatusTv, qrStartBtn;
 
@@ -113,7 +120,7 @@ public class TvSettingsPane {
     private int logsOffset = 0, logsReqId = 0;
     private final int logLimit = 60;
     private String logLevel = "", logCategory = "", logSince = "24h", logQ = "";
-    private static final String[] LOG_CATS = {"http", "audit", "jying", "transfer", "offline", "autoplan", "library", "play", "logs", "system"};
+    private static final String[] LOG_CATS = {"http", "audit", "cue", "transfer", "offline", "autoplan", "library", "play", "logs", "system"};
 
     // about
     private Models.About aboutData;
@@ -148,7 +155,7 @@ public class TvSettingsPane {
         contentScroll.addView(contentBox, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(contentScroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         buildTabs();
-        tab = core.isAdmin() ? "appearance" : "profile";
+        tab = core.isLocalMode() ? "appearance" : (core.isAdmin() ? "appearance" : "profile");
         styleTabs();
         renderCurrent(false);
     }
@@ -168,34 +175,40 @@ public class TvSettingsPane {
     private void buildTabs() {
         catBox.removeAllViews();
         tabViews.clear();
+        boolean local = core.isLocalMode();
         boolean admin = core.isAdmin();
-        String[] keys = admin ? ADMIN_TABS : USER_TABS;
-        String[] labels = admin ? ADMIN_LABELS : USER_LABELS;
-        for (int i = 0; i < keys.length; i++) {
-            final String key = keys[i];
-            TextView t = TvUi.tv(act, labels[i], 14.5f, TvUi.TEXT, true);
-            t.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            t.setPadding(TvUi.dp(12), TvUi.dp(11), TvUi.dp(8), TvUi.dp(11));
-            t.setFocusable(true);
-            t.setClickable(true);
-            t.setOnClickListener(v -> {
-                if (key.equals(tab)) {
-                    renderCurrent(true);
-                } else {
-                    selectTab(key);
-                }
-            });
-            t.setOnFocusChangeListener((v, has) -> {
-                boolean active = key.equals(tab);
-                styleTab(t, active, has);
-                TvUi.scale(t, has ? 1.03f : 1f);
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.bottomMargin = TvUi.dp(4);
-            catBox.addView(t, lp);
-            tabViews.put(key, t);
+        if (admin) {
+            for (int i = 0; i < ADMIN_TABS.length; i++) {
+                addTabView(ADMIN_TABS[i], ADMIN_LABELS[i]);
+            }
+        } else {
+            for (int i = 0; i < USER_TABS.length; i++) addTabView(USER_TABS[i], USER_LABELS[i]);
         }
-        if (!tabViews.containsKey(tab)) tab = admin ? "appearance" : "profile";
+        if (!tabViews.containsKey(tab)) tab = local ? "appearance" : (admin ? "appearance" : "profile");
+    }
+
+    private void addTabView(final String key, String label) {
+        TextView t = TvUi.tv(act, label, 14.5f, TvUi.TEXT, true);
+        t.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        t.setPadding(TvUi.dp(12), TvUi.dp(11), TvUi.dp(8), TvUi.dp(11));
+        t.setFocusable(true);
+        t.setClickable(true);
+        t.setOnClickListener(v -> {
+            if (key.equals(tab)) {
+                renderCurrent(true);
+            } else {
+                selectTab(key);
+            }
+        });
+        t.setOnFocusChangeListener((v, has) -> {
+            boolean active = key.equals(tab);
+            styleTab(t, active, has);
+            TvUi.scale(t, has ? 1.03f : 1f);
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = TvUi.dp(4);
+        catBox.addView(t, lp);
+        tabViews.put(key, t);
     }
 
     private void styleTab(TextView t, boolean active, boolean focused) {
@@ -215,8 +228,8 @@ public class TvSettingsPane {
     }
 
     public void selectTab(String key) {
-        if (!core.isAdmin()) key = "profile";
-        if (key == null || !tabViews.containsKey(key)) key = core.isAdmin() ? "appearance" : "profile";
+        if (!core.isLocalMode() && !core.isAdmin()) key = "profile";
+        if (key == null || !tabViews.containsKey(key)) key = core.isLocalMode() ? "appearance" : (core.isAdmin() ? "appearance" : "profile");
         if ("pan115".equals(tab) && !"pan115".equals(key)) resetQr();
         if ("autoplan".equals(tab) && !"autoplan".equals(key)) stopApPoll();
         tab = key;
@@ -261,12 +274,30 @@ public class TvSettingsPane {
     private void renderCurrent(boolean focusContent) {
         stopApPoll();
         contentBox.removeAllViews();
-        if (core.isAdmin()) buildTabsIfNeeded();
+        if (core.isLocalMode() || core.isAdmin()) buildTabsIfNeeded();
         String forTab = tab;
-        switch (tab) {
+        if (core.isLocalMode()) {
+            switch (tab) {
+                case "pan115": renderPan115(); break;
+                case "cue": renderCue(); break;
+                case "pansou": renderPansou(); break;
+                case "play": renderPlay(); break;
+                case "about": renderAbout(); break;
+                case "server": renderServer(); break;
+                case "tmdb": renderTmdb(); break;
+                case "dirs": renderDirs(); break;
+                case "autoplan": renderAutoplan(); break;
+                case "accounts": renderLocalAccounts(); break;
+                case "security": renderLocalSecurity(); break;
+                case "logs": renderLocalLogs(); break;
+                case "appearance":
+                default: tab = "appearance"; renderAppearance(); break;
+            }
+        } else if (core.isAdmin()) switch (tab) {
             case "appearance": renderAppearance(); break;
             case "pan115": renderPan115(); break;
-            case "jying": renderJying(); break;
+            case "cue": renderCue(); break;
+            case "pansou": renderPansou(); break;
             case "tmdb": renderTmdb(); break;
             case "play": renderPlay(); break;
             case "dirs": renderDirs(); break;
@@ -277,7 +308,7 @@ public class TvSettingsPane {
             case "about": renderAbout(); break;
             case "server": renderServer(); break;
             default: renderProfile(); break;
-        }
+        } else renderProfile();
         styleTabs();
         if ("autoplan".equals(tab)) startApPoll();
         if ("pan115".equals(tab) && qrActive) handler.postDelayed(qrTick, 300);
@@ -291,10 +322,13 @@ public class TvSettingsPane {
     }
 
     private boolean tabsBuiltForAdmin = false;
+    private boolean tabsBuiltForLocal = false;
 
     private void buildTabsIfNeeded() {
-        if (tabsBuiltForAdmin == core.isAdmin() && tabViews.containsKey(tab)) return;
+        if (tabsBuiltForAdmin == core.isAdmin() && tabsBuiltForLocal == core.isLocalMode()
+                && tabViews.containsKey(tab)) return;
         tabsBuiltForAdmin = core.isAdmin();
+        tabsBuiltForLocal = core.isLocalMode();
         buildTabs();
     }
 
@@ -554,7 +588,185 @@ public class TvSettingsPane {
         addBtn(f4, "退出登录", false, () -> TvUi.confirm(act, "退出登录", "确定要退出当前账号吗？", "退出登录", host::logout));
     }
 
+    private void chooseMode(boolean local) {
+        if (local == core.isLocalMode()) return;
+        if (local) {
+            core.setLocalMode(true);
+            toast("已切换为本地独立模式");
+            if (host instanceof TvMainActivity) ((TvMainActivity) host).bootFlow();
+            else host.reconnect();
+        } else {
+            core.setLocalMode(false);
+            if (host instanceof TvMainActivity) ((TvMainActivity) host).openServerSetup();
+            else host.reconnect();
+        }
+    }
+
+    /** Local mode keeps the exact same tab list as server mode; server-only panes explain themselves. */
+    private void renderServerFeature(String title, String desc) {
+        LinearLayout c = card(title, desc);
+        hint(c, "本地独立模式不连接 MetaStream 服务端，此项属于服务端配置；在「运行模式」切换为服务端媒体库后可在这里编辑。");
+    }
+
+    // ------------------------------------------------------------------
+    // Local-mode 访问安全 / 账号管理 / 日志中心
+    // ------------------------------------------------------------------
+    private void renderLocalSecurity() {
+        final boolean enabled = AppLock.isEnabled(act);
+        LinearLayout c = card("启动锁", "本地独立模式的访问安全：启动 App 时需要输入这里设置的解锁密码；密码只保存在本机。");
+        c.addView(TvUi.switchChip(act, "启用启动锁", enabled, true, v -> {
+            if (!v) {
+                AppLock.disable(act);
+                toast("启动锁已关闭");
+                renderCurrent(true);
+            } else if (AppLock.setEnabled(act, true)) {
+                toast("启动锁已开启");
+                renderCurrent(true);
+            } else {
+                toast("请先在下方设置解锁密码（设置后自动启用）");
+                renderCurrent(true);
+            }
+        }), TvUi.matchWrap());
+        final EditText pw1 = TvUi.password(act, "4–64 位解锁密码（数字或字母）", "");
+        final EditText pw2 = TvUi.password(act, "再次输入解锁密码", "");
+        field(c, AppLock.hasPassword(act) ? "修改解锁密码 · 新密码" : "设置解锁密码", pw1);
+        field(c, "确认密码", pw2);
+        TvUi.Flow f = flow(c);
+        addBtn(f, AppLock.hasPassword(act) ? "保存新密码" : "设置密码并启用", true, () -> {
+            String a = TvUi.raw(pw1), b = TvUi.raw(pw2);
+            if (a.length() < 4 || a.length() > 64) {
+                toast("解锁密码长度需为 4–64 位");
+                return;
+            }
+            if (!a.equals(b)) {
+                toast("两次输入的密码不一致");
+                return;
+            }
+            AppLock.setPassword(act, a);
+            pw1.setText("");
+            pw2.setText("");
+            toast("解锁密码已保存，启动锁已启用");
+            renderCurrent(true);
+        });
+        if (AppLock.hasPassword(act)) {
+            TvUi.Flow lf = flow(c);
+            addBtn(lf, "立即锁定", false, host::lockNow);
+        }
+        hint(c, "解锁密码只保存在本机，不随服务端配置同步；忘记密码可在系统设置中清除本应用数据（会同时清除本地影视库与本地配置）。");
+    }
+
+    private void renderLocalAccounts() {
+        final Models.UserView u = core.user();
+        LinearLayout c = card("本机账号", "本地独立模式不连接 MetaStream 服务端，无需登录；当前设备只有一个本机管理员账号，拥有全部播放、检索、转存与设置权限。");
+        kv(c, "用户名", u == null || isEmpty(u.username) ? "local" : u.username);
+        kv(c, "角色", "本机管理员");
+        kv(c, "播放视频", "✓ 已开通");
+        kv(c, "发现页添加资源（查找 / 转存 / 115 云下载）", "✓ 已开通");
+        kv(c, "115 CDN 302 直连播放", "✓ 已开通");
+        LinearLayout c2 = card("访问保护", "本地模式没有服务端账号体系，使用 App 启动锁保护本机媒体库与配置。");
+        kv(c2, "启动锁", AppLock.isEnabled(act) ? "✓ 已开启（密码解锁）" : "未开启");
+        TvUi.Flow f = flow(c2);
+        addBtn(f, "前往访问安全设置", true, () -> {
+            tab = "security";
+            styleTabs();
+            renderCurrent(true);
+        });
+    }
+
+    private void renderLocalLogs() {
+        contentBox.removeAllViews();
+        // 注意：card() 已经把卡片挂到 contentBox 上，不能再 addView（会抛「child already has a parent」导致闪退）。
+        LinearLayout loading = card("日志中心", "查看本机独立模式的运行日志（登录、检索、转存、自动转存、播放）。");
+        loading.addView(TvUi.hint(act, "正在加载日志…"), TvUi.matchWrap());
+        core.async(() -> core.api.getJson("/api/local/logs", core.api != null ? ApiClient.map("limit", "200") : null), new Core.Cb<JsonObject>() {
+            @Override
+            public void ok(JsonObject r) {
+                if (!shown || !"logs".equals(tab)) return;
+                try {
+                    renderLocalLogsWith(r);
+                } catch (RuntimeException e) {
+                    showLocalLogsError("渲染日志失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                }
+            }
+
+            @Override
+            public void fail(ApiException e) {
+                if (!shown || !"logs".equals(tab)) return;
+                showLocalLogsError("加载失败：" + Ui.errText(e));
+            }
+        });
+    }
+
+    private void showLocalLogsError(String msg) {
+        contentBox.removeAllViews();
+        LinearLayout c = card("日志中心", null);
+        warn(c, msg, TvUi.DANGER);
+        TvUi.Flow f = flow(c);
+        addBtn(f, "重试", true, () -> renderLocalLogs());
+    }
+
+    private void renderLocalLogsWith(JsonObject r) {
+        contentBox.removeAllViews();
+        JsonArray items = r != null && r.has("items") && r.get("items").isJsonArray() ? r.getAsJsonArray("items") : new JsonArray();
+        int total = items.size();
+        try {
+            total = r != null && r.has("total") ? r.get("total").getAsInt() : items.size();
+        } catch (RuntimeException ignored) {
+        }
+        LinearLayout c = card("日志中心", "本机独立模式运行日志，保存在本机数据库中，最多保留 400 条。");
+        kv(c, "日志总数", String.valueOf(total));
+        TvUi.Flow fa = flow(c);
+        addBtn(fa, "刷新", false, () -> renderLocalLogs());
+        addBtn(fa, "清空日志", false, () -> TvUi.confirm(act, "清空日志", "确定清空本机的全部运行日志？", "清空", () -> {
+            call(() -> {
+                core.api.call("DELETE", "/api/local/logs", null, null);
+                return true;
+            }, ok -> {
+                toast("日志已清空");
+                renderLocalLogs();
+            });
+        }));
+        if (items.size() == 0) {
+            card("暂无日志", "扫码登录 115、检索资源、转存或执行自动转存后，这里会记录运行日志。");
+            return;
+        }
+        for (int i = 0; i < items.size(); i++) {
+            if (!items.get(i).isJsonObject()) continue;
+            JsonObject o = items.get(i).getAsJsonObject();
+            String lvl = localO(o, "level", "INFO");
+            String time = localO(o, "time", "");
+            String cat = localO(o, "category", "system");
+            String msg = localO(o, "message", "");
+            LinearLayout row = card("", null);
+            int color = "ERROR".equals(lvl) || "FATAL".equals(lvl) ? TvUi.DANGER : "WARN".equals(lvl) ? 0xFFE0A100 : TvUi.OK;
+            LinearLayout top = TvUi.hbox(act);
+            top.addView(TvUi.tv(act, lvl, 12, color, true));
+            top.addView(TvUi.gap(act, 8));
+            top.addView(TvUi.hint(act, time + " · " + cat));
+            row.addView(top, TvUi.matchWrap());
+            row.addView(TvUi.tv(act, msg, 13, TvUi.TEXT, false), TvUi.matchWrap());
+        }
+    }
+
+    private static String localO(JsonObject o, String key, String def) {
+        if (o == null || !o.has(key) || o.get(key).isJsonNull()) return def;
+        try {
+            return o.get(key).getAsString();
+        } catch (RuntimeException e) {
+            return def;
+        }
+    }
+
     private void renderServer() {
+        final boolean local = core.isLocalMode();
+        contentBox.addView(TvModeCards.build(act, local, true, this::chooseMode), TvUi.matchWrap());
+        contentBox.addView(TvUi.vgap(act, 12));
+        if (local) {
+            LinearLayout note = card("运行模式 · 本地独立模式", "当前不连接服务器：本机直连 115、Cue 网关与 PanSou，SQLite 影视库与 STRM 文件保存在本机，影视库页展示的就是本地媒体库。");
+            hint(note, "本地独立模式的全部设置都保存在本机：外观、115、Cue、PanSou、TMDB 与代理、播放与 STRM、目录分类、自动转存、账号、访问安全、日志均在本地生效；服务端地址与访问密钥在「播放与 STRM」中配置，只用于生成 .strm 的免库 302 播放地址。");
+            return;
+        }
+
         LinearLayout c = card("服务器地址", "切换 MetaStream 服务器地址；保存后会用新地址重新连接并刷新登录状态。");
         kv(c, "当前地址", core.api.getServer());
         EditText et = TvUi.inputUri(act, "http://192.168.1.10:8080", core.api.getServer());
@@ -579,6 +791,160 @@ public class TvSettingsPane {
             toast("已填入默认地址，点击「保存并重新连接」生效");
         });
         hint(c, "默认地址：" + BuildConfig.DEFAULT_SERVER + "（构建时可用 -PDEFAULT_SERVER=... 覆盖）。请输入局域网或公网地址，例如 http://192.168.31.178:8080 或 https://media.example.com。");
+    }
+
+    // ------------------------------------------------------------------
+    // local-only mode: shared panes handle appearance / 115 / Cue / PanSou /
+    // about / run mode; only play + STRM needs a local form.
+    // ------------------------------------------------------------------
+    private String localStr(JsonObject o, String key, String def) {
+        if (o == null || !o.has(key) || o.get(key).isJsonNull()) return def;
+        try {
+            String v = o.get(key).getAsString();
+            return v == null || v.isEmpty() ? def : v;
+        } catch (RuntimeException e) {
+            return def;
+        }
+    }
+
+    private void renderLocalPlay() {
+        contentBox.removeAllViews();
+        contentBox.addView(TvUi.hint(act, "正在读取本地配置…"));
+        call(() -> {
+            try {
+                return core.meta.localStatus();
+            } catch (ApiException e) {
+                return new JsonObject();
+            }
+        }, st -> {
+            if (shown || core.isLocalMode()) renderLocalPlayWithStatus(st);
+        });
+    }
+
+    private void renderLocalPlayWithStatus(JsonObject st) {
+        contentBox.removeAllViews();
+        LinearLayout strmCard = card("播放与 STRM · 本地独立模式", "本地生成的 .strm 写入服务端免库取链地址 GET /api/play/raw/direct?path=...&key=...，服务端无需在库中登记该条目，但需登录 115 且设置访问密钥。本地独立模式播放完全在本机完成：115 直链 302 直连原画，播放器优先硬件解码、内置 FFmpeg 软解兜底；硬件解码不支持的编码由内置 FFmpeg 在本机软解，不依赖服务端（不做降分辨率转码）。");
+        EditText strmServer = TvUi.inputUri(act, "http://192.168.31.178:8080", localStr(st, "strmServer", core.api.getServer()));
+        EditText strmKey = TvUi.password(act, "服务端访问密钥（key 参数）", localStr(st, "strmKey", ""));
+        EditText strmDir = TvUi.input(act, "本机 STRM 保存目录", localStr(st, "strmDir", ""));
+        EditText mount = TvUi.input(act, "MetaStream", localStr(st, "mount", "MetaStream"));
+        field(strmCard, "服务端 302 地址", strmServer);
+        field(strmCard, "访问密钥", strmKey);
+        field(strmCard, "本机 STRM 目录", strmDir);
+        field(strmCard, "115 挂载目录名", mount);
+        hint(strmCard, "STRM 示例：" + localStr(st, "strmUrlSample", ""));
+        addBtn(flow(strmCard), "保存本地配置", true, () -> {
+            try {
+                core.api.normalizeServer(TvUi.str(strmServer));
+            } catch (IllegalArgumentException ex) {
+                toast("服务端地址格式不正确");
+                return;
+            }
+            call(() -> {
+                Map<String, Object> b = new LinkedHashMap<>();
+                b.put("strmServer", TvUi.str(strmServer));
+                b.put("strmKey", TvUi.raw(strmKey));
+                b.put("strmDir", TvUi.str(strmDir));
+                b.put("mount", TvUi.str(mount));
+                core.meta.localConfigure(b);
+                core.refreshBoot();
+                return true;
+            }, ok -> toast("本地 STRM 配置已保存"));
+        });
+
+        LinearLayout libCard = card("本地影视库与 STRM", "离线任务完成后自动写入 STRM；也可手动同步 115 任务与重新生成 STRM。");
+        LinearLayout libBox = TvUi.vbox(act);
+        libCard.addView(libBox, TvUi.matchWrap());
+        TvUi.Flow lf = flow(libCard);
+        addBtn(lf, "同步 115 任务并生成 STRM", true, () -> doLocalSync(libBox));
+        addBtn(lf, "重新生成 STRM", false, () -> call(core.meta::localStrm, r -> {
+            toast("已重新生成 " + localStr(r, "done", "0") + " 个 STRM");
+            doLocalSync(libBox);
+        }));
+        doLocalSync(libBox);
+    }
+
+    private void doLocalSync(LinearLayout box) {
+        call(() -> {
+            try {
+                return core.meta.localSync();
+            } catch (ApiException e) {
+                JsonObject err = new JsonObject();
+                err.addProperty("error", Ui.errText(e));
+                return err;
+            }
+        }, r -> {
+            box.removeAllViews();
+            if (r != null && r.has("error")) {
+                box.addView(TvUi.hint(act, "同步失败：" + localStr(r, "error", "")));
+                return;
+            }
+            JsonArray arr = r != null && r.has("items") && r.get("items").isJsonArray() ? r.getAsJsonArray("items") : new JsonArray();
+            if (arr.size() == 0) {
+                box.addView(TvUi.hint(act, "本地库为空：在发现 / 搜索页查找资源并转存后会出现在这里。"));
+                return;
+            }
+            int finished = 0;
+            for (int i = 0; i < arr.size(); i++) {
+                JsonObject it = arr.get(i).getAsJsonObject();
+                boolean done = "finished".equals(localStr(it, "status", ""));
+                if (done) finished++;
+                box.addView(TvUi.tv(act, localStr(it, "title", "未命名") + " · " + (done ? "已完成 · STRM 已写入" : "离线下载中"), 14, TvUi.TEXT, false));
+                String path = localStr(it, "strmPath", "");
+                if (!path.isEmpty()) box.addView(TvUi.hint(act, path));
+            }
+            box.addView(TvUi.hint(act, "共 " + arr.size() + " 条，已完成 " + finished + " 条"));
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // PanSou 115 share search (shared by server and local modes)
+    // ------------------------------------------------------------------
+    private void renderPansou() {
+        Models.PanSouConfig ps = core.boot != null && core.boot.pansou != null ? core.boot.pansou : new Models.PanSouConfig();
+        boolean local = core.isLocalMode();
+        LinearLayout c = card("PanSou 115 分享搜索", "Cue 网关负责磁力候选，PanSou 并行检索 115 分享链接；转存 115 分享时会从分享内按片名、年份、版本与集号精准匹配，匹配不到就跳过不保存。");
+        hint(c, "内置地址：" + (isEmpty(ps.defaultBaseUrl) ? "https://so.252035.xyz" : ps.defaultBaseUrl)
+                + "\n当前生效：" + (isEmpty(ps.effectiveBaseUrl) ? "已禁用 / 未启用" : ps.effectiveBaseUrl)
+                + "\n访问令牌：" + (ps.hasToken ? "已保存（下方留空保持不变）" : "未设置")
+                + (local ? "\n配置保存在本机。" : "\n配置保存在服务端，手机 · TV · 网页三端共用。"));
+        EditText base = TvUi.inputUri(act, "留空使用内置地址", ps.baseUrl == null ? "" : ps.baseUrl);
+        EditText token = TvUi.password(act, ps.hasToken ? "已保存（留空保持不变）" : "可选访问令牌", "");
+        field(c, "自定义 PanSou 地址（可选）", base);
+        field(c, "访问令牌（可选）", token);
+        final boolean[] disabledDraft = {ps.disabled};
+        final boolean[] clearTokenDraft = {false};
+        c.addView(TvUi.label(act, "搜索开关"));
+        TvUi.Flow sf = flow(c);
+        TvUi.flowAdd(sf, TvUi.switchChip(act, "禁用 PanSou 搜索", ps.disabled, true, v -> disabledDraft[0] = v), 8, 8);
+        if (ps.hasToken) {
+            TvUi.flowAdd(sf, TvUi.switchChip(act, "清除已保存令牌", false, true, v -> clearTokenDraft[0] = v), 8, 8);
+        }
+        hint(c, "开启禁用后只使用 Cue 网关检索，不再请求 PanSou 的 115 分享链接。访问令牌留空表示保持不变；仅在需要撤销令牌时打开「清除已保存令牌」。");
+        TvUi.Flow f = flow(c);
+        addBtn(f, "保存 PanSou 配置", true, () -> {
+            String b = TvUi.str(base), t = TvUi.raw(token).trim();
+            boolean dis = disabledDraft[0];
+            boolean clear = clearTokenDraft[0];
+            call(() -> core.meta.savePansou(b, t, dis, clear), r -> {
+                String msg = r != null && r.has("message") && !r.get("message").isJsonNull() ? r.get("message").getAsString() : "PanSou 配置已保存";
+                toast(msg);
+                try {
+                    core.refreshBoot();
+                } catch (ApiException ignored) {
+                }
+                if (shown && "pansou".equals(tab)) renderCurrent(true);
+            });
+        });
+        addBtn(f, "测试连接", false, () -> {
+            String b = TvUi.str(base), t = TvUi.raw(token).trim();
+            boolean dis = disabledDraft[0];
+            toast("正在测试 PanSou 连接…");
+            call(() -> core.meta.testPansou(b, t, dis), r -> {
+                String msg = r != null && r.has("message") && !r.get("message").isJsonNull() ? r.get("message").getAsString() : "PanSou 连接正常";
+                toast(msg);
+            });
+        });
     }
 
     // ------------------------------------------------------------------
@@ -883,6 +1249,7 @@ public class TvSettingsPane {
         qrStatusText = "";
         qrStatusKind = 0;
         qrShow = false;
+        qrRenderedKey = "";
         qrFrameBox = null;
         qrStatusTv = null;
         qrStartBtn = null;
@@ -1024,12 +1391,13 @@ public class TvSettingsPane {
             row.setPadding(0, TvUi.dp(10), 0, 0);
             qrFrameBox = new FrameLayout(act);
             qrFrameBox.setBackground(TvUi.round(0xFFFFFFFF, TvUi.BORDER, 14, 1));
+            qrRenderedKey = "";
             row.addView(qrFrameBox, new LinearLayout.LayoutParams(TvUi.dp(236), TvUi.dp(236)));
             LinearLayout side = TvUi.vbox(act);
             side.setPadding(TvUi.dp(18), 0, 0, 0);
             qrStatusTv = TvUi.tv(act, "", 15, TvUi.TEXT, true);
             side.addView(qrStatusTv, TvUi.matchWrap());
-            TextView steps = TvUi.hint(act, "1. 打开 115 手机 App，或微信 / 支付宝小程序\n2. 扫描左侧二维码并在手机上确认登录\n3. 登录成功后自动保存 Cookie，无需手动操作");
+            TextView steps = TvUi.hint(act, "1. 打开 115 手机 App（或所选渠道的 App）扫一扫\n2. 扫描左侧二维码并在手机上确认登录\n3. 登录成功后自动保存 Cookie，无需手动操作");
             steps.setLineSpacing(0, 1.5f);
             steps.setPadding(0, TvUi.dp(8), 0, TvUi.dp(8));
             side.addView(steps, TvUi.matchWrap());
@@ -1062,14 +1430,18 @@ public class TvSettingsPane {
     }
 
     private void refresh115() {
-        toast("正在从 115 获取账号信息…");
+        refresh115(false);
+    }
+
+    private void refresh115(boolean silent) {
+        if (!silent) toast("正在从 115 获取账号信息…");
         call(core.meta::account115, r -> {
             if (r != null && r.account != null && core.boot != null && core.boot.pan115 != null) {
                 core.boot.pan115.account = r.account;
                 core.boot.pan115.hasCookie = true;
             }
             if (r != null && !isEmpty(r.warning)) toast(r.warning);
-            else toast("账号信息已更新");
+            else if (!silent) toast("账号信息已更新");
             if (shown && "pan115".equals(tab)) renderCurrent(true);
         });
     }
@@ -1084,18 +1456,25 @@ public class TvSettingsPane {
             qrStartBtn.setText(qrBusy ? "获取中…" : (qrActive ? "刷新二维码" : "获取登录二维码"));
         }
         if (qrFrameBox != null) {
-            qrFrameBox.removeAllViews();
-            if (!isEmpty(qrImageUrl)) {
-                ImageView iv = new ImageView(act);
-                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-                lp.setMargins(TvUi.dp(8), TvUi.dp(8), TvUi.dp(8), TvUi.dp(8));
-                qrFrameBox.addView(iv, lp);
-                Ui.loadImage(iv, qrImageUrl + (qrImageUrl.contains("?") ? "&" : "?") + "t=" + System.currentTimeMillis());
-            } else {
-                TextView ph = TvUi.tv(act, qrExpired ? "二维码已失效\n请重新获取" : qrBusy ? "正在获取二维码…" : "选择渠道后点击\n「获取登录二维码」", 14, 0xFF4A5568, false);
-                ph.setGravity(Gravity.CENTER);
-                qrFrameBox.addView(ph, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            // 只在二维码或占位状态变化时重建 ImageView，避免每次轮询重画造成闪烁。
+            String key = !isEmpty(qrImageUrl)
+                    ? "img:" + qrImageUrl
+                    : qrExpired ? "expired" : qrBusy ? "busy" : "idle";
+            if (!key.equals(qrRenderedKey)) {
+                qrRenderedKey = key;
+                qrFrameBox.removeAllViews();
+                if (!isEmpty(qrImageUrl)) {
+                    ImageView iv = new ImageView(act);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                    lp.setMargins(TvUi.dp(8), TvUi.dp(8), TvUi.dp(8), TvUi.dp(8));
+                    qrFrameBox.addView(iv, lp);
+                    Ui.loadImage(iv, qrImageUrl);
+                } else {
+                    TextView ph = TvUi.tv(act, qrExpired ? "二维码已失效\n请重新获取" : qrBusy ? "正在获取二维码…" : "选择渠道后点击\n「获取登录二维码」", 14, 0xFF4A5568, false);
+                    ph.setGravity(Gravity.CENTER);
+                    qrFrameBox.addView(ph, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                }
             }
         }
     }
@@ -1108,6 +1487,7 @@ public class TvSettingsPane {
         qrActive = false;
         qrBusy = true;
         qrExpired = false;
+        qrTickInFlight = false;
         qrImageUrl = "";
         qrUid = "";
         qrStatusText = "正在获取二维码…";
@@ -1149,10 +1529,16 @@ public class TvSettingsPane {
         @Override
         public void run() {
             if (!qrActive || !shown || !"pan115".equals(tab) || isEmpty(qrUid)) return;
+            if (qrTickInFlight) {
+                handler.postDelayed(qrTick, 700);
+                return;
+            }
+            qrTickInFlight = true;
             final int gen = qrGen;
             core.async(() -> core.meta.qrStatus(qrUid), new Core.Cb<Models.QRStatus>() {
                 @Override
                 public void ok(Models.QRStatus s) {
+                    qrTickInFlight = false;
                     if (gen != qrGen || !qrActive) return;
                     if (s == null) {
                         handler.postDelayed(qrTick, 900);
@@ -1160,6 +1546,10 @@ public class TvSettingsPane {
                     }
                     if (s.status == 2 || s.done) {
                         qrActive = false;
+                        if (core.boot != null && core.boot.pan115 != null) {
+                            core.boot.pan115.hasCookie = true;
+                            if (s.account != null) core.boot.pan115.account = s.account;
+                        }
                         qrStatusText = "登录成功，正在保存 Cookie…";
                         qrStatusKind = 1;
                         updateQrWidgets();
@@ -1168,7 +1558,7 @@ public class TvSettingsPane {
                         qrStatusText = "已扫码，请在手机上确认登录";
                         qrStatusKind = 1;
                         updateQrWidgets();
-                        handler.postDelayed(qrTick, 250);
+                        handler.postDelayed(qrTick, 500);
                     } else if (s.status < 0) {
                         qrActive = false;
                         qrExpired = true;
@@ -1180,13 +1570,17 @@ public class TvSettingsPane {
                         qrStatusText = "等待手机扫码…";
                         qrStatusKind = 1;
                         updateQrWidgets();
-                        handler.postDelayed(qrTick, s.retry ? 800 : 350);
+                        handler.postDelayed(qrTick, s.retry ? 1000 : 800);
                     }
                 }
 
                 @Override
                 public void fail(ApiException e) {
+                    qrTickInFlight = false;
                     if (gen != qrGen || !qrActive) return;
+                    qrStatusText = Ui.errText(e);
+                    qrStatusKind = 2;
+                    updateQrWidgets();
                     handler.postDelayed(qrTick, 1500);
                 }
             });
@@ -1201,6 +1595,7 @@ public class TvSettingsPane {
                 resetQr();
                 toast("115 登录成功，Cookie 已保存");
                 if (shown && "pan115".equals(tab)) renderCurrent(true);
+                refresh115(true);
             }
 
             @Override
@@ -1215,34 +1610,32 @@ public class TvSettingsPane {
     }
 
     // ------------------------------------------------------------------
-    // jying
+    // cue
     // ------------------------------------------------------------------
-    private void renderJying() {
-        Models.JYingConfig jy = core.boot != null && core.boot.jying != null ? core.boot.jying : new Models.JYingConfig();
-        LinearLayout c = card("聚影账号", "保存聚影站点账号，用于「查找 115 资源」时由服务器登录聚影。保存仅保存账号信息，不会在此处登录。");
-        EditText base = TvUi.inputUri(act, "https://www.jying.top", isEmpty(jy.baseUrl) ? "https://www.jying.top" : jy.baseUrl);
-        EditText user = TvUi.input(act, "聚影用户名", jy.username == null ? "" : jy.username);
-        EditText pass = TvUi.password(act, jy.hasPassword ? "已保存，留空则不修改" : "聚影密码", "");
-        field(c, "聚影站点地址", base);
-        field(c, "用户名", user);
-        field(c, "密码", pass);
+    // Cue cloud search gateway
+    // ------------------------------------------------------------------
+    private void renderCue() {
+        Models.CueConfig cue = core.boot != null && core.boot.cue != null ? core.boot.cue : new Models.CueConfig();
+        LinearLayout c = card("Cue 检索网关", "资源检索对接 Mukicheung/Cue 云端网关：POST /v1/search 列出磁力候选，点击「复制」或「115云下载」时才用 ref 调 POST /v1/resolve 换取真实 magnet:?xt=urn:btih。内置主备镜像自动故障切换，无需账号密码。");
+        hint(c, "默认主网关：" + (isEmpty(cue.primary) ? app.metastream.core.CueGateway.PRIMARY : cue.primary)
+                + "\n默认备用网关：" + (isEmpty(cue.fallback) ? app.metastream.core.CueGateway.FALLBACK : cue.fallback));
+        EditText base = TvUi.inputUri(act, "留空使用内置主备网关", cue.baseUrl == null ? "" : cue.baseUrl);
+        EditText token = TvUi.password(act, cue.hasToken ? "已保存，留空则不修改" : "可选 Bearer Token", "");
+        field(c, "自定义网关地址（可选，HTTPS）", base);
+        field(c, "访问令牌（可选）", token);
         TvUi.Flow f = flow(c);
-        addBtn(f, "保存聚影账号", true, () -> {
-            String b = TvUi.str(base), u = TvUi.str(user), p = TvUi.raw(pass);
-            if (b.isEmpty()) {
-                toast("请输入聚影站点地址");
-                return;
-            }
+        addBtn(f, "保存网关配置", true, () -> {
+            String b = TvUi.str(base), t = TvUi.raw(token);
             call(() -> {
-                core.meta.saveJying(b, u, p);
+                core.meta.saveCue(b, t);
                 core.refreshBoot();
                 return true;
             }, ok -> {
-                toast("聚影账号已保存");
-                if (shown && "jying".equals(tab)) renderCurrent(true);
+                toast("Cue 网关配置已保存");
+                if (shown && "cue".equals(tab)) renderCurrent(true);
             });
         });
-        hint(c, "提示：聚影站点地址一般保持默认 https://www.jying.top；若账号登录失败，请检查账号密码或稍后重试。");
+        hint(c, "填写自定义 HTTPS 网关时优先使用该地址，不可用时自动回落到内置主备镜像；查找阶段只调用 /v1/search，不预取真实磁力。");
     }
 
     // ------------------------------------------------------------------
@@ -1313,6 +1706,10 @@ public class TvSettingsPane {
     // play & hwaccel
     // ------------------------------------------------------------------
     private void renderPlay() {
+        if (core.isLocalMode()) {
+            renderLocalPlay();
+            return;
+        }
         Models.PlayConfig pl = core.boot != null && core.boot.play != null ? core.boot.play : new Models.PlayConfig();
         final String[] encDraft = {isEmpty(pl.encoder) ? "auto" : pl.encoder};
         final String[] qualDraft = {isEmpty(pl.quality) ? "1080" : pl.quality};
@@ -1696,7 +2093,7 @@ public class TvSettingsPane {
         if (!isEmpty(r.rating)) parts.add("评分 " + r.rating + " 分以上");
         if (!isEmpty(r.sort)) parts.add("排序 " + r.sort);
         if (!isEmpty(r.kind) && !"any".equals(r.kind)) parts.add("仅 " + labelOfTable(KIND_OPTS, r.kind));
-        parts.add("聚影查询不限");
+        parts.add("Cue 网关查询不限");
         if (!r.enabled) parts.add("已停用");
         return Fmt.joinNonEmpty(" · ", parts);
     }
@@ -2067,7 +2464,7 @@ public class TvSettingsPane {
                     rfKind = v;
                     kindBtn[0].setText(labelOfTable(KIND_OPTS, v));
                 }));
-        hint(form, "聚影查询不设单规则条数上限：发现列表凑够「每轮最多转存部数」就立即开转。");
+        hint(form, "Cue 网关查询不设单规则条数上限：发现列表凑够「每轮最多转存部数」就立即开转。");
         TvUi.Flow rf = flow(form);
         addBtn(rf, apEditIndex >= 0 ? "保存修改" : "保存规则", true, this::saveRuleFromForm);
         addBtn(rf, "取消", false, () -> {
@@ -2427,7 +2824,7 @@ public class TvSettingsPane {
         LinearLayout c2 = card("当前会话", "退出当前账号并清除本机保存的登录状态；下次进入需要重新登录。");
         TvUi.Flow f2 = flow(c2);
         addBtn(f2, "退出当前登录", false, () -> TvUi.confirm(act, "退出登录", "确定要退出当前账号吗？", "退出登录", host::logout));
-        hint(c2, "提示：服务器地址修改入口在「服务器地址」分类；115 / 聚影 / TMDB 等配置修改后对所有客户端生效。");
+        hint(c2, "提示：服务器地址修改入口在「服务器地址」分类；115 / Cue 网关 / TMDB 等配置修改后对所有客户端生效。");
     }
 
     // ------------------------------------------------------------------
@@ -2438,7 +2835,7 @@ public class TvSettingsPane {
             loadLogs(0);
         }
         if (logsData == null) {
-            LinearLayout c = card("日志中心", "查看服务端运行日志（请求、鉴权、聚影、转存、播放等）。");
+            LinearLayout c = card("日志中心", "查看服务端运行日志（请求、鉴权、Cue 网关、转存、播放等）。");
             if (!logsError.isEmpty()) {
                 warn(c, "加载日志失败：" + logsError, TvUi.DANGER);
                 TvUi.Flow f = flow(c);

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"meta/internal/jying"
+	"meta/internal/cuegateway"
 	"meta/internal/store"
 )
 
@@ -39,7 +39,7 @@ func TestRankResourcesWithPriorityAndKind(t *testing.T) {
 		Enabled: true, Resolution: "2160p", MinResolution: "1080p",
 		Format: "mkv", Disc: "原盘", Audio: "atmos", Prefer115: true,
 	}
-	rs := []jying.Resource{
+	rs := []cuegateway.Resource{
 		{ID: 1, Description: "Movie.2024.1080p.WEB-DL.AAC.mp4", ShareLink: "https://115.com/s/low"},
 		{ID: 2, Description: "Movie.2024.2160p.BluRay.REMUX.TrueHD.Atmos.mkv", ShareLink: "https://115.com/s/high"},
 		{ID: 3, Description: "Movie.2024.720p.WEB.mp4", ShareLink: "ed2k://|file|Movie.720p.mp4|123|0123456789abcdef0123456789abcdef|/"},
@@ -270,7 +270,7 @@ func TestMarkAutoSeenBackoffAndClearAPI(t *testing.T) {
 	it := unifiedItem{Source: "tmdb", ID: 42, MediaType: "movie", Title: "反复失败", Year: "2025"}
 	key := autoCandidateKey(it)
 	for i := 1; i <= 4; i++ {
-		s.markAutoSeen(it, "热门", "failed", "聚影查找失败", time.Time{})
+		s.markAutoSeen(it, "热门", "failed", "Cue 网关查找失败", time.Time{})
 		e := s.st.AutoPlanSeenMap()[key]
 		if e.Attempts != i {
 			t.Fatalf("attempts = %d, want %d", e.Attempts, i)
@@ -337,7 +337,7 @@ func TestDryRunNeverWritesSeenMemory(t *testing.T) {
 	it := unifiedItem{Source: "tmdb", ID: 77, MediaType: "movie", Title: "试运行片", Year: "2025"}
 	s.noteAutoSeen(true, it, "热门", "skipped", "无符合优先条件的资源", time.Now().Add(autoSkipTTL))
 	s.noteAutoSeen(true, it, "热门", "transferred", "已转存并生成 STRM", time.Time{})
-	s.noteAutoSeen(true, it, "热门", "failed", "聚影查找失败", time.Time{})
+	s.noteAutoSeen(true, it, "热门", "failed", "Cue 网关查找失败", time.Time{})
 	if n := len(s.st.AutoPlanSeenMap()); n != 0 {
 		t.Fatalf("dry run must not write skip memory, got %d entries", n)
 	}

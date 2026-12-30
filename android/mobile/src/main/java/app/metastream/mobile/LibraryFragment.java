@@ -44,7 +44,6 @@ public class LibraryFragment extends Fragment {
     private int page = 1, pageSize = 24, total = 0, totalPages = 1;
     private final List<Models.LibCard> items = new ArrayList<>();
     private Map<String, Integer> counts = new LinkedHashMap<>();
-    private String strmDir = "";
     private boolean loading = false, alive = false, selectMode = false, deletePan = false, metaPending = false;
     private String error = "";
     private int reqId = 0;
@@ -266,7 +265,6 @@ public class LibraryFragment extends Fragment {
                 page = resp.page > 0 ? resp.page : reqPage;
                 totalPages = Math.max(1, resp.totalPages);
                 counts = resp.counts != null ? resp.counts : counts;
-                strmDir = resp.strmDir != null ? resp.strmDir : "";
                 error = "";
                 paintTypes();
                 render();
@@ -302,7 +300,9 @@ public class LibraryFragment extends Fragment {
         Context ctx = getContext();
         if (ctx == null) return;
         adapter.notifyDataSetChanged();
-        sumText.setText((counts != null && counts.getOrDefault("all", 0) > 0 ? "共 " + counts.get("all") + " 部" : "") + (strmDir.isEmpty() ? "" : " · STRM " + strmDir));
+        StringBuilder sb = new StringBuilder(core.isLocalMode() ? "本地媒体库" : "服务端媒体库");
+        if (counts != null && counts.getOrDefault("all", 0) > 0) sb.append(" · 共 ").append(counts.get("all")).append(" 部");
+        sumText.setText(sb.toString());
         footer.removeAllViews();
         if (loading && items.isEmpty()) {
             footer.addView(Widgets.loading(ctx));
@@ -324,8 +324,11 @@ public class LibraryFragment extends Fragment {
             box.setGravity(Gravity.CENTER_HORIZONTAL);
             box.setPadding(Widgets.dp(10), Widgets.dp(36), Widgets.dp(10), Widgets.dp(10));
             boolean hasAny = counts != null && counts.getOrDefault("all", 0) > 0;
-            box.addView(Widgets.tv(ctx, hasAny ? "当前筛选没有匹配的文件" : "影视库还是空的", 15, Widgets.text(), true));
-            TextView h = Widgets.hint(ctx, hasAny ? "换个分类或调整筛选条件试试。" : "在「发现」页选择电影或电视剧，查找 115 资源并转存后，文件与 .strm 就会出现在这里。");
+            boolean local = core.isLocalMode();
+            box.addView(Widgets.tv(ctx, hasAny ? "当前筛选没有匹配的文件" : (local ? "本地媒体库还是空的" : "服务端媒体库还是空的"), 15, Widgets.text(), true));
+            TextView h = Widgets.hint(ctx, hasAny ? "换个分类或调整筛选条件试试。" : (local
+                    ? "在设置 → 本地模式扫码登录 115 并配置 Cue 网关，通过「查找资源」转存后，影片与 .strm 会出现在这里。"
+                    : "在「发现」页选择电影或电视剧，查找 115 资源并转存后，文件与 .strm 就会出现在这里。"));
             h.setGravity(Gravity.CENTER);
             h.setPadding(0, Widgets.dp(6), 0, Widgets.dp(10));
             box.addView(h);
@@ -506,9 +509,9 @@ public class LibraryFragment extends Fragment {
         boolean canPlay = core.canPlay();
         boolean isSeries = "tv".equals(it.mediaType) && it.episodeCount > 1;
         String[] labels;
-        if (canPlay && admin) labels = new String[]{"继续播放", "生成 / 更新 STRM", "复制 STRM 路径", selected.contains(it.id) ? "取消选择" : "选择此项", "从影视库移除"};
+        if (canPlay && admin) labels = new String[]{"继续播放", "生成 / 更新 STRM", selected.contains(it.id) ? "取消选择" : "选择此项", "从影视库移除"};
         else if (canPlay) labels = new String[]{"继续播放"};
-        else if (admin) labels = new String[]{"生成 / 更新 STRM", "复制 STRM 路径", "从影视库移除"};
+        else if (admin) labels = new String[]{"生成 / 更新 STRM", "从影视库移除"};
         else labels = new String[]{"关闭"};
         List<String> list = new ArrayList<>();
         for (String s : labels) list.add(s);
@@ -517,10 +520,7 @@ public class LibraryFragment extends Fragment {
                     String op = list.get(which);
                     if ("继续播放".equals(op)) MainActivity.play(ctx, it.id);
                     else if (op.startsWith("生成")) makeStrm(it);
-                    else if (op.startsWith("复制")) {
-                        if (it.strmPath != null && !it.strmPath.isEmpty()) copy(it.strmPath, "STRM 路径已复制");
-                        else Ui.toast(ctx, "尚未生成 STRM");
-                    } else if (op.startsWith("选择") || op.startsWith("取消选择")) {
+                    else if (op.startsWith("选择") || op.startsWith("取消选择")) {
                         if (!selectMode) selectMode = true;
                         if (selected.contains(it.id)) selected.remove(it.id);
                         else selected.add(it.id);
@@ -582,7 +582,7 @@ public class LibraryFragment extends Fragment {
         class VH extends RecyclerView.ViewHolder {
             FrameLayout card;
             ImageView poster;
-            TextView badgeType, badgeEp, badgeVer, badgeStrm, badgeRate, badgeGenre, title, sub, check;
+            TextView badgeType, badgeEp, badgeVer, badgeRate, badgeGenre, title, sub, check;
             ProgressBar prog;
             View progWrap;
 
@@ -622,9 +622,7 @@ public class LibraryFragment extends Fragment {
             tags.addView(tagRow1);
             LinearLayout tagRow2 = Widgets.hbox(ctx);
             vh.badgeVer = smallBadge(ctx, "", 0xDD3B5BDB, 0xFFFFFFFF);
-            vh.badgeStrm = smallBadge(ctx, "", 0xCC8A5A00, 0xFFFFFFFF);
             tagRow2.addView(vh.badgeVer);
-            tagRow2.addView(vh.badgeStrm);
             tags.addView(tagRow2);
             FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             tlp.gravity = Gravity.TOP | Gravity.START;
@@ -705,9 +703,6 @@ public class LibraryFragment extends Fragment {
                 h.badgeVer.setVisibility(View.VISIBLE);
                 h.badgeVer.setText(it.versionCount + " 个版本");
             } else h.badgeVer.setVisibility(View.GONE);
-            boolean hasStrm = it.strmPath != null && !it.strmPath.isEmpty();
-            h.badgeStrm.setText(hasStrm ? "STRM" : "未生成");
-            h.badgeStrm.setBackground(Ui.roundRect(getContext(), hasStrm ? 0xCC0F7B5F : 0xCC8A5A00, 5));
             boolean sel = selectMode && core.isAdmin() && selected.contains(it.id);
             h.check.setVisibility(selectMode && core.isAdmin() ? View.VISIBLE : View.GONE);
             h.check.setText(sel ? "✓" : "");

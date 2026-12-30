@@ -175,8 +175,12 @@ public class TvSearchPane {
         st.append(" · 共 ").append(count).append(" 条结果");
         statusTv.setText(st.toString());
         boolean any = false;
-        any |= addSection("TMDB", data.tmdb);
-        any |= addSection("豆瓣", data.douban);
+        if (core.isLocalMode()) {
+            any |= addSection("搜索结果", data.tmdb);
+        } else {
+            any |= addSection("TMDB", data.tmdb);
+            any |= addSection("豆瓣", data.douban);
+        }
         if (!any) {
             LinearLayout box = TvUi.vbox(act);
             box.setPadding(0, TvUi.dp(48), 0, 0);

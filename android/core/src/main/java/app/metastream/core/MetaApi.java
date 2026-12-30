@@ -154,12 +154,95 @@ public class MetaApi {
         return cfg;
     }
 
-    public JsonObject saveJying(String baseUrl, String username, String password) throws ApiException {
+    public JsonObject saveCue(String baseUrl, String token) throws ApiException {
         Map<String, Object> b = new LinkedHashMap<>();
         b.put("baseUrl", baseUrl);
-        b.put("username", username);
-        b.put("password", password);
-        return api.postJson("/api/settings/jying", b);
+        b.put("token", token);
+        return api.postJson("/api/settings/cue", b);
+    }
+
+    /** Saves PanSou search settings (server mode stores on server, local mode stores on device). */
+    public JsonObject savePansou(String baseUrl, String token, boolean disabled) throws ApiException {
+        return savePansou(baseUrl, token, disabled, false);
+    }
+
+    /** clearToken explicitly removes the saved token; a blank token otherwise keeps the existing one. */
+    public JsonObject savePansou(String baseUrl, String token, boolean disabled, boolean clearToken) throws ApiException {
+        Map<String, Object> b = new LinkedHashMap<>();
+        b.put("baseUrl", baseUrl == null ? "" : baseUrl);
+        b.put("token", token == null ? "" : token);
+        b.put("disabled", disabled);
+        b.put("clearToken", clearToken);
+        return api.postJson("/api/settings/pansou", b);
+    }
+
+    public JsonObject testPansou(String baseUrl, String token, boolean disabled) throws ApiException {
+        Map<String, Object> b = new LinkedHashMap<>();
+        b.put("baseUrl", baseUrl == null ? "" : baseUrl);
+        b.put("token", token == null ? "" : token);
+        b.put("disabled", disabled);
+        return api.postJson("/api/settings/pansou/test", b);
+    }
+
+    // ---------------- local-only mode (Android / TV) ----------------
+    public JsonObject localStatus() throws ApiException {
+        return api.getJson("/api/local/status", null);
+    }
+
+    public JsonObject localConfigure(Map<String, Object> body) throws ApiException {
+        return api.postJson("/api/local/configure", body);
+    }
+
+    public JsonObject localQrStart(String app) throws ApiException {
+        JsonObject b = new JsonObject();
+        b.addProperty("app", app == null ? "" : app);
+        return api.postJson("/api/local/115/qr/start", b);
+    }
+
+    public JsonObject localQrPoll() throws ApiException {
+        return api.postJson("/api/local/115/qr/poll", new JsonObject());
+    }
+
+    public JsonObject local115Login(String cookie) throws ApiException {
+        JsonObject b = new JsonObject();
+        b.addProperty("cookie", cookie == null ? "" : cookie);
+        return api.postJson("/api/local/115/login", b);
+    }
+
+    public JsonObject local115Logout() throws ApiException {
+        return api.postJson("/api/local/115/logout", new JsonObject());
+    }
+
+    public JsonObject localFind(String title) throws ApiException {
+        JsonObject b = new JsonObject();
+        b.addProperty("title", title == null ? "" : title);
+        return api.postJson("/api/resources/find", b);
+    }
+
+    public JsonObject localResolve(String ref) throws ApiException {
+        JsonObject b = new JsonObject();
+        b.addProperty("ref", ref == null ? "" : ref);
+        return api.postJson("/api/resources/link", b);
+    }
+
+    public JsonObject localPush(String title, String magnet, String mediaType) throws ApiException {
+        JsonObject b = new JsonObject();
+        b.addProperty("title", title == null ? "" : title);
+        b.addProperty("magnet", magnet == null ? "" : magnet);
+        b.addProperty("mediaType", mediaType == null ? "movie" : mediaType);
+        return api.postJson("/api/offline/push", b);
+    }
+
+    public JsonObject localSync() throws ApiException {
+        return api.postJson("/api/local/sync", new JsonObject());
+    }
+
+    public JsonObject localStrm() throws ApiException {
+        return api.postJson("/api/local/strm", new JsonObject());
+    }
+
+    public JsonObject localLibrary() throws ApiException {
+        return api.getJson("/api/local/library", null);
     }
 
     public Models.PlayConfig savePlay(Map<String, Object> body) throws ApiException {
@@ -351,6 +434,18 @@ public class MetaApi {
 
     public String directUrl(String id, boolean fresh) {
         return api.resolve("/api/play/" + enc(id) + "/direct") + (fresh ? "?fresh=1" : "");
+    }
+
+    /** Local-mode only: resolves a fresh 115 CDN direct URL from the local engine. */
+    public String localPlayDirect(String id, boolean fresh) throws ApiException {
+        String text = api.call("GET", "/api/play/" + enc(id) + "/direct", null,
+                fresh ? ApiClient.map("fresh", "1") : null);
+        try {
+            JsonObject o = com.google.gson.JsonParser.parseString(text).getAsJsonObject();
+            return o.has("url") && !o.get("url").isJsonNull() ? o.get("url").getAsString() : "";
+        } catch (RuntimeException e) {
+            throw new ApiException("本地直链解析失败", 500, false, false, false);
+        }
     }
 
     public String proxyUrl(String id) {

@@ -100,6 +100,16 @@ public class TvDetailActivity extends AppCompatActivity {
         }
     }
 
+    private static int seasonEpisodes(Models.Detail d, int season) {
+        if (d == null) return 0;
+        if (d.seasons != null) {
+            for (Models.Season s : d.seasons) {
+                if (s != null && s.number == season && s.episodes > 0) return s.episodes;
+            }
+        }
+        return d.episodes;
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -338,7 +348,7 @@ public class TvDetailActivity extends AppCompatActivity {
             LinearLayout.LayoutParams flp = TvUi.wrapWrap();
             flp.rightMargin = TvUi.dp(12);
             actions.addView(findBtn, flp);
-            TextView jy = TvUi.btn(this, "聚影站点", false, v -> openJying());
+            TextView jy = TvUi.btn(this, "Cue 网关设置", false, v -> openSettingsTab("cue"));
             actions.addView(jy);
         } else {
             Models.UserView u = core.user();
@@ -597,7 +607,7 @@ public class TvDetailActivity extends AppCompatActivity {
         filterHost.removeAllViews();
         filterChips.clear();
         sheetBody.removeAllViews();
-        sheetBody.addView(loadingBox("正在聚影检索 115 与磁力资源…", "只读取资源列表，不在查找阶段预取真实链接"));
+        sheetBody.addView(loadingBox("正在通过 Cue 网关检索磁力资源…", "只调用 /v1/search 列出候选，不在查找阶段解析真实磁力"));
     }
 
     private void showSheetError(String message) {
@@ -605,7 +615,7 @@ public class TvDetailActivity extends AppCompatActivity {
         filterHost.removeAllViews();
         filterChips.clear();
         sheetBody.removeAllViews();
-        boolean needKey = message.matches(".*(API Key|聚影).*");
+        boolean needKey = message.matches(".*(API Key|Cue|网关).*");
         LinearLayout box = TvUi.vbox(this);
         box.setGravity(Gravity.CENTER_HORIZONTAL);
         box.setPadding(0, TvUi.dp(52), 0, TvUi.dp(30));
@@ -622,7 +632,7 @@ public class TvDetailActivity extends AppCompatActivity {
         btns.setPadding(0, TvUi.dp(18), 0, 0);
         TextView first = null;
         if (needKey) {
-            TextView go = TvUi.btn(this, "去配置聚影账号", true, v -> openSettingsTab("jying"));
+            TextView go = TvUi.btn(this, "去配置 Cue 网关", true, v -> openSettingsTab("cue"));
             LinearLayout.LayoutParams lp = TvUi.wrapWrap();
             lp.rightMargin = TvUi.dp(12);
             btns.addView(go, lp);
@@ -637,7 +647,7 @@ public class TvDetailActivity extends AppCompatActivity {
         btns.addView(retry, rlp);
         if (first == null) first = retry;
         if (!needKey) {
-            btns.addView(TvUi.btn(this, "检查设置", false, v -> openSettingsTab("jying")), rlp);
+            btns.addView(TvUi.btn(this, "检查设置", false, v -> openSettingsTab("cue")), rlp);
         }
         btns.addView(TvUi.btn(this, "关闭", false, v -> closeSheet()));
         box.addView(btns);
@@ -653,6 +663,8 @@ public class TvDetailActivity extends AppCompatActivity {
                 d.title == null ? "" : d.title, d.originalTitle == null ? "" : d.originalTitle,
                 parseIntSafe(d.year != null ? d.year : (d.date != null && d.date.length() >= 4 ? d.date.substring(0, 4) : "")),
                 tmdbId(), d.mediaType == null || d.mediaType.isEmpty() ? "movie" : d.mediaType);
+        req.season = "tv".equals(req.mediaType) ? 1 : 0;
+        req.sourceName = "tmdb".equals(d.source) ? "tmdb" : "local";
         core.async(() -> core.meta.findResources(req), new Core.Cb<Models.FindResult>() {
             @Override
             public void ok(Models.FindResult r) {
@@ -673,9 +685,9 @@ public class TvDetailActivity extends AppCompatActivity {
 
     private static String quotaText(Models.FindResult res) {
         Models.RequestStats rq = res == null || res.requests == null ? new Models.RequestStats() : res.requests;
-        if (res != null && res.cached) return "缓存命中 · 本次访问聚影 0 次（结果 5 分钟内复用）";
+        if (res != null && res.cached) return "缓存命中 · 本次查询 Cue 网关 0 次（结果 5 分钟内复用）";
         int used = rq.total();
-        String s = "本次访问聚影 " + used + " 次：搜索 " + rq.search + " · 资源列表 " + rq.resources + " · 取链接 " + rq.access;
+        String s = "本次查询 Cue 网关 " + used + " 次：搜索 " + rq.search + " · 资源列表 " + rq.resources + " · 解析磁力 " + rq.access;
         if (rq.login > 0) s += " · 登录 " + rq.login;
         return s;
     }
@@ -703,17 +715,17 @@ public class TvDetailActivity extends AppCompatActivity {
             box.setGravity(Gravity.CENTER_HORIZONTAL);
             box.setPadding(0, TvUi.dp(54), 0, TvUi.dp(30));
             box.addView(TvUi.icon(this, R.drawable.ic_search, TvUi.MUTED, 48));
-            TextView t = TvUi.tv(this, "聚影暂未收录该片", 19, TvUi.TEXT, true);
+            TextView t = TvUi.tv(this, "Cue 网关未收录该片", 19, TvUi.TEXT, true);
             t.setPadding(0, TvUi.dp(14), 0, TvUi.dp(8));
             box.addView(t);
-            TextView m = TvUi.tv(this, "已按片名与年份在聚影检索，没有找到匹配条目。可以稍后重试，或前往聚影站点反馈求片。", 14, TvUi.MUTED, false);
+            TextView m = TvUi.tv(this, "已按片名与年份在 Cue 网关检索，没有找到匹配磁力资源。可以稍后重试，或检查自定义网关配置。", 14, TvUi.MUTED, false);
             m.setGravity(Gravity.CENTER);
             m.setMaxWidth(TvUi.dp(620));
             box.addView(m);
             LinearLayout btns = TvUi.hbox(this);
             btns.setGravity(Gravity.CENTER);
             btns.setPadding(0, TvUi.dp(18), 0, 0);
-            TextView open = TvUi.btn(this, "打开聚影", true, v -> openJying());
+            TextView open = TvUi.btn(this, "检查 Cue 网关设置", true, v -> openSettingsTab("cue"));
             LinearLayout.LayoutParams olp = TvUi.wrapWrap();
             olp.rightMargin = TvUi.dp(12);
             btns.addView(open, olp);
@@ -802,7 +814,7 @@ public class TvDetailActivity extends AppCompatActivity {
     }
 
     private View buildCandidate(Models.Candidate c) {
-        Models.JYMovie m = c.movie == null ? new Models.JYMovie() : c.movie;
+        Models.CueMovie m = c.movie == null ? new Models.CueMovie() : c.movie;
         LinearLayout card = TvUi.vbox(this);
         card.setBackground(TvUi.round(TvUi.PANEL, TvUi.BORDER, 14, 1));
         card.setPadding(TvUi.dp(14), TvUi.dp(12), TvUi.dp(14), TvUi.dp(6));
@@ -834,7 +846,7 @@ public class TvDetailActivity extends AppCompatActivity {
         tvTitle.setEllipsize(TextUtils.TruncateAt.END);
         main.addView(tvTitle);
         StringBuilder sb = new StringBuilder();
-        sb.append("聚影 #").append(m.id);
+        sb.append("Cue 网关 #").append(m.id);
         if (!isEmpty(m.movieTypeDisplay)) sb.append(" · ").append(m.movieTypeDisplay);
         if (!isEmpty(m.region)) sb.append(" · ").append(m.region);
         sb.append(" · 匹配度 ").append(Math.round(c.score));
@@ -854,9 +866,9 @@ public class TvDetailActivity extends AppCompatActivity {
         bodyBox.setPadding(0, TvUi.dp(8), 0, 0);
         card.addView(bodyBox);
         if (!c.checked) {
-            bodyBox.addView(noteText("本次未查询该条目的资源列表（每次查找只查询匹配度最高的一条，以节省聚影访问次数）"));
+            bodyBox.addView(noteText("本次未查询该条目的资源列表（每次查找只查询匹配度最高的一条，以节省 Cue 网关查询）"));
         } else if (c.resources == null || c.resources.isEmpty()) {
-            bodyBox.addView(noteText("该条目下暂无 115 或磁力资源" + (c.allCount > 0 ? "（共 " + c.allCount + " 条其他网盘资源，已过滤）" : "")));
+            bodyBox.addView(noteText("该条目下暂无磁力资源"));
         } else {
             int vis = 0;
             for (Models.Resource r : c.resources) {
@@ -929,7 +941,7 @@ public class TvDetailActivity extends AppCompatActivity {
             box.addView(tip);
         }
 
-        TextView linkView = TvUi.tv(this, isEmpty(r.shareLink) ? "链接待解析 · 点击按钮时才向聚影申请" : r.shareLink, 12.5f, TvUi.MUTED, false);
+        TextView linkView = TvUi.tv(this, isEmpty(r.shareLink) ? "磁力待解析 · 点击按钮时才向 Cue 网关申请" : r.shareLink, 12.5f, TvUi.MUTED, false);
         linkView.setPadding(0, TvUi.dp(6), 0, TvUi.dp(6));
         linkView.setTextIsSelectable(false);
         box.addView(linkView);
@@ -1033,7 +1045,7 @@ public class TvDetailActivity extends AppCompatActivity {
                 ui.copying = false;
                 restoreBtn(btn, copyLabelOf(ui));
                 if (r == null || r.link == null || r.link.trim().isEmpty()) {
-                    Ui.toast(TvDetailActivity.this, "聚影未返回有效链接");
+                    Ui.toast(TvDetailActivity.this, "Cue 网关未返回有效磁力链接");
                     return;
                 }
                 ui.r.shareLink = r.link;
@@ -1064,6 +1076,8 @@ public class TvDetailActivity extends AppCompatActivity {
         req.tmdbId = "tmdb".equals(d.source) ? parseIntSafe(d.id) : 0;
         req.season = "tv".equals(req.mediaType) ? 1 : 0;
         req.episode = 0;
+        req.totalEpisodes = "tv".equals(req.mediaType) ? seasonEpisodes(d, req.season) : 0;
+        req.sourceName = "tmdb".equals(d.source) ? "tmdb" : "local";
         req.resourceId = r.id;
         req.resourceDesc = r.description == null ? "" : r.description;
         req.originalTitle = d.originalTitle == null ? "" : d.originalTitle;
@@ -1097,6 +1111,12 @@ public class TvDetailActivity extends AppCompatActivity {
                 restoreBtn(btn, actionLabelOf(ui));
                 if (r == null) {
                     Ui.toast(TvDetailActivity.this, "转存失败");
+                    return;
+                }
+                if (r.skipped) {
+                    Dialog dlg = TvUi.info(TvDetailActivity.this, "已跳过转存",
+                            isEmpty(r.message) ? "分享内没有与当前影片精确匹配的资源，已跳过保存。" : r.message);
+                    dlg.setOnDismissListener(d -> root.post(TvDetailActivity.this::refocusCurrent));
                     return;
                 }
                 showTransferResult(r);
@@ -1186,6 +1206,19 @@ public class TvDetailActivity extends AppCompatActivity {
         ht.addView(TvUi.tv(this, "转存成功 · 已生成 STRM", 21, TvUi.TEXT, true));
         String dir = !isEmpty(res.panPath) ? res.panPath : "/" + mountName() + "/" + (res.folder == null ? "" : res.folder);
         String sub = "115 目录 " + dir + " · " + items.size() + " 个视频文件";
+        if (res.seriesTotal > 0) {
+            int cov = res.seriesCovered == null ? 0 : res.seriesCovered.size();
+            sub += " · 已覆盖 " + cov + "/" + res.seriesTotal + " 集";
+            if (res.missing != null && !res.missing.isEmpty()) {
+                StringBuilder ms = new StringBuilder();
+                for (int i = 0; i < res.missing.size() && i < 12; i++) {
+                    if (i > 0) ms.append(",");
+                    ms.append(res.missing.get(i));
+                }
+                if (res.missing.size() > 12) ms.append("…");
+                sub += " · 待补 " + ms;
+            }
+        }
         TextView subTv = TvUi.hint(this, sub);
         subTv.setPadding(0, TvUi.dp(3), 0, 0);
         ht.addView(subTv);
@@ -1217,15 +1250,9 @@ public class TvDetailActivity extends AppCompatActivity {
                 main.addView(fn);
                 StringBuilder sb = new StringBuilder(Fmt.fmtSize(it.size));
                 if (it.season > 0 || it.episode > 0) sb.append(String.format(Locale.US, " · S%02dE%02d", it.season, it.episode));
-                if (!isEmpty(it.strmPath)) sb.append(" · STRM 已写入");
                 TextView s2 = TvUi.tv(this, sb.toString(), 12.5f, TvUi.MUTED, false);
                 s2.setPadding(0, TvUi.dp(2), 0, 0);
                 main.addView(s2);
-                if (!isEmpty(it.strmPath)) {
-                    TextView sp = TvUi.tv(this, it.strmPath, 12, TvUi.MUTED, false);
-                    sp.setPadding(0, TvUi.dp(2), 0, 0);
-                    main.addView(sp);
-                }
                 LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
                 mlp.rightMargin = TvUi.dp(12);
                 row.addView(main, mlp);
@@ -1296,15 +1323,6 @@ public class TvDetailActivity extends AppCompatActivity {
         Intent it = new Intent(this, TvPlayerActivity.class);
         it.putExtra("id", pid);
         startActivity(it);
-    }
-
-    private void openJying() {
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.jying.top/")));
-        } catch (RuntimeException e) {
-            copyText("https://www.jying.top/");
-            Ui.toast(this, "无法打开浏览器，聚影地址已复制");
-        }
     }
 
     private void openSettingsTab(String tab) {

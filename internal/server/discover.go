@@ -769,7 +769,7 @@ func hostAllowed(host string, extraBases ...string) bool {
 	if i := strings.LastIndex(host, ":"); i > 0 && !strings.Contains(host, "]") {
 		host = host[:i]
 	}
-	allowed := []string{"tmdb.org", "doubanio.com", "jying.top", "115.com", "115cdn.com", "douban.com", "doubancdn.com"}
+	allowed := []string{"tmdb.org", "doubanio.com", "nyork.cn", "mukicheung.com", "115.com", "115cdn.com", "douban.com", "doubancdn.com"}
 	for _, base := range extraBases {
 		if base != "" {
 			if u, err := url.Parse(base); err == nil && u.Hostname() != "" {
@@ -873,7 +873,7 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.cfg()
-	if !hostAllowed(u.Hostname(), cfg.TMDB.ImageBase, cfg.TMDB.APIBase, cfg.JYing.BaseURL) {
+	if !hostAllowed(u.Hostname(), cfg.TMDB.ImageBase, cfg.TMDB.APIBase, cfg.Cue.BaseURL) {
 		http.Error(w, "host not allowed", 403)
 		return
 	}

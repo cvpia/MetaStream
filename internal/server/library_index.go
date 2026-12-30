@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode"
 
-	"meta/internal/jying"
+	"meta/internal/cuegateway"
 	"meta/internal/pan115"
 	"meta/internal/store"
 )
@@ -28,7 +28,7 @@ type libraryIndex struct {
 	tmdb    map[string]string // "movie:123" -> label
 	titles  map[string]string // norm title -> label
 	titleYr map[string]bool   // "norm|year" -> exists
-	resIDs  map[int]string    // jying resource id -> note
+	resIDs  map[int]string    // Cue gateway resource id -> note
 	shares  map[string]string // 115 share code -> note
 	hashes  map[string]string // magnet hex info hash -> note
 }
@@ -168,7 +168,7 @@ func (s *Server) handleLibraryStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) annotateFindResultInLibrary(res *jying.FindResult, reqTMDBID int, reqMediaType, reqTitle string) {
+func (s *Server) annotateFindResultInLibrary(res *cuegateway.FindResult, reqTMDBID int, reqMediaType, reqTitle string) {
 	if res == nil {
 		return
 	}

@@ -1,4 +1,4 @@
-package jying
+package cuegateway
 
 import (
 	"regexp"
@@ -106,8 +106,7 @@ func ParseFileSize(s string) int64 {
 	if err != nil {
 		return 0
 	}
-	unit := m[2]
-	switch unit {
+	switch m[2] {
 	case "TB":
 		v *= 1024 * 1024 * 1024 * 1024
 	case "GB":

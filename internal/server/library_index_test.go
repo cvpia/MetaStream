@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"meta/internal/jying"
+	"meta/internal/cuegateway"
 	"meta/internal/store"
 )
 
@@ -45,11 +45,11 @@ func TestLibraryIndexMatchingAndFindAnnotate(t *testing.T) {
 		t.Fatal("same title with different year should not match when year differs")
 	}
 
-	res := &jying.FindResult{
-		Candidates: []jying.Candidate{
+	res := &cuegateway.FindResult{
+		Candidates: []cuegateway.Candidate{
 			{
-				Movie: jying.Movie{Title: "泥面人", TMDBID: "1400940", ReleaseYear: 2026},
-				Resources: []jying.Resource{
+				Movie: cuegateway.Movie{Title: "泥面人", TMDBID: "1400940", ReleaseYear: 2026},
+				Resources: []cuegateway.Resource{
 					{ID: 101},
 					{ID: 999, ShareLink: "https://115cdn.com/s/swtestcode1?password=pwd"},
 					{ID: 998, ShareLink: "magnet:?xt=urn:btih:" + hash},
@@ -57,8 +57,8 @@ func TestLibraryIndexMatchingAndFindAnnotate(t *testing.T) {
 				},
 			},
 			{
-				Movie: jying.Movie{Title: "完全无关影片", TMDBID: "777"},
-				Resources: []jying.Resource{
+				Movie: cuegateway.Movie{Title: "完全无关影片", TMDBID: "777"},
+				Resources: []cuegateway.Resource{
 					{ID: 996, ShareLink: "https://115.com/s/swunrelated1"},
 				},
 			},

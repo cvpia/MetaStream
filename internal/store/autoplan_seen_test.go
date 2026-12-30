@@ -30,7 +30,7 @@ func TestAutoPlanSeenUpsertActiveAndClear(t *testing.T) {
 	}
 
 	// Upsert increments attempts and replaces status/next-try.
-	if err := st.MarkAutoPlanSeen("movie|某片|", "某片", "豆瓣 恐怖", "failed", "聚影查找失败", now.Add(time.Hour)); err != nil {
+	if err := st.MarkAutoPlanSeen("movie|某片|", "某片", "豆瓣 恐怖", "failed", "Cue 网关查找失败", now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	e = st.AutoPlanSeenMap()["movie|某片|"]

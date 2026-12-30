@@ -136,11 +136,11 @@ public class ModelsTest {
     }
 
     @Test
-    public void jyMovie_deserializesSnakeCaseFields() {
+    public void cueMovie_deserializesSnakeCaseFields() {
         String json = "{\"id\":10,\"title\":\"沙丘2\",\"cover\":\"/c.jpg\",\"backdrop_url\":\"/b.jpg\","
                 + "\"movie_type\":\"movie\",\"movie_type_display\":\"电影\",\"tmdb_id\":\"693134\","
                 + "\"release_year\":2024,\"year\":2024,\"region\":\"美国\"}";
-        Models.JYMovie m = gson.fromJson(json, Models.JYMovie.class);
+        Models.CueMovie m = gson.fromJson(json, Models.CueMovie.class);
         assertEquals(10, m.id);
         assertEquals("沙丘2", m.title);
         assertEquals("/b.jpg", m.backdropUrl);

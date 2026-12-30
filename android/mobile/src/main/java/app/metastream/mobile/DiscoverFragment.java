@@ -56,6 +56,12 @@ public class DiscoverFragment extends Fragment {
     @Override
     public View onCreateView(@NonNull LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
         core = Core.get();
+        boolean tmdbReady = core.boot != null && core.boot.tmdb != null
+                && ((core.boot.tmdb.apiKey != null && !core.boot.tmdb.apiKey.isEmpty()) || (core.boot.tmdb.accessToken != null && !core.boot.tmdb.accessToken.isEmpty()));
+        if (core.isLocalMode() && !tmdbReady) {
+            source = "douban";
+            category = "hot";
+        }
         rootBox = Widgets.vbox(requireContext());
         rootBox.setBackgroundColor(Widgets.bg());
         int pad = Widgets.dp(16);
@@ -78,13 +84,13 @@ public class DiscoverFragment extends Fragment {
     private void buildHeader() {
         Context ctx = requireContext();
         LinearLayout seg = Widgets.hbox(ctx);
-        TextView tmdb = Widgets.chip(ctx, "TMDB", true, v -> setSource("tmdb"));
-        TextView douban = Widgets.chip(ctx, "豆瓣", false, v -> setSource("douban"));
-        tmdb.setTag("src_tmdb");
-        douban.setTag("src_douban");
-        seg.addView(tmdb);
-        seg.addView(douban);
-        seg.addView(Widgets.flex(ctx));
+        TextView tmdbChip = Widgets.chip(ctx, "TMDB", true, v -> setSource("tmdb"));
+        TextView doubanChip = Widgets.chip(ctx, "豆瓣", false, v -> setSource("douban"));
+        tmdbChip.setTag("src_tmdb");
+        doubanChip.setTag("src_douban");
+        seg.addView(tmdbChip);
+        seg.addView(doubanChip);
+        seg.addView(Widgets.spacer(ctx, 8));
         TextView movie = Widgets.chip(ctx, "电影", true, v -> setType("movie"));
         TextView tv = Widgets.chip(ctx, "剧集", false, v -> setType("tv"));
         movie.setTag("type_movie");
@@ -239,7 +245,7 @@ public class DiscoverFragment extends Fragment {
         final boolean tmdbConfigured = core.boot != null && core.boot.tmdb != null
                 && ((core.boot.tmdb.apiKey != null && !core.boot.tmdb.apiKey.isEmpty()) || (core.boot.tmdb.accessToken != null && !core.boot.tmdb.accessToken.isEmpty()));
         if ("tmdb".equals(source) && core.boot != null && core.boot.tmdb != null && !tmdbConfigured) {
-            error = "TMDB 需要先配置 API Key（访问令牌），配置完成后即可使用 TMDB 发现页；豆瓣来源可直接使用。";
+            error = "TMDB 需要先配置 API Key（访问令牌），配置完成后即可使用发现页。";
             errorTitle = "尚未配置 TMDB";
             needsTmdb = true;
             loading = false;
@@ -318,10 +324,11 @@ public class DiscoverFragment extends Fragment {
             if (needsTmdb && core.isAdmin()) {
                 LinearLayout acts = Widgets.hbox(ctx);
                 acts.addView(Widgets.btn(ctx, "去配置 TMDB", true, v -> {
-                    if (getActivity() instanceof MainActivity) ((MainActivity) getActivity()).switchTab(2);
+                    if (getActivity() instanceof MainActivity) {
+                        SettingsFragment.pendingTab = "tmdb";
+                        ((MainActivity) getActivity()).switchTab(2);
+                    }
                 }));
-                acts.addView(Widgets.spacer(ctx, 1));
-                acts.addView(Widgets.btn(ctx, "改用豆瓣", false, v -> setSource("douban")));
                 box.addView(acts);
             } else {
                 box.addView(Widgets.btn(ctx, "重试", true, v -> load(true)));

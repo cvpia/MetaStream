@@ -3,7 +3,7 @@ package store
 import "time"
 
 // AutoPlanSeen remembers auto-plan decisions (transferred / skipped / failed)
-// across scan rounds so the same title is not sent to 聚影 again and again.
+// across scan rounds so the same title is not sent to Cue 网关 again and again.
 type AutoPlanSeen struct {
 	Key       string    `json:"key"`
 	Title     string    `json:"title,omitempty"`
@@ -81,4 +81,19 @@ ON CONFLICT(key) DO UPDATE SET title=excluded.title, rule_name=excluded.rule_nam
 func (s *Store) ClearAutoPlanSeen() error {
 	_, err := s.db.Exec(`DELETE FROM autoplan_seen`)
 	return err
+}
+
+// PurgeAutoPlanSeenByReason deletes remembered decisions that carry the given
+// reason. Used on startup to drop entries written by an older skip rule so
+// those titles get another chance immediately after the rule changes.
+func (s *Store) PurgeAutoPlanSeenByReason(reason string) (int64, error) {
+	if reason == "" {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`DELETE FROM autoplan_seen WHERE reason = ?`, reason)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }

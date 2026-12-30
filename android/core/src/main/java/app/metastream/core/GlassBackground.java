@@ -58,11 +58,19 @@ public class GlassBackground extends Drawable {
         final Core core = Core.get();
         core.io(() -> {
             try {
-                Request req = new Request.Builder().url(url).header("User-Agent", Core.USER_AGENT).build();
-                try (Response resp = core.api.okHttpClient().newCall(req).execute()) {
-                    if (!resp.isSuccessful() || resp.body() == null) return;
-                    byte[] data = resp.body().bytes();
+                byte[] data;
+                if (core.isLocalMode()) {
+                    LocalEngine eng = core.api.localEngine();
+                    data = eng == null ? null : eng.backgroundBytes();
+                    if (data == null || data.length == 0) return;
+                } else {
+                    Request req = new Request.Builder().url(url).header("User-Agent", Core.USER_AGENT).build();
+                    try (Response resp = core.api.okHttpClient().newCall(req).execute()) {
+                        if (!resp.isSuccessful() || resp.body() == null) return;
+                        data = resp.body().bytes();
+                    }
                     if (data.length == 0) return;
+                }
                     BitmapFactory.Options bounds = new BitmapFactory.Options();
                     bounds.inJustDecodeBounds = true;
                     BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
@@ -81,8 +89,7 @@ public class GlassBackground extends Drawable {
                         bitmap = bmp;
                         invalidateSelf();
                     });
-                }
-            } catch (Throwable ignored) {
+                } catch (Throwable ignored) {
             }
         });
     }

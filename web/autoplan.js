@@ -134,13 +134,18 @@
       sort: D.sort || (D.source === 'douban' ? '' : 'popularity.desc'),
       maxItems: 0,
       enabled: true,
+      autoName: true,
     };
     rule.name = [rule.source === 'douban' ? '豆瓣' : 'TMDB', rule.mediaType === 'tv' ? '剧集' : '电影',
-      catLabelOf(meta, rule.source, rule.mediaType, rule.category), rule.year, rule.rating ? rule.rating + '分以上' : '']
+      catLabelOf(meta, rule.source, rule.mediaType, rule.category), rule.year ? rule.year + ' 年' : '',
+      rule.genre ? optLabelOf((meta.genres && meta.genres[rule.mediaType]) || [], rule.genre) : '',
+      rule.region ? optLabelOf(meta.regions || [], rule.region) : '',
+      rule.rating ? rule.rating + '分以上' : '']
       .filter(Boolean).join(' / ');
     try {
       const res = await api('/api/autoplan/rules', { method: 'POST', body: rule });
-      toast && toast(res && res.replaced ? '筛选规则已更新' : '已加入自动转存计划：' + rule.name, 'ok');
+      const savedName = (res && res.rule && res.rule.name) || rule.name;
+      toast && toast(res && res.replaced ? '筛选规则已更新：' + savedName : '已加入自动转存计划：' + savedName, 'ok');
       return res;
     } catch (e) {
       toast && toast(e.message || '加入自动转存失败', 'err');
@@ -160,7 +165,14 @@
     const prioSig = (p) => JSON.stringify([!!p.enabled, p.resolution, p.minResolution, p.format, p.disc, p.audio, p.kind, !!p.prefer115]);
 
     const pairs = (rows) => (rows || []).map((x) => Array.isArray(x) ? x : [x.key, x.label]);
-    const opts = (rows, val) => pairs(rows).map(([k, l]) => `<option value="${esc(k)}"${String(k) === String(val ?? '') ? ' selected' : ''}>${esc(l)}</option>`).join('');
+    // 当前值不在候选列表里时补一个同名选项，避免编辑旧规则时下拉框被重置成第一项
+    // （例如年度超出最近 10 年、分类 key 已调整、豆瓣规则的空排序）。
+    const opts = (rows, val) => {
+      const list = pairs(rows).slice();
+      const v = String(val ?? '');
+      if (v !== '' && !list.some((x) => String(x[0]) === v)) list.unshift([v, v]);
+      return list.map(([k, l]) => `<option value="${esc(k)}"${String(k) === v ? ' selected' : ''}>${esc(l)}</option>`).join('');
+    };
     const sel = (id, label, rows, val) => `<div style="display:flex;flex-direction:column;gap:4px"><label style="color:var(--muted);font-size:11.5px">${label}</label><select class="select" id="${id}">${opts(rows, val)}</select></div>`;
     const num = (id, label, val, min, max) => `<div style="display:flex;flex-direction:column;gap:4px"><label style="color:var(--muted);font-size:11.5px">${label}</label><input class="input" id="${id}" type="number" min="${min}"${max ? ` max="${max}"` : ''} value="${esc(val)}"></div>`;
 
@@ -179,7 +191,7 @@
       <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">
         <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="apDryRun" ${c.dryRun ? 'checked' : ''}> 试运行（不取链接、不转存）</label>
       </div>
-      <div style="color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.7">扫描阶段只翻豆瓣 / TMDB 发现列表（不访问聚影），影视库已有、已转存、刚跳过（7 天内）或失败冷却中的影片会直接过滤；<b>一旦凑够「每轮最多转存部数」就立刻停止扫描、马上开始转存</b>，不会把所有规则几百页全扫一遍。每规则查询聚影不设单独条数上限（本轮最多查的就是凑到的这批候选，每部 1 次 search + 1 次 resources，不取 Access）。间隔作用于相邻两次聚影资源访问之间；死链分享会自动换备选资源；试运行不取 Access、不写入跳过缓存。</div>`;
+      <div style="color:var(--muted);font-size:11.5px;margin-top:8px;line-height:1.7">扫描阶段只翻豆瓣 / TMDB 发现列表（不访问 Cue 网关），影视库已有、已转存、刚跳过（7 天内）或失败冷却中的影片会直接过滤；<b>一旦凑够「每轮最多转存部数」就立刻停止扫描、马上开始转存</b>，不会把所有规则几百页全扫一遍。每规则查询 Cue 网关不设单独条数上限（本轮最多查的就是凑到的这批候选，每部 1 次 search，不预解析磁力）。间隔作用于相邻两次网关资源访问之间；试运行不解析磁力、不写入跳过缓存。</div>`;
     }
 
     function renderPriority(p) {
@@ -204,7 +216,8 @@
         const rows = [['all', '全部（综合）']].concat(((M.douban && M.douban[typ]) || []).map((x) => [x.key, x.label]));
         return rows;
       }
-      return ((M.tmdb && M.tmdb[typ]) || []).map((x) => [x.key, x.label]);
+      const rows = ((M.tmdb && M.tmdb[typ]) || []).map((x) => [x.key, x.label]);
+      return rows.length ? rows : [['all', '全部']];
     };
 
     function renderRuleForm(rule) {
@@ -212,7 +225,8 @@
       const src = r ? (r.source || 'tmdb') : 'tmdb';
       const typ = r ? (r.mediaType || 'movie') : 'movie';
       const cl = sourceCats(src, typ);
-      const curCat = r && cl.some((x) => x[0] === r.category) ? r.category : (src === 'douban' ? (cl.some((x) => x[0] === r?.category) ? r.category : 'all') : (r ? r.category : 'all'));
+      // 保留规则原本保存的分类 key，即使它不在当前候选中（由 opts 自动补项）。
+      const curCat = r && r.category ? r.category : 'all';
       const form = $('#apNewRule');
       form.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
         ${sel('apNSource', '数据来源', [['tmdb', 'TMDB'], ['douban', '豆瓣']], src)}
@@ -222,7 +236,7 @@
         ${sel('apNGenre', '类型', [['', '全部类型']].concat((M.genres && M.genres[typ]) || []), r ? r.genre : '')}
         ${sel('apNRegion', '地区', M.regions || [['', '全部地区']], r ? r.region : '')}
         ${sel('apNRating', '评分', M.ratings || [['', '不限评分']], r ? r.rating : '')}
-        ${sel('apNSort', '排序', (M.sorts && M.sorts[typ]) || [['popularity.desc', '热度降序']], r ? r.sort : 'popularity.desc')}
+        ${sel('apNSort', '排序', [['', '默认排序']].concat((M.sorts && M.sorts[typ]) || []), r ? r.sort : 'popularity.desc')}
         ${sel('apNKind', '链接类型', KIND, r ? r.kind : 'any')}
       </div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
@@ -239,7 +253,7 @@
         const wantCat = p.category && nc.some((x) => x[0] === p.category) ? p.category : 'all';
         c.innerHTML = opts(nc, wantCat);
         g.innerHTML = opts([['', '全部类型']].concat((M.genres && M.genres[t]) || []), p.genre || '');
-        s.innerHTML = opts((M.sorts && M.sorts[t]) || [['popularity.desc', '热度降序']], p.sort || (source === 'douban' ? '' : 'popularity.desc'));
+        s.innerHTML = opts([['', '默认排序']].concat((M.sorts && M.sorts[t]) || []), p.sort || (source === 'douban' ? '' : 'popularity.desc'));
       };
       $('#apNType').onchange = () => syncCats(null);
       $('#apNSource').onchange = () => syncCats(null);
@@ -281,13 +295,15 @@
       };
     }
 
+    const kindLabel = (k) => (KIND.find((x) => x[0] === k) || [k, k])[1];
+
     function renderRules(c) {
       const rules = c.rules || [];
       $('#apRules').innerHTML = rules.length ? rules.map((r, i) => `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 10px;border:1px solid var(--border);border-radius:9px">
         <input type="checkbox" class="apREna" data-i="${i}" ${r.enabled ? 'checked' : ''} title="启用规则">
         <div style="flex:1;min-width:180px">
           <div style="font-weight:700">${esc(r.name || ruleDesc(r, M))}</div>
-          <div style="color:var(--muted);font-size:11.5px">${esc(ruleDesc(r, M))}${r.kind && r.kind !== 'any' ? ' · 仅 ' + esc(r.kind) : ''} · 聚影查询不限 · 失效链接自动换备选</div>
+          <div style="color:var(--muted);font-size:11.5px">${esc(ruleDesc(r, M))}${r.kind && r.kind !== 'any' ? ' · 仅 ' + esc(kindLabel(r.kind)) : ''} · Cue 网关查询不限 · 失效资源自动换备选</div>
         </div>
         <button class="btn sm" data-edit="${i}">编辑</button>
         <button class="btn sm danger" data-del="${i}">删除</button>
@@ -341,6 +357,7 @@
           <span style="color:var(--muted);font-family:monospace;font-size:11px">${esc(fmtTime(h.at))}</span>
           <span style="color:${color};font-weight:700;min-width:52px">${esc(ACTION_LABEL[h.action] || h.action)}</span>
           <span style="flex:1;min-width:110px">${esc(h.title || h.ruleName || '—')}</span>
+          ${h.title && h.ruleName ? `<span style="color:var(--muted);font-size:11px;border:1px solid var(--border);border-radius:6px;padding:0 6px" title="触发该记录的规则">${esc(h.ruleName)}</span>` : ''}
           ${h.priority ? `<span style="color:var(--muted);font-size:11px">${esc(h.priority)}</span>` : ''}
           ${h.reason ? `<span style="color:var(--muted);font-size:11px">${esc(h.reason)}</span>` : ''}
         </div>`;

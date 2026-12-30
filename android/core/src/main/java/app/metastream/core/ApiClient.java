@@ -39,6 +39,7 @@ public class ApiClient {
     public static final MediaType JSON = MediaType.parse("application/json; charset=utf-8");
     private static final String PREFS = "metastream_prefs";
     private static final String K_SERVER = "server_url";
+    private static final String K_LOCAL_MODE = "local_mode";
     private static final String K_COOKIES = "cookies_";
 
     public final Gson gson = new GsonBuilder().create();
@@ -49,12 +50,15 @@ public class ApiClient {
     private final Map<String, List<Cookie>> cookieCache = new HashMap<>();
     private String server;
     private Runnable onUnauthorized;
+    private boolean localMode;
+    private LocalEngine localEngine;
 
     public ApiClient(Context ctx, String defaultServer) {
         Context app = ctx.getApplicationContext();
         prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String saved = prefs.getString(K_SERVER, null);
         server = normalizeServer(saved == null || saved.trim().isEmpty() ? defaultServer : saved);
+        localMode = prefs.getBoolean(K_LOCAL_MODE, false);
         http = new OkHttpClient.Builder()
                 .cookieJar(cookieJar)
                 .connectTimeout(15, TimeUnit.SECONDS)
@@ -70,11 +74,40 @@ public class ApiClient {
                 .readTimeout(30, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
                 .build();
+        if (localMode) initLocalEngine(app);
+    }
+
+    private void initLocalEngine(Context ctx) {
+        if (localEngine == null && ctx != null) {
+            localEngine = new LocalEngine(ctx, new CueGateway(), new Local115(ctx), new LocalStore(ctx));
+            // Only seed the STRM server on first run; keep user's saved settings afterwards.
+            if (localEngine.getStrmServer().isEmpty()) localEngine.configure(server, null, null, null, null, null);
+            else localEngine.configure(null, null, null, null, null, null);
+        }
     }
 
     public void setOnUnauthorized(Runnable r) {
         this.onUnauthorized = r;
     }
+
+    public void setLocalMode(boolean enabled, Context ctx) {
+        this.localMode = enabled;
+        prefs.edit().putBoolean(K_LOCAL_MODE, enabled).apply();
+        if (enabled) initLocalEngine(ctx);
+    }
+
+    public boolean isLocalMode() { return localMode; }
+
+    /** True once the user has chosen server mode or local mode on first install. */
+    public boolean hasModeChoice() { return prefs.contains(K_LOCAL_MODE); }
+
+    /** True when the user has explicitly saved a server address (not just the build-time default). */
+    public boolean hasSavedServer() {
+        String s = prefs.getString(K_SERVER, null);
+        return s != null && !s.trim().isEmpty();
+    }
+
+    public LocalEngine localEngine() { return localEngine; }
 
     public String getServer() {
         return server;
@@ -88,6 +121,7 @@ public class ApiClient {
     public void setServer(String raw) {
         server = normalizeServer(raw);
         prefs.edit().putString(K_SERVER, server).apply();
+        if (localMode && localEngine != null) localEngine.configure(server, null, null, null, null, null);
     }
 
     public static String normalizeServer(String raw) {
@@ -138,6 +172,9 @@ public class ApiClient {
     }
 
     public String call(String method, String path, Object bodyObj, Map<String, String> query) throws ApiException {
+        if (localMode && localEngine != null) {
+            return localEngine.handle(method, path, bodyObj, query);
+        }
         HttpUrl base = HttpUrl.parse(resolve(path));
         if (base == null) throw new ApiException("服务器地址无效：" + server, 0, false, false, false);
         HttpUrl.Builder ub = base.newBuilder();
@@ -239,6 +276,20 @@ public class ApiClient {
     }
 
     public Models.BackgroundUploadResponse uploadBackground(File file) throws ApiException {
+        if (localMode) {
+            try {
+                byte[] data = java.nio.file.Files.readAllBytes(file.toPath());
+                if (data.length > 12 * 1024 * 1024) throw new ApiException("图片超过 12MB 限制", 400, false, false, false);
+                JsonObject payload = new JsonObject();
+                payload.addProperty("image", android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP));
+                String text = call("POST", "/api/settings/ui/background", payload, null);
+                Models.BackgroundUploadResponse out = parse(text, Models.BackgroundUploadResponse.class);
+                if (out == null) throw new ApiException("上传响应为空");
+                return out;
+            } catch (IOException e) {
+                throw new ApiException("上传失败：" + safeMessage(e), 0, false, false, false);
+            }
+        }
         MediaType mt;
         String lower = file.getName().toLowerCase();
         if (lower.endsWith(".png")) mt = MediaType.parse("image/png");

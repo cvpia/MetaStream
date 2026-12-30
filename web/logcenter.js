@@ -47,7 +47,7 @@
     if (!root) return () => {};
     const $ = (s) => root.querySelector(s);
     let offset = 0, limit = 60, timer = null, alive = true, lastCfg = null;
-    const cats = ['http', 'audit', 'jying', 'transfer', 'offline', 'autoplan', 'library', 'play', 'logs', 'system', 'legacy', 'panic'];
+    const cats = ['http', 'audit', 'cue', 'transfer', 'offline', 'autoplan', 'library', 'play', 'logs', 'system', 'legacy', 'panic'];
 
     function renderStats(data) {
       const st = (data && data.stats) || {};

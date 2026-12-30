@@ -24,6 +24,7 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import app.metastream.core.ApiException;
+import app.metastream.core.AppLock;
 import app.metastream.core.Core;
 import app.metastream.core.Fmt;
 import app.metastream.core.Models;
@@ -54,6 +55,7 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
     private TvSearchPane searchPane;
     private TvSettingsPane settingsPane;
     private View currentPaneView;
+    private int bootGen = 0;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable uiListener = this::onUiChanged;
     private ActivityResultLauncher<String[]> imagePicker;
@@ -74,11 +76,7 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
         core.api.setOnUnauthorized(() -> core.main(() -> {
             if (mainShell != null) {
                 mainShell = null;
-                currentPaneView = null;
-                discoverPane = null;
-                libraryPane = null;
-                searchPane = null;
-                settingsPane = null;
+                resetPanes();
                 core.resetSession();
                 showAuth(false);
                 Ui.toast(this, "登录已失效，请重新登录");
@@ -89,7 +87,126 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
         TvUi.applyRootBg(root);
         setContentView(root);
         applyIntentTab(getIntent());
-        bootFlow();
+        if (AppLock.isEnabled(this) && !AppLock.isUnlocked()) showAppLock();
+        else bootFlow();
+    }
+
+    /** Device-local launch lock on TV: password only, entered with the remote via the on-screen keypad. */
+    private void showAppLock() {
+        mainShell = null;
+        resetPanes();
+        resetAuthFlow();
+        root.removeAllViews();
+        TvUi.applyTheme();
+        TvUi.applyRootBg(root);
+        LinearLayout center = TvUi.vbox(this);
+        center.setGravity(Gravity.CENTER);
+        LinearLayout panel = TvUi.card(this);
+        panel.setPadding(TvUi.dp(30), TvUi.dp(24), TvUi.dp(30), TvUi.dp(22));
+        panel.setLayoutParams(new LinearLayout.LayoutParams(Math.min((int) (TvUi.screenW() * 0.7f), TvUi.dp(760)), ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout head = TvUi.hbox(this);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(app.metastream.tv.R.drawable.ic_launcher);
+        head.addView(logo, new LinearLayout.LayoutParams(TvUi.dp(54), TvUi.dp(54)));
+        LinearLayout ht = TvUi.vbox(this);
+        ht.setPadding(TvUi.dp(14), 0, 0, 0);
+        ht.addView(TvUi.tv(this, "MetaStream TV 已锁定", 26, TvUi.TEXT, true));
+        ht.addView(TvUi.hint(this, "请用遥控器方向键选择下方键盘，按确定键输入解锁密码"));
+        head.addView(ht);
+        panel.addView(head);
+        panel.addView(TvUi.vgap(this, 14));
+
+        final StringBuilder pw = new StringBuilder();
+        final TextView mask = TvUi.tv(this, "尚未输入密码", 20, TvUi.MUTED, true);
+        mask.setGravity(Gravity.CENTER);
+        mask.setPadding(TvUi.dp(12), TvUi.dp(12), TvUi.dp(12), TvUi.dp(12));
+        mask.setBackground(Ui.roundRectStroke(this, TvUi.PANEL2, Ui.alpha(TvUi.MUTED, 0.35f), 12, 1));
+        panel.addView(mask, TvUi.matchWrap());
+        final TextView err = TvUi.tv(this, "", 15, 0xFFE5484D, false);
+        err.setGravity(Gravity.CENTER);
+        err.setPadding(0, TvUi.dp(8), 0, 0);
+        panel.addView(err, TvUi.matchWrap());
+
+        final Runnable refreshMask = () -> {
+            if (pw.length() == 0) {
+                mask.setText("尚未输入密码");
+                mask.setTextColor(TvUi.MUTED);
+            } else {
+                StringBuilder dots = new StringBuilder();
+                for (int i = 0; i < pw.length(); i++) dots.append("●");
+                mask.setText(dots.toString());
+                mask.setTextColor(TvUi.TEXT);
+            }
+        };
+        final Runnable doUnlock = () -> {
+            if (pw.length() == 0) {
+                err.setText("请输入解锁密码");
+                return;
+            }
+            if (AppLock.verify(this, pw.toString())) {
+                AppLock.setUnlocked(true);
+                bootFlow();
+            } else {
+                pw.setLength(0);
+                refreshMask.run();
+                err.setText("解锁密码错误，请重新输入");
+            }
+        };
+
+        // 电视遥控器无法可靠唤起软键盘，使用屏幕键盘；包含数字与字母，支持任意密码。
+        String[][] rows = {
+                {"1", "2", "3", "4", "5", "6", "7"},
+                {"8", "9", "0", "a", "b", "c", "d"},
+                {"e", "f", "g", "h", "i", "j", "k"},
+                {"l", "m", "n", "o", "p", "q", "r"},
+                {"s", "t", "u", "v", "w", "x", "y"},
+                {"z", "清空", "删除"}
+        };
+        LinearLayout pad = TvUi.vbox(this);
+        pad.setGravity(Gravity.CENTER_HORIZONTAL);
+        for (String[] rowKeys : rows) {
+            LinearLayout row = TvUi.hbox(this);
+            row.setGravity(Gravity.CENTER);
+            for (final String k : rowKeys) {
+                TextView b = TvUi.btn(this, k, false, v -> {
+                    if ("清空".equals(k)) {
+                        pw.setLength(0);
+                    } else if ("删除".equals(k)) {
+                        if (pw.length() > 0) pw.deleteCharAt(pw.length() - 1);
+                    } else if (pw.length() < 64) {
+                        pw.append(k);
+                    }
+                    err.setText("");
+                    refreshMask.run();
+                });
+                int wide = k.length() > 1 ? TvUi.dp(128) : TvUi.dp(88);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(wide, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(TvUi.dp(4), TvUi.dp(3), TvUi.dp(4), TvUi.dp(3));
+                row.addView(b, lp);
+            }
+            panel.addView(row);
+        }
+        panel.addView(TvUi.vgap(this, 12));
+        LinearLayout actions = TvUi.hbox(this);
+        actions.setGravity(Gravity.CENTER);
+        TextView unlock = TvUi.btn(this, "解锁", true, v -> doUnlock.run());
+        unlock.setPadding(TvUi.dp(48), TvUi.dp(10), TvUi.dp(48), TvUi.dp(10));
+        actions.addView(unlock);
+        panel.addView(actions, TvUi.matchWrap());
+
+        center.addView(panel);
+        root.addView(TvUi.scroll(this, center), new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        panel.post(() -> {
+            View f = TvUi.firstFocusable(panel);
+            if (f != null) f.requestFocus();
+        });
+    }
+
+    /** Locks immediately (used by the 访问安全 settings card) and shows the lock screen. */
+    @Override
+    public void lockNow() {
+        AppLock.setUnlocked(false);
+        showAppLock();
     }
 
     private void applyIntentTab(Intent intent) {
@@ -183,7 +300,56 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
     // ------------------------------------------------------------------
     // Boot / auth
     // ------------------------------------------------------------------
+    /**
+     * Drops every pane instance when the shell is rebuilt (theme change, mode switch, logout).
+     * Pane views are still parented to the old content host; reusing them would throw on addView
+     * or keep stale data from the previous runtime mode.
+     */
+    private void resetPanes() {
+        if (settingsPane != null) {
+            try {
+                settingsPane.onHidden();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        discoverPane = null;
+        libraryPane = null;
+        searchPane = null;
+        settingsPane = null;
+        currentPaneView = null;
+    }
+
     public void bootFlow() {
+        if (AppLock.isEnabled(this) && !AppLock.isUnlocked()) {
+            showAppLock();
+            return;
+        }
+        final int gen = ++bootGen;
+        if (!core.api.hasModeChoice()) {
+            showModeChooser();
+            return;
+        }
+        if (core.isLocalMode()) {
+            showLoading("正在加载本地独立模式…");
+            core.async(() -> {
+                core.refreshAuth();
+                return core.refreshBoot();
+            }, new Core.Cb<Models.Bootstrap>() {
+                @Override
+                public void ok(Models.Bootstrap b) {
+                    if (gen != bootGen || isFinishing() || isDestroyed()) return;
+                    showMain();
+                }
+
+                @Override
+                public void fail(ApiException e) {
+                    if (gen != bootGen || isFinishing() || isDestroyed()) return;
+                    showMain();
+                    Ui.toast(TvMainActivity.this, "本地模式加载失败：" + Ui.errText(e));
+                }
+            });
+            return;
+        }
         showLoading("正在连接服务器…");
         core.async(() -> {
             Models.AuthStatus st = core.refreshAuth();
@@ -200,6 +366,7 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
         }, new Core.Cb<Models.AuthStatus>() {
             @Override
             public void ok(Models.AuthStatus st) {
+                if (gen != bootGen || isFinishing() || isDestroyed()) return;
                 if (st != null && st.authenticated && core.user() != null) showMain();
                 else if (st != null && (st.setupRequired || !st.configured)) showAuth(true);
                 else showAuth(false);
@@ -207,14 +374,52 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
 
             @Override
             public void fail(ApiException e) {
+                if (gen != bootGen || isFinishing() || isDestroyed()) return;
                 showServerSetup(Ui.errText(e));
             }
         });
     }
 
+    /** First-install choice on TV: connect to the Go server or run fully locally. */
+    private void showModeChooser() {
+        mainShell = null;
+        resetPanes();
+        resetAuthFlow();
+        AppLock.cancelBiometric();
+        root.removeAllViews();
+        TvUi.applyTheme();
+        TvUi.applyRootBg(root);
+        LinearLayout center = TvUi.vbox(this);
+        center.setGravity(Gravity.CENTER);
+        LinearLayout panel = TvUi.card(this);
+        panel.setPadding(TvUi.dp(30), TvUi.dp(26), TvUi.dp(30), TvUi.dp(24));
+        panel.setLayoutParams(new LinearLayout.LayoutParams(Math.min((int) (TvUi.screenW() * 0.62f), TvUi.dp(660)), ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout head = TvUi.hbox(this);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(app.metastream.tv.R.drawable.ic_launcher);
+        head.addView(logo, new LinearLayout.LayoutParams(TvUi.dp(56), TvUi.dp(56)));
+        LinearLayout ht = TvUi.vbox(this);
+        ht.setPadding(TvUi.dp(14), 0, 0, 0);
+        ht.addView(TvUi.tv(this, "MetaStream TV", 28, TvUi.TEXT, true));
+        ht.addView(TvUi.hint(this, "首次安装，请选择运行方式"));
+        head.addView(ht);
+        panel.addView(head);
+        panel.addView(TvUi.vgap(this, 18));
+        LinearLayout cards = TvModeCards.build(this, core.isLocalMode(), false, local -> {
+            core.setLocalMode(local);
+            if (local) bootFlow();
+            else showServerSetup(null);
+        });
+        panel.addView(cards);
+        center.addView(panel);
+        root.addView(TvUi.scroll(this, center), new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        View first = TvUi.firstFocusable(cards);
+        if (first != null) first.post(first::requestFocus);
+    }
+
     private void showLoading(String text) {
         mainShell = null;
-        currentPaneView = null;
+        resetPanes();
         resetAuthFlow();
         root.removeAllViews();
         TvUi.applyTheme();
@@ -229,10 +434,15 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
         root.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+    public void openServerSetup() {
+        showServerSetup(null);
+    }
+
     private void showServerSetup(String error) {
         mainShell = null;
-        currentPaneView = null;
+        resetPanes();
         resetAuthFlow();
+        AppLock.cancelBiometric();
         root.removeAllViews();
         TvUi.applyTheme();
         TvUi.applyRootBg(root);
@@ -253,7 +463,7 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
         panel.addView(head);
         panel.addView(TvUi.vgap(this, 18));
         panel.addView(TvUi.label(this, "服务器地址"));
-        EditText et = TvUi.inputUri(this, "http://192.168.1.10:8080", core.api.getServer());
+        EditText et = TvUi.inputUri(this, "http://192.168.1.10:8080", core.api.hasSavedServer() ? core.api.getServer() : "");
         panel.addView(et);
         TextView hint = TvUi.hint(this, "请输入局域网或公网地址，例如 http://192.168.31.178:8080 或 https://media.example.com。电视需能访问该地址。");
         hint.setPadding(0, TvUi.dp(8), 0, TvUi.dp(4));
@@ -290,8 +500,9 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
 
     private void showAuth(boolean setup) {
         mainShell = null;
-        currentPaneView = null;
+        resetPanes();
         resetAuthFlow();
+        AppLock.cancelBiometric();
         root.removeAllViews();
         TvUi.applyTheme();
         TvUi.applyRootBg(root);
@@ -580,6 +791,7 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
     // ------------------------------------------------------------------
     private void showMain() {
         resetAuthFlow();
+        resetPanes();
         root.removeAllViews();
         TvUi.applyTheme();
         TvUi.applyRootBg(root);
@@ -719,6 +931,7 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
             settingsPane.onShown();
         }
         contentHost.removeAllViews();
+        if (next.getParent() instanceof ViewGroup) ((ViewGroup) next.getParent()).removeView(next);
         contentHost.addView(next, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         currentPaneView = next;
         styleRail();
@@ -760,8 +973,8 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
         if (railInfo == null) return;
         Models.UserView u = core.user();
         String role = u == null ? "" : " · " + u.username + "（" + Fmt.roleLabel(u.role) + "）";
-        String server = core.api.getServer().replaceFirst("^https?://", "");
-        railInfo.setText(server + role + "\n" + (core.boot != null ? "v" + core.boot.version : ""));
+        String server = core.isLocalMode() ? "本地独立模式" : core.api.getServer().replaceFirst("^https?://", "");
+        railInfo.setText(server + (core.isLocalMode() ? "" : role) + "\n" + (core.boot != null ? "v" + core.boot.version : ""));
     }
 
     @Override
@@ -814,11 +1027,7 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
         }, new Core.Cb<Boolean>() {
             @Override
             public void ok(Boolean x) {
-                discoverPane = null;
-                libraryPane = null;
-                searchPane = null;
-                settingsPane = null;
-                currentPaneView = null;
+                resetPanes();
                 showAuth(false);
                 Ui.toast(TvMainActivity.this, "已退出登录");
             }

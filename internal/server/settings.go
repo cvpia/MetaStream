@@ -9,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"meta/internal/cuegateway"
 	"meta/internal/media"
 	"meta/internal/pan115"
+	"meta/internal/pansou"
 	"meta/internal/store"
 	"meta/internal/tmdb"
 )
@@ -21,22 +23,30 @@ type bootstrapResp struct {
 	Version string     `json:"version"`
 	UI      store.UI   `json:"ui"`
 	TMDB    store.TMDB `json:"tmdb"`
-	JYing   struct {
-		BaseURL     string `json:"baseUrl"`
-		Username    string `json:"username"`
-		HasPassword bool   `json:"hasPassword"`
-	} `json:"jying"`
+	Cue     struct {
+		BaseURL  string `json:"baseUrl"`
+		HasToken bool   `json:"hasToken"`
+		Primary  string `json:"primary"`
+		Fallback string `json:"fallback"`
+	} `json:"cue"`
+	PanSou struct {
+		BaseURL       string `json:"baseUrl"`
+		EffectiveBase string `json:"effectiveBaseUrl"`
+		DefaultBase   string `json:"defaultBaseUrl"`
+		HasToken      bool   `json:"hasToken"`
+		Disabled      bool   `json:"disabled"`
+	} `json:"pansou"`
 	Pan115 struct {
 		HasCookie bool              `json:"hasCookie"`
 		Account   *store.Account115 `json:"account"`
 		Cookie    string            `json:"cookie"`
 	} `json:"pan115"`
-	Play         store.Play      `json:"play"`
-	Mount        string          `json:"mount"`
-	CategoryMode string          `json:"categoryMode"`
-	HW           *store.HWCache  `json:"hw"`
-	LibraryCount int             `json:"libraryCount"`
-	AutoPlan     store.AutoPlan  `json:"autoPlan"`
+	Play         store.Play     `json:"play"`
+	Mount        string         `json:"mount"`
+	CategoryMode string         `json:"categoryMode"`
+	HW           *store.HWCache `json:"hw"`
+	LibraryCount int            `json:"libraryCount"`
+	AutoPlan     store.AutoPlan `json:"autoPlan"`
 }
 
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
@@ -47,9 +57,15 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		Mount: cfg.Mount, CategoryMode: cfg.CategoryMode,
 		LibraryCount: len(snap.Library), AutoPlan: cfg.AutoPlan,
 	}
-	resp.JYing.BaseURL = cfg.JYing.BaseURL
-	resp.JYing.Username = cfg.JYing.Username
-	resp.JYing.HasPassword = cfg.JYing.Password != ""
+	resp.Cue.BaseURL = cfg.Cue.BaseURL
+	resp.Cue.HasToken = cfg.Cue.Token != ""
+	resp.Cue.Primary = cuegateway.PrimaryGateway
+	resp.Cue.Fallback = cuegateway.FallbackGateway
+	resp.PanSou.BaseURL = cfg.PanSou.BaseURL
+	resp.PanSou.EffectiveBase = pansou.EffectiveBase(cfg.PanSou.BaseURL, cfg.PanSou.Disabled)
+	resp.PanSou.DefaultBase = pansou.DefaultBaseURL
+	resp.PanSou.HasToken = cfg.PanSou.Token != ""
+	resp.PanSou.Disabled = cfg.PanSou.Disabled
 	resp.Pan115.HasCookie = strings.TrimSpace(cfg.Pan115.Cookie) != ""
 	resp.Pan115.Account = cfg.Pan115.Account
 	resp.Pan115.Cookie = cfg.Pan115.Cookie
@@ -57,9 +73,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		// Non-admin accounts never receive backend credentials, cookies or
 		// auto-plan rules; they only need UI and playback defaults.
 		resp.TMDB = store.TMDB{}
-		resp.JYing.BaseURL = ""
-		resp.JYing.Username = ""
-		resp.JYing.HasPassword = false
+		resp.Cue.BaseURL = ""
+		resp.Cue.HasToken = false
+		resp.PanSou.BaseURL = ""
+		resp.PanSou.EffectiveBase = ""
+		resp.PanSou.HasToken = false
+		resp.PanSou.Disabled = false
 		resp.Pan115.HasCookie = false
 		resp.Pan115.Account = nil
 		resp.Pan115.Cookie = ""
@@ -170,49 +189,102 @@ func (s *Server) handleSaveTMDB(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "tmdb": s.cfg().TMDB})
 }
 
-func (s *Server) handleSaveJYing(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSaveCue(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		BaseURL  string `json:"baseUrl"`
-		Username string `json:"username"`
-		Password string `json:"password"`
+		BaseURL string `json:"baseUrl"`
+		Token   string `json:"token"`
 	}
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	user := strings.TrimSpace(in.Username)
-	if user == "" {
-		writeErr(w, 400, "请输入聚影账号（用户名或邮箱）")
+	base := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+	if base != "" && !strings.HasPrefix(base, "https://") {
+		writeErr(w, 400, "自定义网关地址须使用 https://")
 		return
 	}
-	if in.Password == "" && s.cfg().JYing.Password == "" {
-		writeErr(w, 400, "请输入聚影登录密码")
-		return
-	}
-	// Saving credentials never contacts jying: the account is only used when
-	// the user explicitly clicks "查找 115 资源".
+	// Saving gateway settings never contacts the gateway; changes take effect
+	// on the next explicit resource lookup.
 	_ = s.st.Update(func(d *store.Data) {
-		base := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
-		if base == "" {
-			base = "https://www.jying.top"
-		}
-		changed := d.Config.JYing.Username != user || d.Config.JYing.BaseURL != base || (in.Password != "" && d.Config.JYing.Password != in.Password)
-		d.Config.JYing.BaseURL = base
-		d.Config.JYing.Username = user
-		if in.Password != "" {
-			d.Config.JYing.Password = in.Password
-		}
-		if changed {
-			// credentials changed: drop cached session, re-login lazily on next find
-			d.Config.JYing.Token = ""
-			d.Config.JYing.CSRF = ""
-			d.Config.JYing.LoginAt = time.Time{}
-		}
+		d.Config.Cue.BaseURL = base
+		d.Config.Cue.Token = strings.TrimSpace(in.Token)
 	})
-	// Credentials or endpoint may have changed: drop cached find results.
 	s.clearFindCache()
-	s.log().Info("audit", "聚影账号配置已保存", map[string]any{"username": user, "baseUrl": s.cfg().JYing.BaseURL, "ip": clientIP(r), "requestId": requestIDFrom(r)})
-	writeJSON(w, 200, map[string]any{"ok": true, "saved": true, "message": "聚影账号已保存（不会立即登录，点击「查找 115 资源」时才会使用）"})
+	s.log().Info("audit", "Cue 网关配置已保存", map[string]any{"baseUrl": base, "hasToken": in.Token != "", "ip": clientIP(r), "requestId": requestIDFrom(r)})
+	writeJSON(w, 200, map[string]any{"ok": true, "saved": true, "message": "Cue 网关配置已保存（内置主备镜像自动故障切换）"})
+}
+
+func (s *Server) handleSavePanSou(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		BaseURL    string `json:"baseUrl"`
+		Token      string `json:"token"`
+		ClearToken bool   `json:"clearToken"`
+		Disabled   bool   `json:"disabled"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	base := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+	if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		writeErr(w, 400, "PanSou 地址须以 http:// 或 https:// 开头")
+		return
+	}
+	token := strings.TrimSpace(in.Token)
+	// 禁用开关优先；留空地址且未禁用时回落到内置公共盘搜。
+	// 令牌留空表示保持已保存的令牌，只有显式 clearToken 才清除，避免改地址/开关时误清空授权。
+	_ = s.st.Update(func(d *store.Data) {
+		d.Config.PanSou.BaseURL = base
+		if in.ClearToken {
+			d.Config.PanSou.Token = ""
+		} else if token != "" {
+			d.Config.PanSou.Token = token
+		}
+		d.Config.PanSou.Disabled = in.Disabled
+	})
+	s.clearFindCache()
+	effective := pansou.EffectiveBase(base, in.Disabled)
+	msg := "PanSou 配置已保存"
+	if effective == "" {
+		msg = "PanSou 已禁用"
+	} else if base == "" {
+		msg = "PanSou 配置已保存，使用内置地址 " + effective
+	}
+	hasToken := s.cfg().PanSou.Token != ""
+	s.log().Info("audit", "PanSou 配置已保存", map[string]any{
+		"baseUrl": base, "effectiveBase": effective, "disabled": in.Disabled,
+		"hasToken": hasToken, "ip": clientIP(r), "requestId": requestIDFrom(r),
+	})
+	writeJSON(w, 200, map[string]any{"ok": true, "saved": true, "message": msg, "effectiveBaseUrl": effective})
+}
+
+func (s *Server) handleTestPanSou(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfg().PanSou
+	var in struct {
+		BaseURL  string `json:"baseUrl"`
+		Token    string `json:"token"`
+		Disabled *bool  `json:"disabled"`
+	}
+	if err := decodeBody(r, &in); err == nil {
+		if v := strings.TrimSpace(in.BaseURL); v != "" {
+			cfg.BaseURL = v
+			cfg.Disabled = false
+		}
+		if v := strings.TrimSpace(in.Token); v != "" {
+			cfg.Token = v
+		}
+		if in.Disabled != nil {
+			cfg.Disabled = *in.Disabled
+		}
+	}
+	cl := pansou.New(pansou.EffectiveBase(cfg.BaseURL, cfg.Disabled), cfg.Token)
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	if err := cl.Health(ctx); err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "message": "PanSou 连接正常"})
 }
 
 func (s *Server) handleSavePlay(w http.ResponseWriter, r *http.Request) {

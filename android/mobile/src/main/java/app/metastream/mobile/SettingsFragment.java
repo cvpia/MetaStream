@@ -3,6 +3,7 @@ package app.metastream.mobile;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -11,6 +12,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.util.Base64;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.LayoutInflater;
@@ -30,6 +32,7 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.SwitchCompat;
 import androidx.fragment.app.Fragment;
 import app.metastream.core.ApiClient;
+import app.metastream.core.AppLock;
 import app.metastream.core.ApiException;
 import app.metastream.core.Core;
 import app.metastream.core.Fmt;
@@ -37,6 +40,8 @@ import app.metastream.core.Models;
 import app.metastream.core.R;
 import app.metastream.core.Ui;
 import com.google.android.material.button.MaterialButton;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -51,16 +56,16 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Native settings for phone: admin gets all server panes (appearance, 115, jying, TMDB,
- * playback & HW accel, dirs, autoplan, accounts, security, logs, about, server address);
+ * Native settings for phone: admin gets all server panes (appearance, 115, Cue gateway, TMDB,
+ * playback & HW accel, dirs, autoplan, accounts, security, logs, about, server address, local mode);
  * non-admin gets personal profile settings. Mirrors web device-shared + autoplan + logcenter.
  */
 public class SettingsFragment extends Fragment {
     /** Optional pane to open when the settings tab is shown (set before navigating). */
     public static String pendingTab = null;
 
-    private static final String[] TABS = {"appearance", "pan115", "jying", "tmdb", "play", "dirs", "autoplan", "accounts", "security", "logs", "about", "server"};
-    private static final String[] TAB_LABELS = {"外观皮肤", "115 网盘", "聚影账号", "TMDB 与代理", "播放与加速", "目录分类", "自动转存", "账号管理", "访问安全", "日志中心", "关于", "服务器地址"};
+    private static final String[] TABS = {"appearance", "pan115", "cue", "pansou", "tmdb", "play", "dirs", "autoplan", "accounts", "security", "logs", "about", "server"};
+    private static final String[] TAB_LABELS = {"外观皮肤", "115 网盘", "Cue 检索网关", "PanSou 搜索", "TMDB 与代理", "播放与 STRM", "目录分类", "自动转存", "账号管理", "访问安全", "日志中心", "关于", "运行模式"};
 
     private Core core;
     private MainActivity host;
@@ -90,21 +95,34 @@ public class SettingsFragment extends Fragment {
     private boolean qrActive = false;
     private boolean qrExpired = false;
     private boolean qrShow = false;
+    private String qrRenderedKey = "";
     private int qrGen = 0;
     private FrameLayout qrFrameBox;
     private TextView qrStatusTv;
     private MaterialButton qrStartBtn;
+    /** 防止 renderTab / onResume 重复投递 qrTick 导致多条并发轮询链同时换票。 */
+    private boolean qrTickInFlight = false;
 
     private final Runnable qrTick = new Runnable() {
         @Override
         public void run() {
-            if (!attached || !qrActive || qrUid.isEmpty() || !"pan115".equals(tab)) return;
+            if (!attached || !qrActive || qrUid.isEmpty() || !"pan115".equals(tab)) {
+                qrTickInFlight = false;
+                return;
+            }
+            if (qrTickInFlight) {
+                handler.postDelayed(qrTick, 600);
+                return;
+            }
+            qrTickInFlight = true;
             final String uid = qrUid;
             final int gen = qrGen;
             core.async(() -> core.meta.qrStatus(uid), new Core.Cb<Models.QRStatus>() {
                 @Override
                 public void ok(Models.QRStatus r) {
-                    if (gen != qrGen || !isAdded()) return;
+                    qrTickInFlight = false;
+                    if (gen != qrGen || !isAdded() || !attached) return;
+                    if (!qrActive || qrUid.isEmpty()) return;
                     if (r == null) {
                         handler.postDelayed(qrTick, 1000);
                         return;
@@ -113,12 +131,12 @@ public class SettingsFragment extends Fragment {
                         qrStatusText = !isEmpty(r.msg) ? r.msg : "等待手机扫码…";
                         qrStatusKind = 0;
                         updateQrWidgets();
-                        handler.postDelayed(qrTick, r.retry ? 800 : 250);
+                        handler.postDelayed(qrTick, r.retry ? 1000 : 800);
                     } else if (r.status == 1) {
                         qrStatusText = "已扫码，请在手机 115 上点击「确认登录」";
                         qrStatusKind = 1;
                         updateQrWidgets();
-                        handler.postDelayed(qrTick, 250);
+                        handler.postDelayed(qrTick, 500);
                     } else if (r.status == 2 && r.done) {
                         qrActive = false;
                         qrUid = "";
@@ -126,6 +144,12 @@ public class SettingsFragment extends Fragment {
                         qrImageUrl = "";
                         qrStatusText = "登录成功，正在保存 Cookie 与账号信息…";
                         qrStatusKind = 1;
+                        // 先乐观更新内存里的登录态：即使紧接着那次 /api/bootstrap 刷新失败或很慢，
+                        // 界面也不会再闪回“尚未登录 115 网盘”。
+                        if (core.boot != null && core.boot.pan115 != null) {
+                            core.boot.pan115.hasCookie = true;
+                            if (r.account != null) core.boot.pan115.account = r.account;
+                        }
                         updateQrWidgets();
                         finishQrLogin();
                     } else if (r.status == -1 || r.status == -2) {
@@ -140,13 +164,15 @@ public class SettingsFragment extends Fragment {
                         qrStatusText = !isEmpty(r.msg) ? r.msg : "等待扫码…";
                         qrStatusKind = 0;
                         updateQrWidgets();
-                        handler.postDelayed(qrTick, 400);
+                        handler.postDelayed(qrTick, 800);
                     }
                 }
 
                 @Override
                 public void fail(ApiException e) {
+                    qrTickInFlight = false;
                     if (gen != qrGen || !isAdded()) return;
+                    if (!qrActive) return;
                     qrStatusText = Ui.errText(e);
                     qrStatusKind = 2;
                     updateQrWidgets();
@@ -248,17 +274,21 @@ public class SettingsFragment extends Fragment {
             tab = pendingTab;
             pendingTab = null;
         }
-        if (!core.isAdmin()) tab = "profile";
+        if (!core.isLocalMode() && !core.isAdmin()) {
+            tab = "profile";
+        }
         rootCol = Widgets.vbox(act);
         rootCol.setBackgroundColor(Widgets.bg());
         rootCol.setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        if (core.isAdmin()) {
+        if (core.isLocalMode() || core.isAdmin()) {
             LinearLayout hdr = Widgets.vbox(act);
             hdr.setBackgroundColor(Widgets.barBg());
             LinearLayout head = Widgets.vbox(act);
             head.setPadding(Widgets.dp(16), Widgets.dp(12), Widgets.dp(16), Widgets.dp(4));
             head.addView(Widgets.tv(act, "系统设置", 18, Widgets.text(), true));
-            head.addView(Widgets.hint(act, "所有配置保存在服务器端，手机 · TV · 网页三端共用"));
+            head.addView(Widgets.hint(act, core.isLocalMode()
+                    ? "本地独立模式 · 本机直连 115、Cue 与 PanSou，SQLite 影视库与 STRM 文件保存在本机"
+                    : "所有配置保存在服务器端，手机 · TV · 网页三端共用"));
             hdr.addView(head);
             tabRow = Widgets.chipRow(act);
             tabRow.setPadding(Widgets.dp(12), Widgets.dp(4), Widgets.dp(12), Widgets.dp(4));
@@ -309,7 +339,7 @@ public class SettingsFragment extends Fragment {
         super.onResume();
         attached = true;
         if (core.isAdmin() && "autoplan".equals(tab) && apGet != null) startApPoll();
-        if (core.isAdmin() && "pan115".equals(tab) && qrActive && !qrUid.isEmpty()) handler.post(qrTick);
+        if (core.isAdmin() && "pan115".equals(tab) && qrActive && !qrUid.isEmpty() && !qrTickInFlight) handler.post(qrTick);
     }
 
     @Override
@@ -327,6 +357,7 @@ public class SettingsFragment extends Fragment {
         handler.removeCallbacksAndMessages(null);
         qrGen++;
         qrActive = false;
+        qrRenderedKey = "";
         super.onDestroyView();
     }
 
@@ -546,6 +577,25 @@ public class SettingsFragment extends Fragment {
         apHistoryBox = null;
         rfNameEt = null;
         logQEt = null;
+        if (core.isLocalMode()) {
+            switch (tab) {
+                case "pan115": renderPan115(); break;
+                case "cue": renderCue(); break;
+                case "pansou": renderPansou(); break;
+                case "play": renderPlay(); break;
+                case "about": renderAbout(); break;
+                case "server": renderServer(); break;
+                case "tmdb": renderTmdb(); break;
+                case "dirs": renderDirs(); break;
+                case "autoplan": renderAutoPlan(); break;
+                case "accounts": renderLocalAccounts(); break;
+                case "security": renderLocalSecurity(); break;
+                case "logs": renderLocalLogs(); break;
+                case "appearance":
+                default: renderAppearance(); break;
+            }
+            return;
+        }
         if (!core.isAdmin()) {
             renderProfile();
             return;
@@ -553,7 +603,8 @@ public class SettingsFragment extends Fragment {
         switch (tab) {
             case "appearance": renderAppearance(); break;
             case "pan115": renderPan115(); break;
-            case "jying": renderJying(); break;
+            case "cue": renderCue(); break;
+            case "pansou": renderPansou(); break;
             case "tmdb": renderTmdb(); break;
             case "play": renderPlay(); break;
             case "dirs": renderDirs(); break;
@@ -683,7 +734,194 @@ public class SettingsFragment extends Fragment {
     // ------------------------------------------------------------------
     // Server address
     // ------------------------------------------------------------------
+    /** Local mode keeps the exact same tab list as server mode; server-only panes explain themselves. */
+    private void renderServerFeature(String title, String desc) {
+        LinearLayout c = card(title, desc);
+        cardHint(c, "本地独立模式不连接 MetaStream 服务端，此项属于服务端配置；在「运行模式」切换为服务端媒体库后可在这里编辑。");
+    }
+
+    // ------------------------------------------------------------------
+    // Local-mode 访问安全 / 账号管理 / 日志中心
+    // ------------------------------------------------------------------
+    private void renderLocalSecurity() {
+        final boolean enabled = AppLock.isEnabled(act);
+        LinearLayout c = card("启动锁", "本地独立模式的访问安全：启动 App 时需要输入这里设置的解锁密码；密码只保存在本机。");
+        c.addView(switchRow("启用启动锁", "开启后每次启动 App 需要输入解锁密码；关闭后直接进入。", enabled, true, v -> {
+            if (!v) {
+                AppLock.disable(act);
+                toast("启动锁已关闭");
+                renderTab();
+            } else if (AppLock.setEnabled(act, true)) {
+                toast("启动锁已开启");
+                renderTab();
+            } else {
+                toast("请先在下方设置解锁密码（设置后自动启用）");
+                renderTab();
+            }
+        }));
+        final EditText pw1 = Widgets.password(act, "4–64 位解锁密码（数字或字母）", "");
+        final EditText pw2 = Widgets.password(act, "再次输入解锁密码", "");
+        field(c, AppLock.hasPassword(act) ? "修改解锁密码 · 新密码" : "设置解锁密码", pw1);
+        field(c, "确认密码", pw2);
+        Widgets.Flow f = actions(c);
+        flowBtn(f, AppLock.hasPassword(act) ? "保存新密码" : "设置密码并启用", true, v -> {
+            String a = Ui.raw(pw1), b = Ui.raw(pw2);
+            if (a.length() < 4 || a.length() > 64) {
+                toast("解锁密码长度需为 4–64 位");
+                return;
+            }
+            if (!a.equals(b)) {
+                toast("两次输入的密码不一致");
+                return;
+            }
+            AppLock.setPassword(act, a);
+            pw1.setText("");
+            pw2.setText("");
+            toast("解锁密码已保存，启动锁已启用");
+            renderTab();
+        });
+        if (AppLock.hasPassword(act)) {
+            flowBtn(f, "立即验证并锁定", false, v -> {
+                if (host != null) host.lockNow();
+            });
+        }
+        cardHint(c, "解锁密码只保存在本机，不随服务端配置同步；忘记密码可在系统设置中清除本应用数据（会同时清除本地影视库与本地配置）。");
+    }
+
+    private void renderLocalAccounts() {
+        final Models.UserView u = core.user();
+        LinearLayout c = card("本机账号", "本地独立模式不连接 MetaStream 服务端，无需登录；当前设备只有一个本机管理员账号，拥有全部播放、检索、转存与设置权限。");
+        kvText(c, "用户名", u == null || isEmpty(u.username) ? "local" : u.username, Widgets.text());
+        kvText(c, "角色", "本机管理员", Widgets.text());
+        kvText(c, "播放视频", "✓ 已开通", Widgets.OK);
+        kvText(c, "发现页添加资源（查找 / 转存 / 115 云下载）", "✓ 已开通", Widgets.OK);
+        kvText(c, "115 CDN 302 直连播放", "✓ 已开通", Widgets.OK);
+        LinearLayout c2 = card("访问保护", "本地模式没有服务端账号体系，使用 App 启动锁保护本机媒体库与配置。");
+        kvText(c2, "启动锁", AppLock.isEnabled(act) ? "✓ 已开启（密码解锁）" : "未开启", AppLock.isEnabled(act) ? Widgets.OK : Widgets.muted());
+        Widgets.Flow f = actions(c2);
+        flowBtn(f, "前往访问安全设置", true, v -> {
+            tab = "security";
+            rebuildTabs();
+            renderTab();
+        });
+    }
+
+    private void renderLocalLogs() {
+        content.removeAllViews();
+        content.addView(Widgets.loading(act));
+        core.async(() -> core.api.getJson("/api/local/logs", ApiClient.map("limit", "200")), new Core.Cb<JsonObject>() {
+            @Override
+            public void ok(JsonObject r) {
+                if (!alive || !"logs".equals(tab)) return;
+                try {
+                    renderLocalLogsWith(r);
+                } catch (RuntimeException e) {
+                    // 渲染日志绝不能让 App 闪退：任何异常都改成页面上的错误提示。
+                    showLocalLogsError("渲染日志失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                }
+            }
+
+            @Override
+            public void fail(ApiException e) {
+                if (!alive || !"logs".equals(tab)) return;
+                showLocalLogsError("加载失败：" + Ui.errText(e));
+            }
+        });
+    }
+
+    private void showLocalLogsError(String msg) {
+        content.removeAllViews();
+        LinearLayout c = card("日志中心", "查看本机独立模式的运行日志（登录、检索、转存、自动转存、播放）。");
+        cardWarn(c, msg, Widgets.DANGER);
+        Widgets.Flow ef = actions(c);
+        flowBtn(ef, "重试", true, v -> renderLocalLogs());
+    }
+
+    private void renderLocalLogsWith(JsonObject r) {
+        content.removeAllViews();
+        JsonArray items = r != null && r.has("items") && r.get("items").isJsonArray() ? r.getAsJsonArray("items") : new JsonArray();
+        int total = 0;
+        try {
+            total = r != null && r.has("total") ? r.get("total").getAsInt() : items.size();
+        } catch (RuntimeException ignored) {
+            total = items.size();
+        }
+        // 注意：card() 已经把卡片挂到 content 上，不能再 content.addView(c)（会抛「child already has a parent」导致闪退）。
+        LinearLayout c = card("日志中心", "本机独立模式运行日志，保存在本机数据库中，最多保留 400 条。");
+        Widgets.Flow st = flow(c);
+        st.addView(Widgets.chip(act, "日志总数 " + total, false, null));
+        Widgets.Flow fa = actions(c);
+        flowBtn(fa, "刷新", false, v -> renderLocalLogs());
+        flowBtn(fa, "清空日志", false, v -> new AlertDialog.Builder(act).setTitle("清空日志").setMessage("确定清空本机的全部运行日志？")
+                .setNegativeButton("取消", null).setPositiveButton("清空", (d, w) -> core.async(() -> {
+                    core.api.call("DELETE", "/api/local/logs", null, null);
+                    return true;
+                }, new Core.Cb<Boolean>() {
+                    @Override public void ok(Boolean x) { toast("日志已清空"); renderLocalLogs(); }
+                    @Override public void fail(ApiException e) { toast("清空失败：" + Ui.errText(e)); }
+                })).show());
+        if (items.size() == 0) {
+            card("暂无日志", "扫码登录 115、检索资源、转存或执行自动转存后，这里会记录运行日志。");
+            return;
+        }
+        for (int i = 0; i < items.size(); i++) {
+            if (!items.get(i).isJsonObject()) continue;
+            JsonObject o = items.get(i).getAsJsonObject();
+            String lvl = localO(o, "level", "INFO");
+            String time = localO(o, "time", "");
+            String cat = localO(o, "category", "system");
+            String msg = localO(o, "message", "");
+            LinearLayout row = Widgets.vbox(act);
+            row.setBackground(Ui.roundRectStroke(act, Widgets.panel(), Widgets.border(), 10, 1));
+            row.setPadding(dp(10), dp(8), dp(10), dp(8));
+            LinearLayout.LayoutParams lp = Widgets.matchWrap();
+            lp.bottomMargin = dp(8);
+            row.setLayoutParams(lp);
+            LinearLayout top = Widgets.hbox(act);
+            TextView lt = Widgets.tv(act, lvl, 10.5f, "ERROR".equals(lvl) || "FATAL".equals(lvl) ? Widgets.DANGER : "WARN".equals(lvl) ? Widgets.WARN : Widgets.OK, true);
+            top.addView(lt);
+            top.addView(Widgets.hint(act, "  " + time + " · " + cat));
+            row.addView(top);
+            TextView mt = Widgets.tv(act, msg, 12.5f, Widgets.text(), false);
+            mt.setPadding(0, dp(3), 0, 0);
+            row.addView(mt);
+            content.addView(row);
+        }
+    }
+
+    private static String localO(JsonObject o, String key, String def) {
+        if (o == null || !o.has(key) || o.get(key).isJsonNull()) return def;
+        try {
+            return o.get(key).getAsString();
+        } catch (RuntimeException e) {
+            return def;
+        }
+    }
+
     private void renderServer() {
+        final boolean local = core.isLocalMode();
+        content.addView(ModeCards.build(act, local, true, toLocal -> {
+            if (toLocal == local) return;
+            if (toLocal) {
+                core.setLocalMode(true);
+                toast("已切换为本地独立模式");
+                if (host != null) host.bootFlow();
+            } else {
+                core.setLocalMode(false);
+                if (host != null) host.openServerSetup();
+            }
+        }));
+        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(1, dp(14));
+        View gapView = new View(act);
+        gapView.setLayoutParams(gap);
+        content.addView(gapView);
+
+        if (local) {
+            LinearLayout note = card("运行模式 · 本地独立模式", "当前不连接服务器：本机直连 115、Cue 网关与 PanSou，SQLite 影视库与 STRM 文件保存在本机，影视库页展示的就是本地媒体库。");
+            cardHint(note, "本地独立模式的全部设置都保存在本机：外观、115、Cue、PanSou、TMDB 与代理、播放与 STRM、目录分类、自动转存、账号、访问安全、日志均在本地生效；服务端地址与访问密钥在「播放与 STRM」中配置，只用于生成 .strm 的免库 302 播放地址。");
+            return;
+        }
+
         LinearLayout c = card("服务器地址", "修改手机要连接的 MetaStream 服务器。保存后会立即断开当前页面并重新连接新地址。");
         c.addView(Widgets.label(act, "当前正在连接"));
         TextView cur = Widgets.tv(act, core.api.getServer(), 13.5f, Widgets.text(), true);
@@ -715,6 +953,183 @@ public class SettingsFragment extends Fragment {
             et.setSelection(et.getText().length());
         });
         cardHint(c, "切换服务器不会清空原服务器上的数据（访问密码、115 账号、影视库都在服务器端）；新服务器需要单独输入密码。");
+    }
+
+    // ------------------------------------------------------------------
+    // Local-only mode: reuses the shared settings panes; only play/STRM and
+    // PanSou need local-specific forms.
+    // ------------------------------------------------------------------
+    private void renderLocalPlay() {
+        content.removeAllViews();
+        content.addView(Widgets.hint(act, "正在读取本地配置…"));
+        core.async(() -> {
+            try {
+                return core.meta.localStatus();
+            } catch (ApiException e) {
+                return new JsonObject();
+            }
+        }, new Core.Cb<JsonObject>() {
+            @Override
+            public void ok(JsonObject st) {
+                if (alive) renderLocalPlayWithStatus(st);
+            }
+
+            @Override
+            public void fail(ApiException e) {
+                if (alive) renderLocalPlayWithStatus(new JsonObject());
+            }
+        });
+    }
+
+    private String localStr(JsonObject o, String key, String def) {
+        if (o == null || !o.has(key) || o.get(key).isJsonNull()) return def;
+        try {
+            String v = o.get(key).getAsString();
+            return v == null || v.isEmpty() ? def : v;
+        } catch (RuntimeException e) {
+            return def;
+        }
+    }
+
+    private void renderLocalPlayWithStatus(JsonObject st) {
+        content.removeAllViews();
+        LinearLayout strmCard = card("STRM 302 地址与本地目录", "本地生成的 .strm 写入服务端免库取链地址 GET /api/play/raw/direct?path=...&key=...，服务端无需在库中登记该条目，但需登录 115 且设置访问密钥。本地独立模式播放完全在本机完成：115 直链 302 直连原画，播放器优先硬件解码、内置 FFmpeg 软解兜底；硬件解码不支持的编码由内置 FFmpeg 在本机软解，不依赖服务端（不做降分辨率转码）。");
+        final EditText strmServer = Widgets.input(act, "http://192.168.31.178:8080", localStr(st, "strmServer", core.api.getServer()), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        field(strmCard, "服务端 302 地址", strmServer);
+        final EditText strmKey = Widgets.password(act, "服务端访问密钥（key 参数）", localStr(st, "strmKey", ""));
+        field(strmCard, "访问密钥", strmKey);
+        final EditText strmDir = Widgets.input(act, "本机 STRM 保存目录", localStr(st, "strmDir", ""));
+        field(strmCard, "本机 STRM 目录", strmDir);
+        final EditText mount = Widgets.input(act, "MetaStream", localStr(st, "mount", "MetaStream"));
+        field(strmCard, "115 挂载目录名", mount);
+        cardHint(strmCard, "STRM 示例：" + localStr(st, "strmUrlSample", ""));
+        flowBtn(actions(strmCard), "保存本地配置", true, v -> {
+            try {
+                core.api.normalizeServer(Ui.str(strmServer));
+            } catch (IllegalArgumentException ex) {
+                toast("服务端地址格式不正确");
+                return;
+            }
+            core.async(() -> {
+                Map<String, Object> b = new LinkedHashMap<>();
+                b.put("strmServer", Ui.str(strmServer));
+                b.put("strmKey", Ui.raw(strmKey));
+                b.put("strmDir", Ui.str(strmDir));
+                b.put("mount", Ui.str(mount));
+                core.meta.localConfigure(b);
+                core.refreshBoot();
+                return true;
+            }, new Core.Cb<Boolean>() {
+                @Override public void ok(Boolean x) { toast("本地 STRM 配置已保存"); }
+                @Override public void fail(ApiException e) { toast("保存失败：" + Ui.errText(e)); }
+            });
+        });
+
+        LinearLayout libCard = card("本地影视库与 STRM", "离线任务完成后自动写入 STRM；也可手动同步 115 任务与重新生成 STRM。");
+        final LinearLayout libBox = Widgets.vbox(act);
+        libCard.addView(libBox);
+        Widgets.Flow lf = actions(libCard);
+        flowBtn(lf, "同步 115 任务并生成 STRM", true, v -> doLocalSync(libBox));
+        flowBtn(lf, "重新生成 STRM", false, v -> core.async(() -> core.meta.localStrm(), new Core.Cb<JsonObject>() {
+            @Override public void ok(JsonObject r) { toast("已重新生成 " + localStr(r, "done", "0") + " 个 STRM"); doLocalSync(libBox); }
+            @Override public void fail(ApiException e) { toast(Ui.errText(e)); }
+        }));
+        doLocalSync(libBox);
+    }
+
+    private void doLocalSync(LinearLayout box) {
+        core.async(() -> core.meta.localSync(), new Core.Cb<JsonObject>() {
+            @Override
+            public void ok(JsonObject r) {
+                if (!alive) return;
+                box.removeAllViews();
+                JsonArray arr = r != null && r.has("items") && r.get("items").isJsonArray() ? r.getAsJsonArray("items") : new JsonArray();
+                if (arr.size() == 0) {
+                    box.addView(Widgets.hint(act, "本地库为空：在发现 / 搜索页查找资源并转存后会出现在这里。"));
+                    return;
+                }
+                int finished = 0;
+                for (int i = 0; i < arr.size(); i++) {
+                    JsonObject it = arr.get(i).getAsJsonObject();
+                    String status = "finished".equals(localStr(it, "status", "")) ? "已完成 · STRM 已写入" : "离线下载中";
+                    if ("finished".equals(localStr(it, "status", ""))) finished++;
+                    box.addView(Widgets.tv(act, localStr(it, "title", "未命名") + " · " + status, 12.5f, Widgets.text(), false));
+                    String path = localStr(it, "strmPath", "");
+                    if (!path.isEmpty()) box.addView(Widgets.hint(act, path));
+                }
+                box.addView(Widgets.hint(act, "共 " + arr.size() + " 条，已完成 " + finished + " 条"));
+            }
+
+            @Override
+            public void fail(ApiException e) {
+                if (!alive) return;
+                box.removeAllViews();
+                box.addView(Widgets.hint(act, "同步失败：" + Ui.errText(e)));
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // PanSou 115 share search (shared by server and local modes)
+    // ------------------------------------------------------------------
+    private void renderPansou() {
+        Models.PanSouConfig ps = core.boot != null && core.boot.pansou != null ? core.boot.pansou : new Models.PanSouConfig();
+        boolean local = core.isLocalMode();
+        LinearLayout c = card("PanSou 115 分享搜索", "Cue 网关负责磁力候选，PanSou 并行检索 115 分享链接；转存 115 分享时会从分享内按片名、年份、版本与集号精准匹配，匹配不到就跳过不保存。");
+        cardHint(c, "内置地址：" + (isEmpty(ps.defaultBaseUrl) ? "https://so.252035.xyz" : ps.defaultBaseUrl)
+                + "\n当前生效：" + (isEmpty(ps.effectiveBaseUrl) ? "已禁用 / 未启用" : ps.effectiveBaseUrl)
+                + "\n访问令牌：" + (ps.hasToken ? "已保存（下方留空保持不变）" : "未设置")
+                + (local ? "\n配置保存在本机。" : "\n配置保存在服务端，手机 · TV · 网页三端共用。"));
+        final EditText base = Widgets.input(act, "留空使用内置地址", ps.baseUrl == null ? "" : ps.baseUrl, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        field(c, "自定义 PanSou 地址（可选）", base);
+        final EditText token = Widgets.password(act, ps.hasToken ? "已保存（留空保持不变）" : "可选访问令牌", "");
+        field(c, "访问令牌（可选）", token);
+        final boolean[] disabledDraft = {ps.disabled};
+        c.addView(switchRow("禁用 PanSou 搜索", "开启后只使用 Cue 网关检索，不再请求 PanSou 的 115 分享链接。", ps.disabled, true, v -> disabledDraft[0] = v));
+        final boolean[] clearTokenDraft = {false};
+        if (ps.hasToken) {
+            c.addView(switchRow("清除已保存的访问令牌", "仅在需要撤销令牌时开启；普通修改地址或开关请保持关闭。", false, true, v -> clearTokenDraft[0] = v));
+        }
+        Widgets.Flow f = actions(c);
+        flowBtn(f, "保存 PanSou 配置", true, v -> {
+            final String b = Ui.str(base), t = Ui.raw(token).trim();
+            final boolean dis = disabledDraft[0];
+            final boolean clear = clearTokenDraft[0];
+            core.async(() -> core.meta.savePansou(b, t, dis, clear), new Core.Cb<JsonObject>() {
+                @Override
+                public void ok(JsonObject r) {
+                    String msg = r != null && r.has("message") && !r.get("message").isJsonNull() ? r.get("message").getAsString() : "PanSou 配置已保存";
+                    toast(msg);
+                    try {
+                        core.refreshBoot();
+                    } catch (ApiException ignored) {
+                    }
+                    if ("pansou".equals(tab) && alive) renderTab();
+                }
+
+                @Override
+                public void fail(ApiException e) {
+                    toast("保存失败：" + Ui.errText(e));
+                }
+            });
+        });
+        flowBtn(f, "测试连接", false, v -> {
+            final String b = Ui.str(base), t = Ui.raw(token).trim();
+            final boolean dis = disabledDraft[0];
+            toast("正在测试 PanSou 连接…");
+            core.async(() -> core.meta.testPansou(b, t, dis), new Core.Cb<JsonObject>() {
+                @Override
+                public void ok(JsonObject r) {
+                    String msg = r != null && r.has("message") && !r.get("message").isJsonNull() ? r.get("message").getAsString() : "PanSou 连接正常";
+                    toast(msg);
+                }
+
+                @Override
+                public void fail(ApiException e) {
+                    toast("测试失败：" + Ui.errText(e));
+                }
+            });
+        });
     }
 
     // ------------------------------------------------------------------
@@ -1014,21 +1429,28 @@ public class SettingsFragment extends Fragment {
         }
         if (qrStartBtn != null) {
             qrStartBtn.setEnabled(!qrBusy);
-            qrStartBtn.setText(qrBusy ? "获取中…" : "获取登录二维码");
+            qrStartBtn.setText(qrBusy ? "获取中…" : (qrActive ? "刷新二维码" : "获取登录二维码"));
         }
         if (qrFrameBox != null) {
-            qrFrameBox.removeAllViews();
-            if (!isEmpty(qrImageUrl)) {
-                ImageView iv = new ImageView(act);
-                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-                lp.setMargins(dp(8), dp(8), dp(8), dp(8));
-                qrFrameBox.addView(iv, lp);
-                Ui.loadImage(iv, qrImageUrl + (qrImageUrl.contains("?") ? "&" : "?") + "t=" + System.currentTimeMillis());
-            } else {
-                TextView ph = Widgets.tv(act, qrExpired ? "二维码已失效\n请重新获取" : qrBusy ? "正在获取二维码…" : "选择渠道后点击\n「获取登录二维码」", 12.5f, 0xFF5D6B7A, false);
-                ph.setGravity(Gravity.CENTER);
-                qrFrameBox.addView(ph, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            // 只在二维码本身或占位状态变化时重建 ImageView，避免每次轮询都重画导致二维码闪烁。
+            String key = !isEmpty(qrImageUrl)
+                    ? "img:" + qrImageUrl
+                    : qrExpired ? "expired" : qrBusy ? "busy" : "idle";
+            if (!key.equals(qrRenderedKey)) {
+                qrRenderedKey = key;
+                qrFrameBox.removeAllViews();
+                if (!isEmpty(qrImageUrl)) {
+                    ImageView iv = new ImageView(act);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                    lp.setMargins(dp(8), dp(8), dp(8), dp(8));
+                    qrFrameBox.addView(iv, lp);
+                    Ui.loadImage(iv, qrImageUrl);
+                } else {
+                    TextView ph = Widgets.tv(act, qrExpired ? "二维码已失效\n请重新获取" : qrBusy ? "正在获取二维码…" : "选择渠道后点击\n「获取登录二维码」", 12.5f, 0xFF5D6B7A, false);
+                    ph.setGravity(Gravity.CENTER);
+                    qrFrameBox.addView(ph, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                }
             }
         }
     }
@@ -1041,6 +1463,7 @@ public class SettingsFragment extends Fragment {
         qrActive = false;
         qrBusy = true;
         qrExpired = false;
+        qrTickInFlight = false;
         qrImageUrl = "";
         qrUid = "";
         qrStatusText = "正在获取二维码…";
@@ -1087,6 +1510,8 @@ public class SettingsFragment extends Fragment {
                 qrStatusKind = 0;
                 toast("115 登录成功，Cookie 已保存");
                 if ("pan115".equals(tab) && alive) renderTab();
+                // 顺手把头像 / 容量 / VIP 拉回来，登录后直接显示完整账号卡片。
+                refresh115Account(true);
             }
 
             @Override
@@ -1094,11 +1519,16 @@ public class SettingsFragment extends Fragment {
                 qrShow = false;
                 toast("115 登录成功");
                 if ("pan115".equals(tab) && alive) renderTab();
+                refresh115Account(true);
             }
         });
     }
 
     private void refresh115Account() {
+        refresh115Account(false);
+    }
+
+    private void refresh115Account(final boolean silent) {
         core.async(() -> core.meta.account115(), new Core.Cb<Models.AccountResponse>() {
             @Override
             public void ok(Models.AccountResponse r) {
@@ -1109,13 +1539,13 @@ public class SettingsFragment extends Fragment {
                     }
                 }
                 if (r != null && !isEmpty(r.warning)) toast(r.warning);
-                else toast("账号信息已更新");
+                else if (!silent) toast("账号信息已更新");
                 if ("pan115".equals(tab) && alive) renderTab();
             }
 
             @Override
             public void fail(ApiException e) {
-                toast("刷新失败：" + Ui.errText(e));
+                if (!silent) toast("刷新失败：" + Ui.errText(e));
             }
         });
     }
@@ -1239,6 +1669,7 @@ public class SettingsFragment extends Fragment {
             qrRow.setGravity(Gravity.TOP);
             qrFrameBox = new FrameLayout(act);
             qrFrameBox.setBackground(Ui.roundRect(act, 0xFFFFFFFF, 12));
+            qrRenderedKey = "";
             int qs = dp(168);
             LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(qs, qs);
             qlp.rightMargin = dp(12);
@@ -1246,7 +1677,7 @@ public class SettingsFragment extends Fragment {
             LinearLayout side = Widgets.vbox(act);
             qrStatusTv = Widgets.tv(act, "", 12.5f, Widgets.muted(), false);
             side.addView(qrStatusTv);
-            TextView steps = Widgets.hint(act, "1. 用所选渠道扫一扫二维码（默认微信小程序）\n2. 在手机上点击「允许 / 确认登录」\n3. 登录成功后自动保存 Cookie 并刷新账号信息");
+            TextView steps = Widgets.hint(act, "1. 用 115 手机 App（或所选渠道的 App）扫一扫二维码\n2. 在手机上点击「允许 / 确认登录」\n3. 登录成功后自动保存 Cookie 并刷新账号信息");
             steps.setPadding(0, dp(8), 0, dp(10));
             side.addView(steps);
             qrStartBtn = Widgets.btn(act, "获取登录二维码", true, v -> startQr(qrChannel));
@@ -1297,30 +1728,30 @@ public class SettingsFragment extends Fragment {
     }
 
     // ------------------------------------------------------------------
-    // Jying
+    // Cue cloud search gateway
     // ------------------------------------------------------------------
-    private void renderJying() {
-        Models.JYingConfig jy = core.boot != null && core.boot.jying != null ? core.boot.jying : new Models.JYingConfig();
-        LinearLayout c = card("聚影（jying.top）账号", "使用聚影网站账号密码调用站内接口。每次点击「查找资源」固定 1 次搜索 + 1 次资源列表，查找阶段 0 次取链接（结果缓存 5 分钟、查找冷却 3 秒）；仅当你点击「复制」「转存」或「115云下载」时才按资源取 1 次真实链接（间隔 ≥1.2 秒，已解析链接缓存 30 分钟，先复制再转存 / 云下载不重复扣次数）。");
-        final EditText base = Widgets.input(act, "https://www.jying.top", jy.baseUrl == null ? "" : jy.baseUrl, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        field(c, "站点地址", base);
-        final EditText user = Widgets.input(act, "聚影登录用户名 / 邮箱", jy.username == null ? "" : jy.username);
-        field(c, "聚影账号（用户名或邮箱）", user);
-        final EditText pass = Widgets.password(act, jy.hasPassword ? "已保存，留空则不修改" : "聚影登录密码", "");
-        field(c, "密码", pass);
-        cardHint(c, (jy.hasPassword ? "账号密码已保存" : "尚未保存账号密码") + "。保存不会登录聚影，仅在点击「查找 115 资源」时使用；登录态失效会在那次查找中自动重新登录。账号密码只保存在本机数据文件中。");
+    private void renderCue() {
+        Models.CueConfig cue = core.boot != null && core.boot.cue != null ? core.boot.cue : new Models.CueConfig();
+        LinearLayout c = card("Cue 检索网关", "资源检索对接 Mukicheung/Cue 云端网关：POST /v1/search 列出磁力候选，点击「复制」或「115云下载」时才用 ref 调 POST /v1/resolve 换取真实 magnet:?xt=urn:btih。内置主备镜像自动故障切换，无需账号密码。");
+        cardHint(c, "默认主网关：" + (isEmpty(cue.primary) ? app.metastream.core.CueGateway.PRIMARY : cue.primary)
+                + "\n默认备用网关：" + (isEmpty(cue.fallback) ? app.metastream.core.CueGateway.FALLBACK : cue.fallback));
+        final EditText base = Widgets.input(act, "留空使用内置主备网关", cue.baseUrl == null ? "" : cue.baseUrl, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        field(c, "自定义网关地址（可选，HTTPS）", base);
+        final EditText token = Widgets.password(act, cue.hasToken ? "已保存，留空则不修改" : "可选 Bearer Token", "");
+        field(c, "访问令牌（可选）", token);
+        cardHint(c, "填写自定义 HTTPS 网关时优先使用该地址，不可用时自动回落到内置主备镜像；查找阶段只调用 /v1/search，不预取真实磁力。");
         Widgets.Flow f = actions(c);
-        flowBtn(f, "保存账号", true, v -> {
-            final String b = Ui.str(base), u = Ui.str(user), pw = Ui.raw(pass);
+        flowBtn(f, "保存网关配置", true, v -> {
+            final String b = Ui.str(base), t = Ui.raw(token);
             core.async(() -> {
-                core.meta.saveJying(b, u, pw);
+                core.meta.saveCue(b, t);
                 core.refreshBoot();
                 return true;
             }, new Core.Cb<Boolean>() {
                 @Override
                 public void ok(Boolean x) {
-                    toast("聚影账号已保存");
-                    if ("jying".equals(tab) && alive) renderTab();
+                    toast("Cue 网关配置已保存");
+                    if ("cue".equals(tab) && alive) renderTab();
                 }
 
                 @Override
@@ -1491,6 +1922,10 @@ public class SettingsFragment extends Fragment {
     }
 
     private void renderPlay() {
+        if (core.isLocalMode()) {
+            renderLocalPlay();
+            return;
+        }
         Models.PlayConfig pl = core.boot != null && core.boot.play != null ? core.boot.play : new Models.PlayConfig();
         if (playEncoder == null || playEncoder.isEmpty()) playEncoder = isEmpty(pl.encoder) ? "auto" : pl.encoder;
         if (playQuality == null || playQuality.isEmpty()) playQuality = isEmpty(pl.quality) ? "1080" : pl.quality;
@@ -1950,7 +2385,7 @@ public class SettingsFragment extends Fragment {
         flowBtn(cf, "刷新", false, v -> loadAutoPlan(false));
 
         // rhythm settings
-        LinearLayout bc = card("扫描节奏", "扫描阶段只翻豆瓣 / TMDB 发现列表（不访问聚影），影视库已有、已转存或冷却中的影片直接过滤；候选一旦凑够「每轮最多转存部数」就立刻停止扫描、开始转存。每规则查询聚影不设单独上限，间隔作用于相邻两次聚影访问之间。");
+        LinearLayout bc = card("扫描节奏", "扫描阶段只翻豆瓣 / TMDB 发现列表（不访问 Cue 网关），影视库已有、已转存或冷却中的影片直接过滤；候选一旦凑够「每轮最多转存部数」就立刻停止扫描、开始转存。每规则查询 Cue 网关不设单独上限，间隔作用于相邻两次网关访问之间。");
         final EditText intervalEt = Widgets.number(act, "1–3600", String.valueOf(cfg.intervalSec));
         field(bc, "资源转存间隔（秒）", intervalEt);
         final EditText scanEt = Widgets.number(act, "30–86400", String.valueOf(cfg.scanIntervalSec));
@@ -1958,7 +2393,7 @@ public class SettingsFragment extends Fragment {
         final EditText maxEt = Widgets.number(act, "每轮最多转存数", String.valueOf(cfg.maxPerRun));
         field(bc, "每轮最多转存部数（凑够即开转）", maxEt);
         final boolean[] onlyMissing = {cfg.onlyMissing};
-        bc.addView(switchRow("仅转存影视库中不存在的影片", "已在库的影片在扫描阶段直接跳过，不占用聚影访问次数。", cfg.onlyMissing, true, v -> onlyMissing[0] = v));
+        bc.addView(switchRow("仅转存影视库中不存在的影片", "已在库的影片在扫描阶段直接跳过，不占用 Cue 网关查询次数。", cfg.onlyMissing, true, v -> onlyMissing[0] = v));
         final boolean[] dryRun = {cfg.dryRun};
         bc.addView(switchRow("试运行（不取链接、不转存）", "仅扫描并记录候选，不申请真实链接、不写入跳过缓存。", cfg.dryRun, true, v -> dryRun[0] = v));
         Widgets.Flow bf = actions(bc);
@@ -2117,7 +2552,7 @@ public class SettingsFragment extends Fragment {
                 rfKind = key;
                 renderTab();
             });
-            form.addView(Widgets.hint(act, "聚影查询不设单规则条数上限：发现列表凑够「每轮最多转存部数」就立即开转。"));
+            form.addView(Widgets.hint(act, "Cue 网关查询不设单规则条数上限：发现列表凑够「每轮最多转存部数」就立即开转。"));
             form.addView(Widgets.spacer(act, 8));
             Widgets.Flow ff = actions(form);
             final boolean editing = apEditIndex >= 0 && cfg.rules != null && apEditIndex < cfg.rules.size();
@@ -2212,7 +2647,7 @@ public class SettingsFragment extends Fragment {
                 LinearLayout texts = Widgets.vbox(act);
                 String nm = isEmpty(r.name) ? ruleDesc(r) : r.name;
                 texts.addView(Widgets.tv(act, nm, 13, Widgets.text(), true));
-                String sub = ruleDesc(r) + (!isEmpty(r.kind) && !"any".equals(r.kind) ? " · 仅 " + optLabel(KIND, r.kind) : "") + " · 聚影查询不限";
+                String sub = ruleDesc(r) + (!isEmpty(r.kind) && !"any".equals(r.kind) ? " · 仅 " + optLabel(KIND, r.kind) : "") + " · Cue 网关查询不限";
                 TextView subTv = Widgets.hint(act, sub);
                 subTv.setPadding(0, dp(2), 0, 0);
                 texts.addView(subTv);
@@ -2721,7 +3156,7 @@ public class SettingsFragment extends Fragment {
         fc.addView(Widgets.hscroll(act, lvRow));
         fc.addView(Widgets.label(act, "模块"));
         LinearLayout catRow = Widgets.chipRow(act);
-        List<String> cats = new ArrayList<>(Arrays.asList("http", "audit", "jying", "transfer", "offline", "autoplan", "library", "play", "logs", "system", "legacy", "panic"));
+        List<String> cats = new ArrayList<>(Arrays.asList("http", "audit", "cue", "transfer", "offline", "autoplan", "library", "play", "logs", "system", "legacy", "panic"));
         if (st.byCategory != null) {
             for (String k : st.byCategory.keySet()) if (!cats.contains(k)) cats.add(k);
         }
@@ -2733,7 +3168,7 @@ public class SettingsFragment extends Fragment {
         }));
         for (final String c : cats) {
             Integer cnt = st.byCategory == null ? null : st.byCategory.get(c);
-            if (cnt == null && !Arrays.asList("http", "audit", "jying", "transfer", "offline", "autoplan", "library", "play", "logs", "system").contains(c)) continue;
+            if (cnt == null && !Arrays.asList("http", "audit", "cue", "transfer", "offline", "autoplan", "library", "play", "logs", "system").contains(c)) continue;
             String label = c + (cnt != null && cnt > 0 ? " (" + cnt + ")" : "");
             catRow.addView(Widgets.chip(act, label, c.equals(logCat), v -> {
                 captureLogQ();
@@ -2806,8 +3241,9 @@ public class SettingsFragment extends Fragment {
         LinearLayout list = Widgets.vbox(act);
         List<Models.LogRow> rows = d.items == null ? new ArrayList<>() : d.items;
         if (rows.isEmpty()) {
-            content.addView(card("日志记录", null));
-            cardHint((LinearLayout) content.getChildAt(content.getChildCount() - 1), logLoading ? "正在加载…" : "没有匹配的日志记录");
+            // card() 已挂到 content 上，不能再 addView。
+            LinearLayout emptyCard = card("日志记录", null);
+            cardHint(emptyCard, logLoading ? "正在加载…" : "没有匹配的日志记录");
         } else {
             for (Models.LogRow r : rows) {
                 LinearLayout row = Widgets.vbox(act);

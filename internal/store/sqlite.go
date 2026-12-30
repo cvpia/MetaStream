@@ -463,3 +463,32 @@ func (s *Store) Stats() DBStats {
 	}
 	return st
 }
+
+const seriesProgressKey = "series_progress"
+
+// GetSeriesProgress returns persisted episode coverage for TV seasons.
+func (s *Store) GetSeriesProgress() []SeriesProgress {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var raw string
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, seriesProgressKey).Scan(&raw); err != nil {
+		return nil
+	}
+	var out []SeriesProgress
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// SaveSeriesProgress persists episode coverage for TV seasons.
+func (s *Store) SaveSeriesProgress(list []SeriesProgress) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, seriesProgressKey, string(b))
+	return err
+}

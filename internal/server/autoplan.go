@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"meta/internal/jying"
+	"meta/internal/cuegateway"
 	"meta/internal/pan115"
 	"meta/internal/store"
 )
@@ -133,7 +133,7 @@ func (s *Server) autoPlanLoop() {
 }
 
 // autoPace enforces the user-configurable interval (seconds) between two
-// resource transfers / Access calls so 聚影 never sees crawler-like bursts.
+// resource transfers / Access calls so Cue 网关 never sees crawler-like bursts.
 func (s *Server) autoPace(ctx context.Context, intervalSec int) {
 	if intervalSec < 1 {
 		intervalSec = 1
@@ -158,11 +158,11 @@ func (s *Server) autoPace(ctx context.Context, intervalSec int) {
 	s.autoMu.Unlock()
 }
 
-// autoFind115 reserves the shared find cooldown before querying 聚影.
+// autoFind115 reserves the shared find cooldown before querying Cue 网关.
 // Results are reused from the shared 5-minute find cache so the same title
-// (across 豆瓣 / TMDB lists or manual clicks) never touches 聚影 twice, and
+// (across 豆瓣 / TMDB lists or manual clicks) never touches Cue 网关 twice, and
 // access tickets are stashed exactly like the manual find handler does.
-func (s *Server) autoFind115(ctx context.Context, it unifiedItem) (*jying.FindResult, error) {
+func (s *Server) autoFind115(ctx context.Context, it unifiedItem) (*cuegateway.FindResult, error) {
 	year := 0
 	if it.Year != "" {
 		year, _ = strconv.Atoi(it.Year)
@@ -199,7 +199,7 @@ func (s *Server) autoFind115(ctx context.Context, it unifiedItem) (*jying.FindRe
 	s.lastFind = time.Now()
 	s.findMu.Unlock()
 
-	res, err := s.jy().Find115(ctx, it.Title, it.Original, year, tmdbID, it.MediaType)
+	res, _, err := s.findBoth(ctx, it.Title, it.Original, year, tmdbID, it.MediaType)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +213,7 @@ func (s *Server) autoFind115(ctx context.Context, it unifiedItem) (*jying.FindRe
 			nm := &resCacheMeta{
 				Ticket: r.AccessTicket, IsMagnet: r.IsMagnet() || r.IsED2K(),
 				ShareLink: r.ShareLink, ExtractionCode: r.ExtractionCode,
-				Desc: r.Description, CachedAt: nowMeta,
+				Desc: r.Description, AccessMode: r.AccessMode, CachedAt: nowMeta,
 			}
 			if old := s.resMeta[r.ID]; old != nil && old.Ticket == r.AccessTicket && old.Link != "" {
 				nm.Link, nm.ResolvedAt = old.Link, old.ResolvedAt
@@ -238,7 +238,7 @@ type autoPlanCandidate struct {
 }
 
 // autoCandidateKey identifies the same title coming from different discovery
-// sources (豆瓣 / TMDB) so 聚影 is queried only once per film.
+// sources (豆瓣 / TMDB) so Cue 网关 is queried only once per film.
 func autoCandidateKey(it unifiedItem) string {
 	nt := normLibTitle(it.Title)
 	if nt == "" {
@@ -253,7 +253,7 @@ func autoCandidateKey(it unifiedItem) string {
 
 // autoPlanQueue builds the scan-stage candidate queue: duplicate titles across
 // 豆瓣 / TMDB are merged (TMDB metadata wins), decisions remembered from earlier
-// rounds (transferred / skipped / failed) are filtered before any 聚影 lookup,
+// rounds (transferred / skipped / failed) are filtered before any Cue 网关 lookup,
 // and when OnlyMissing is on, films already present in the library are dropped
 // right at scan time.
 type autoPlanQueue struct {
@@ -279,7 +279,7 @@ func (q *autoPlanQueue) add(it unifiedItem, rule store.AutoPlanRule, ri int, idx
 		if pos < 0 {
 			return
 		}
-		// 同一部片在豆瓣与 TMDB 列表都出现：只查一次聚影，元数据用 TMDB 补全。
+		// 同一部片在豆瓣与 TMDB 列表都出现：只查一次Cue 网关，元数据用 TMDB 补全。
 		if q.items[pos].item.Source != "tmdb" && it.Source == "tmdb" {
 			q.items[pos].item = it
 		}
@@ -410,8 +410,15 @@ const (
 	autoSkipTTL  = 7 * 24 * time.Hour
 	autoExistTTL = 7 * 24 * time.Hour
 
+	// autoNoResReason is recorded when Cue 网关 returned no usable resource at all.
+	autoNoResReason = "未找到可用资源"
+	// autoLegacyNoPrioReason is the old skip reason written when strict priority
+	// filters dropped every resource; those entries are purged on startup so the
+	// relaxed fallback can retry them immediately.
+	autoLegacyNoPrioReason = "无符合优先条件的资源"
+
 	// autoMaxTryPerTitle limits how many ranked alternative resources are tried
-	// for one film before giving up (each link resolution may cost a 聚影 Access).
+	// for one film before giving up (each link resolution may cost a Cue 网关 Access).
 	autoMaxTryPerTitle = 5
 	// autoBadTTL remembers dead share links / resources so future rounds skip them.
 	autoBadTTL = 7 * 24 * time.Hour
@@ -419,8 +426,8 @@ const (
 
 // autoScanQueueFull reports whether the scan-stage candidate queue already has
 // enough new titles for one round (maxPerRun) so scanning stops immediately and
-// transferring starts. Per-rule 聚影 lookup limits are not applied: each queued
-// film costs at most one 聚影 lookup and the queue is bounded by maxPerRun.
+// transferring starts. Per-rule Cue 网关 lookup limits are not applied: each queued
+// film costs at most one Cue 网关 lookup and the queue is bounded by maxPerRun.
 func autoScanQueueFull(queueLen, maxPerRun int) bool {
 	if maxPerRun < 1 {
 		maxPerRun = 3
@@ -428,7 +435,7 @@ func autoScanQueueFull(queueLen, maxPerRun int) bool {
 	return queueLen >= maxPerRun
 }
 
-// autoScanQueue fetches discovery pages (豆瓣 / TMDB only, no 聚影 calls yet) for
+// autoScanQueue fetches discovery pages (豆瓣 / TMDB only, no Cue 网关 calls yet) for
 // all enabled rules into one deduplicated queue of titles missing from the
 // library. It stops as soon as the queue reaches maxPerRun instead of paging
 // every rule to its last page first. fetchPage is injectable for unit tests.
@@ -508,13 +515,31 @@ func (s *Server) autoScanQueue(ctx context.Context, cfg store.AutoPlan, maxPerRu
 // rankAutoCandidates flattens all checked candidates' resources and orders them
 // by priority score descending (tie-break by ID) so alternatives are available
 // immediately when the top share link turns out to be dead.
-func rankAutoCandidates(found *jying.FindResult, pref store.AutoPriority, kind string) []jying.Resource {
+func rankAutoCandidates(found *cuegateway.FindResult, pref store.AutoPriority, kind string) []cuegateway.Resource {
+	return rankAutoCandidatesMode(found, pref, kind, false)
+}
+
+// rankAutoCandidatesWithFallback keeps the configured hard priority filters
+// (link kind / minimum resolution) as the first choice; when no checked
+// resource satisfies them it relaxes only those hard filters and ranks all
+// other available resources by preference score, so a title is still saved
+// with a lower-priority resource instead of being skipped. The second return
+// value reports whether the relaxed fallback was used.
+func rankAutoCandidatesWithFallback(found *cuegateway.FindResult, pref store.AutoPriority, kind string) ([]cuegateway.Resource, bool) {
+	if ranked := rankAutoCandidates(found, pref, kind); len(ranked) > 0 {
+		return ranked, false
+	}
+	ranked := rankAutoCandidatesMode(found, pref, kind, true)
+	return ranked, len(ranked) > 0
+}
+
+func rankAutoCandidatesMode(found *cuegateway.FindResult, pref store.AutoPriority, kind string, relax bool) []cuegateway.Resource {
 	if found == nil {
 		return nil
 	}
 	type scoredRes struct {
 		score int
-		r     jying.Resource
+		r     cuegateway.Resource
 	}
 	out := []scoredRes{}
 	for ci := range found.Candidates {
@@ -522,7 +547,7 @@ func rankAutoCandidates(found *jying.FindResult, pref store.AutoPriority, kind s
 		if !c.Checked {
 			continue
 		}
-		for _, r := range rankResources(c.Resources, pref, kind) {
+		for _, r := range rankResourcesMode(c.Resources, pref, kind, relax) {
 			sc := 0
 			if r.Priority != nil {
 				sc = r.Priority.Score
@@ -536,7 +561,7 @@ func rankAutoCandidates(found *jying.FindResult, pref store.AutoPriority, kind s
 		}
 		return out[i].r.ID < out[j].r.ID
 	})
-	res := make([]jying.Resource, 0, len(out))
+	res := make([]cuegateway.Resource, 0, len(out))
 	for _, it := range out {
 		res = append(res, it.r)
 	}
@@ -611,14 +636,14 @@ type autoTryDeps struct {
 	markAction  func()
 }
 
-func prioLabel(r jying.Resource) string {
+func prioLabel(r cuegateway.Resource) string {
 	if r.Priority == nil {
 		return ""
 	}
 	return strings.Join([]string{r.Priority.Resolution, r.Priority.Disc, r.Priority.Format, r.Priority.Audio}, "/")
 }
 
-func (s *Server) autoTryTitle(ctx context.Context, cfg store.AutoPlan, rn string, it unifiedItem, ranked []jying.Resource) autoTryResult {
+func (s *Server) autoTryTitle(ctx context.Context, cfg store.AutoPlan, rn string, it unifiedItem, ranked []cuegateway.Resource) autoTryResult {
 	deps := autoTryDeps{
 		resolveLink: func(c context.Context, id int) (string, string, error) {
 			l, code, _, err := s.resolveResourceLink(c, id)
@@ -641,7 +666,7 @@ func (s *Server) autoTryTitle(ctx context.Context, cfg store.AutoPlan, rn string
 // autoTryTitleWith walks ranked alternative resources for one film. A dead 115
 // share (4100068 receiver cap, 4100010 cancelled, 4100018 expired, ...) moves on
 // to the next resource instead of failing the whole film on the first share.
-func (s *Server) autoTryTitleWith(ctx context.Context, cfg store.AutoPlan, rn string, it unifiedItem, ranked []jying.Resource, deps autoTryDeps) autoTryResult {
+func (s *Server) autoTryTitleWith(ctx context.Context, cfg store.AutoPlan, rn string, it unifiedItem, ranked []cuegateway.Resource, deps autoTryDeps) autoTryResult {
 	tried := 0
 	skippedKnownBad := 0
 	deadCount := 0
@@ -747,7 +772,7 @@ func (s *Server) noteAutoSeen(dryRun bool, it unifiedItem, ruleName, status, rea
 }
 
 // markAutoSeen persists the outcome of a candidate so later scan rounds do not
-// put the same title back in front of 聚影 again.
+// put the same title back in front of Cue 网关 again.
 func (s *Server) markAutoSeen(it unifiedItem, ruleName, status, reason string, next time.Time) {
 	key := autoCandidateKey(it)
 	if key == "" {
@@ -785,7 +810,7 @@ func (s *Server) seenAttempts(key string, it unifiedItem) int {
 	return total + 1
 }
 
-// autoMarkAction records when the last 聚影 access completed. The next
+// autoMarkAction records when the last Cue 网关 access completed. The next
 // candidate must wait the full configured interval from this moment — even
 // after a failure — so a failed attempt never immediately triggers the next.
 func (s *Server) autoMarkAction() {
@@ -928,9 +953,6 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 	if strings.TrimSpace(s.cfg().Pan115.Cookie) == "" {
 		return s.autoStatusSnapshot(), errors.New("请先在「系统设置 → 115 网盘」登录账号")
 	}
-	if strings.TrimSpace(s.cfg().JYing.Username) == "" {
-		return s.autoStatusSnapshot(), errors.New("请先在「系统设置 → 聚影账号」填写账号密码")
-	}
 	if len(cfg.Rules) == 0 {
 		return s.autoStatusSnapshot(), errors.New("还没有自动转存规则，请在发现页添加筛选或在设置中创建规则")
 	}
@@ -941,7 +963,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 	idx := buildLibraryIndex(s.st)
 	seenMemo := s.st.AutoPlanSeenMap()
 
-	// 1) 扫描阶段：按启用规则顺序翻豆瓣/TMDB 发现列表（不访问聚影），合成去重
+	// 1) 扫描阶段：按启用规则顺序翻豆瓣/TMDB 发现列表（不访问Cue 网关），合成去重
 	//    且不在影视库 / 跳过缓存中的候选队列。队列一旦凑够 maxPerRun 就立即停止
 	//    扫描，马上进入转存阶段，不再把所有规则几百页全部扫完才开始。
 	ruleNames := make([]string, len(cfg.Rules))
@@ -967,7 +989,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		s.log().Info("autoplan", "扫描阶段命中已跳过缓存", map[string]any{"count": q.skippedCached})
 	}
 
-	// 2) 访问阶段：严格按合并后的列表顺序访问聚影。已被扫描阶段过滤掉的
+	// 2) 访问阶段：严格按合并后的列表顺序访问Cue 网关。已被扫描阶段过滤掉的
 	//    影视库已有影片不占任何配额；处理过程中因本轮新转存而变成已有的
 	//    重复条目也会再次跳过。任何一次失败后都从失败时刻起重新等满间隔，
 	//    不会失败后立刻访问下一部。
@@ -985,7 +1007,7 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		s.autoStatus.Current = it.Title
 		s.autoMu.Unlock()
 		// 已被扫描阶段过滤的已入库影片不会走到这里；这里只兜底处理本轮
-		// 刚转存入库后剩余的重复条目——同样不消耗任何配额，也不访问聚影，
+		// 刚转存入库后剩余的重复条目——同样不消耗任何配额，也不访问Cue 网关，
 		// 不写入执行记录（只入库影视库没有的影片）。
 		if idx.matchUnified(it) {
 			s.noteAutoSeen(cfg.DryRun, it, rn, "existing", "影视库已有该片", time.Now().Add(autoExistTTL))
@@ -1005,31 +1027,41 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		fcancel()
 		if ferr != nil {
 			s.autoMarkAction()
-			s.noteAutoSeen(cfg.DryRun, it, rn, "failed", "聚影查找失败："+ferr.Error(), time.Time{})
-			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: "聚影查找失败：" + ferr.Error()})
-			s.log().Warn("autoplan", "聚影查找失败", map[string]any{"title": it.Title, "rule": rn, "error": ferr.Error()})
+			s.noteAutoSeen(cfg.DryRun, it, rn, "failed", "Cue 网关查找失败："+ferr.Error(), time.Time{})
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "failed", Reason: "Cue 网关查找失败：" + ferr.Error()})
+			s.log().Warn("autoplan", "Cue 网关查找失败", map[string]any{"title": it.Title, "rule": rn, "error": ferr.Error()})
 			continue
 		}
 
 		// 在所有已检查候选的全部资源中按「优先转存设置」排序，首选最优一条；
 		// 若首选分享已失效/取消/超出接收次数，再依次换后面的备选资源。
+		// 优先条件（链接类型 / 最低分辨率）没有命中时放宽这些硬性条件，从
+		// 其余可用资源里按偏好排序继续转存，而不是直接跳过整部影片。
 		kind := firstNonEmpty(rule.Kind, cfg.Priority.Kind)
-		ranked := rankAutoCandidates(found, cfg.Priority, kind)
+		ranked, relaxed := rankAutoCandidatesWithFallback(found, cfg.Priority, kind)
 		if len(ranked) == 0 {
 			s.autoMarkAction()
-			s.noteAutoSeen(cfg.DryRun, it, rn, "skipped", "无符合优先条件的资源", time.Now().Add(autoSkipTTL))
-			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "skipped", Reason: "无符合优先条件的资源"})
+			s.noteAutoSeen(cfg.DryRun, it, rn, "skipped", autoNoResReason, time.Now().Add(autoSkipTTL))
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "skipped", Reason: autoNoResReason})
 			continue
 		}
 		best := ranked[0]
 		prioDesc := prioLabel(best)
-		// Dry-run must never consume a 聚影 Access (real-link resolution),
+		relaxNote := ""
+		if relaxed {
+			relaxNote = "（优先条件无匹配，已放宽条件改用其他可用资源）"
+			s.log().Info("autoplan", "优先条件无符合资源，放宽条件改用其他资源", map[string]any{
+				"title": it.Title, "rule": rn, "resourceId": best.ID, "kind": resKind(best), "priority": prioDesc,
+			})
+		}
+		// Dry-run must never consume a Cue 网关 Access (real-link resolution),
 		// which is the most rate-limit-sensitive upstream call.
 		if cfg.DryRun {
 			s.autoMarkAction()
 			acted++
-			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "dryRun", Reason: "试运行，未取链接也未转存", ResourceID: best.ID, Kind: resKind(best), Priority: prioDesc})
-			s.log().Info("autoplan", "试运行命中资源", map[string]any{"title": it.Title, "resourceId": best.ID, "priority": prioDesc})
+			drReason := "试运行，未取链接也未转存" + relaxNote
+			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "dryRun", Reason: drReason, ResourceID: best.ID, Kind: resKind(best), Priority: prioDesc})
+			s.log().Info("autoplan", "试运行命中资源", map[string]any{"title": it.Title, "resourceId": best.ID, "priority": prioDesc, "relaxed": relaxed})
 			continue
 		}
 		res := s.autoTryTitle(ctx, cfg, rn, it, ranked)
@@ -1039,11 +1071,14 @@ func (s *Server) RunAutoPlan(parent context.Context, manual bool) (AutoPlanStatu
 		switch res.action {
 		case "transferred":
 			acted++
+			if relaxed {
+				res.reason += relaxNote
+			}
 			s.noteAutoSeen(cfg.DryRun, it, rn, "transferred", res.reason, time.Time{})
 			s.pushAutoHistory(AutoPlanHistoryItem{Title: it.Title, RuleName: rn, Action: "transferred", Reason: res.reason, ResourceID: res.resourceID, Kind: res.kind, Priority: res.prio})
 			s.log().Info("autoplan", "自动转存成功", map[string]any{
 				"title": it.Title, "rule": rn, "resourceId": res.resourceID,
-				"kind": res.kind, "priority": res.prio,
+				"kind": res.kind, "priority": res.prio, "relaxed": relaxed,
 			})
 			idx = buildLibraryIndex(s.st)
 			s.ensureLibraryMeta()
@@ -1178,16 +1213,43 @@ func (s *Server) handleAutoPlanSave(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "config": cur, "status": s.autoStatusSnapshot()})
 }
 
+// sameAutoRuleFilters reports whether two rules select the same discovery
+// filters so adding the same filter again updates the existing rule instead of
+// creating a duplicate. An empty / "any" link kind acts as a wildcard because
+// the Discover shortcut never specifies a link kind.
+func sameAutoRuleFilters(a, b store.AutoPlanRule) bool {
+	if a.Source != b.Source || a.MediaType != b.MediaType || a.Category != b.Category ||
+		a.Year != b.Year || a.Genre != b.Genre || a.Region != b.Region || a.Rating != b.Rating ||
+		a.Sort != b.Sort {
+		return false
+	}
+	ak, bk := strings.TrimSpace(a.Kind), strings.TrimSpace(b.Kind)
+	if ak == "" {
+		ak = "any"
+	}
+	if bk == "" {
+		bk = "any"
+	}
+	return ak == bk || ak == "any" || bk == "any"
+}
+
 // handleAutoPlanAddRule adds or updates one rule submitted from the Discover page.
 func (s *Server) handleAutoPlanAddRule(w http.ResponseWriter, r *http.Request) {
-	var rule store.AutoPlanRule
-	if err := decodeBody(r, &rule); err != nil {
+	var in struct {
+		store.AutoPlanRule
+		// AutoName marks a name generated by the Discover shortcut; it must
+		// never overwrite a custom name the user gave the same rule earlier.
+		AutoName bool `json:"autoName"`
+	}
+	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
+	rule := in.AutoPlanRule
 	if rule.ID == "" {
 		rule.ID = store.RandomHex(6)
 	}
+	submittedName := strings.TrimSpace(rule.Name)
 	if rule.Name == "" {
 		rule.Name = ruleName(rule)
 	}
@@ -1209,9 +1271,20 @@ func (s *Server) handleAutoPlanAddRule(w http.ResponseWriter, r *http.Request) {
 	cur := s.cfg().AutoPlan
 	replaced := false
 	for i := range cur.Rules {
-		if cur.Rules[i].ID == rule.ID || (cur.Rules[i].Source == rule.Source && cur.Rules[i].MediaType == rule.MediaType &&
-			cur.Rules[i].Category == rule.Category && cur.Rules[i].Year == rule.Year && cur.Rules[i].Genre == rule.Genre &&
-			cur.Rules[i].Region == rule.Region && cur.Rules[i].Rating == rule.Rating && cur.Rules[i].Sort == rule.Sort) {
+		old := cur.Rules[i]
+		if old.ID == rule.ID || sameAutoRuleFilters(old, rule) {
+			// Keep the existing rule identity; an auto-generated name only fills
+			// in when the existing rule has no name at all.
+			if old.ID != "" {
+				rule.ID = old.ID
+			}
+			if (in.AutoName || submittedName == "") && strings.TrimSpace(old.Name) != "" {
+				rule.Name = old.Name
+			}
+			// 发现页快捷加入不带链接类型，不能把规则里已限定的类型重置掉。
+			if in.AutoName && strings.TrimSpace(rule.Kind) == "" && strings.TrimSpace(old.Kind) != "" {
+				rule.Kind = old.Kind
+			}
 			cur.Rules[i] = rule
 			replaced = true
 			break

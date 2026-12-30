@@ -2,13 +2,18 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
-	"meta/internal/jying"
+	"meta/internal/cuegateway"
 	"meta/internal/pan115"
 	"meta/internal/store"
 )
@@ -39,7 +44,7 @@ func TestAutoScanQueueStopsAtMaxPerRun(t *testing.T) {
 		t.Fatalf("expected exactly 3 items from rule c1 in 3 page fetches, got items=%d calls=%d", len(q.items), calls)
 	}
 
-	// Legacy rule MaxItems=1 must NOT limit queue collection (no per-rule 聚影 cap).
+	// Legacy rule MaxItems=1 must NOT limit queue collection (no per-rule Cue 网关 cap).
 	calls = 0
 	q2 := s.autoScanQueue(context.Background(), cfg, 6, emptyIdx(), nil, fake)
 	if len(q2.items) != 6 {
@@ -56,13 +61,13 @@ func TestAutoScanQueueStopsAtMaxPerRun(t *testing.T) {
 }
 
 func TestRankAutoCandidatesFlattensAllCheckedCandidates(t *testing.T) {
-	found := &jying.FindResult{Candidates: []jying.Candidate{
-		{Checked: false, Resources: []jying.Resource{{ID: 99, Description: "2160p REMUX"}}},
-		{Checked: true, Resources: []jying.Resource{
+	found := &cuegateway.FindResult{Candidates: []cuegateway.Candidate{
+		{Checked: false, Resources: []cuegateway.Resource{{ID: 99, Description: "2160p REMUX"}}},
+		{Checked: true, Resources: []cuegateway.Resource{
 			{ID: 3, Description: "Movie.2025.2160p.WEB-DL", ShareLink: "https://115.com/s/a"},
 			{ID: 4, Description: "Movie.2025.720p.WEB-DL", ShareLink: "https://115.com/s/b"},
 		}},
-		{Checked: true, Resources: []jying.Resource{
+		{Checked: true, Resources: []cuegateway.Resource{
 			{ID: 1, Description: "Movie.2025.2160p.BluRay.REMUX", ShareLink: "https://115.com/s/c"},
 		}},
 	}}
@@ -76,10 +81,135 @@ func TestRankAutoCandidatesFlattensAllCheckedCandidates(t *testing.T) {
 	}
 }
 
+func TestRankAutoCandidatesFallbackRelaxesHardPriorityFilters(t *testing.T) {
+	found := &cuegateway.FindResult{Candidates: []cuegateway.Candidate{{
+		Checked: true,
+		Resources: []cuegateway.Resource{
+			{ID: 10, Description: "Movie.2025.720p.WEB-DL", ShareLink: "https://115.com/s/a"},
+			{ID: 11, Description: "Movie.2025.1080p.WEB-DL", ShareLink: "https://115.com/s/b"},
+		},
+	}}}
+
+	// 硬性条件设为 4K + 仅磁力：两条 115 资源都不满足，旧逻辑会整部跳过；
+	// 现在应放宽硬性条件，从其余资源里按偏好（1080p 优先）继续转存。
+	strictPref := store.AutoPriority{Enabled: true, Resolution: "1080p", MinResolution: "2160p", Kind: "magnet"}
+	if strict := rankAutoCandidates(found, strictPref, "magnet"); len(strict) != 0 {
+		t.Fatalf("expected no resource to satisfy 4K+magnet, got %d", len(strict))
+	}
+	got, relaxed := rankAutoCandidatesWithFallback(found, strictPref, "magnet")
+	if !relaxed || len(got) != 2 {
+		t.Fatalf("expected relaxed fallback with 2 resources, relaxed=%v len=%d", relaxed, len(got))
+	}
+	if got[0].ID != 11 {
+		t.Fatalf("relaxed ranking should still prefer 1080p first, got ID %d", got[0].ID)
+	}
+
+	// 硬性条件能命中时不得放宽，保持原有排序语义。
+	okPref := store.AutoPriority{Enabled: true, MinResolution: "1080p"}
+	got2, relaxed2 := rankAutoCandidatesWithFallback(found, okPref, "any")
+	if relaxed2 || len(got2) != 1 || got2[0].ID != 11 {
+		t.Fatalf("strict match should be used without relaxation: relaxed=%v got=%+v", relaxed2, got2)
+	}
+
+	// 没有任何资源时仍然返回空（真正找不到资源才跳过）。
+	empty := &cuegateway.FindResult{Candidates: []cuegateway.Candidate{{Checked: true, Resources: nil}}}
+	if got3, relaxed3 := rankAutoCandidatesWithFallback(empty, strictPref, "magnet"); len(got3) != 0 || relaxed3 {
+		t.Fatalf("empty candidates must stay empty, got=%d relaxed=%v", len(got3), relaxed3)
+	}
+}
+
+func TestRankResourcesRelaxedKeepsPreferenceOrder(t *testing.T) {
+	pref := store.AutoPriority{Enabled: true, Resolution: "2160p", MinResolution: "2160p"}
+	rs := []cuegateway.Resource{
+		{ID: 1, Description: "Movie.2025.720p.WEB-DL.mp4", ShareLink: "https://115.com/s/a"},
+		{ID: 2, Description: "Movie.2025.1080p.WEB-DL.mkv", ShareLink: "https://115.com/s/b"},
+	}
+	if strict := rankResources(rs, pref, ""); len(strict) != 0 {
+		t.Fatalf("expected strict min 2160p to drop both, got %d", len(strict))
+	}
+	got := rankResourcesRelaxed(rs, pref, "")
+	if len(got) != 2 || got[0].ID != 2 {
+		t.Fatalf("relaxed ranking should keep both with 1080p mkv first, got %+v", got)
+	}
+}
+
+func TestAutoPlanAddRuleKeepsCustomNameAndSeparatesKind(t *testing.T) {
+	s := newTestServer(t, "")
+	post := func(body string) (int, map[string]any) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/autoplan/rules", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		s.mux.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// 1) 用户自定义命名的规则
+	code, out := post(`{"name":"我的悬疑片单","source":"tmdb","mediaType":"movie","category":"all","year":"2025","genre":"9648","sort":"popularity.desc","kind":"115","enabled":true}`)
+	if code != 200 || out["replaced"] == true {
+		t.Fatalf("first add should create a new rule, code=%d out=%v", code, out)
+	}
+	first := s.cfg().AutoPlan.Rules[0]
+	if first.Name != "我的悬疑片单" || first.Kind != "115" {
+		t.Fatalf("custom name/kind not saved: %+v", first)
+	}
+
+	// 2) 从发现页用同一筛选再次「加入自动转存」：自动生成的名称不得覆盖自定义名称，且复用原规则
+	_, out = post(`{"name":"TMDB / 电影 / 全部 / 2025 年","autoName":true,"source":"tmdb","mediaType":"movie","category":"all","year":"2025","genre":"9648","sort":"popularity.desc","enabled":true}`)
+	if out["replaced"] != true {
+		t.Fatalf("same filters should replace existing rule, got %v", out)
+	}
+	rules := s.cfg().AutoPlan.Rules
+	if len(rules) != 1 || rules[0].Name != "我的悬疑片单" || rules[0].ID != first.ID {
+		t.Fatalf("auto-generated name must not overwrite custom name: %+v", rules)
+	}
+
+	// 3) 链接类型不同视为不同规则，不应互相覆盖
+	_, out = post(`{"name":"我的悬疑片单-磁力","source":"tmdb","mediaType":"movie","category":"all","year":"2025","genre":"9648","sort":"popularity.desc","kind":"magnet","enabled":true}`)
+	if out["replaced"] == true {
+		t.Fatalf("different kind must not replace existing rule: %v", out)
+	}
+	if n := len(s.cfg().AutoPlan.Rules); n != 2 {
+		t.Fatalf("expected 2 rules with different kind, got %d", n)
+	}
+
+	// 4) 用户在设置里显式改名仍然生效
+	_, out = post(`{"id":"` + first.ID + `","name":"我的新名字","source":"tmdb","mediaType":"movie","category":"all","year":"2025","genre":"9648","sort":"popularity.desc","kind":"115","enabled":true}`)
+	if out["replaced"] != true {
+		t.Fatalf("explicit edit should replace rule: %v", out)
+	}
+	if got := s.cfg().AutoPlan.Rules[0]; got.Name != "我的新名字" {
+		t.Fatalf("explicit rename lost: %+v", got)
+	}
+}
+
+func TestPurgeLegacyNoPrioritySeenReason(t *testing.T) {
+	s := newTestServer(t, "")
+	now := time.Now()
+	if err := s.st.MarkAutoPlanSeen("movie|旧跳过|", "旧跳过", "规则", "skipped", autoLegacyNoPrioReason, now.Add(7*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.st.MarkAutoPlanSeen("movie|真无资源|", "真无资源", "规则", "skipped", autoNoResReason, now.Add(7*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.st.PurgeAutoPlanSeenByReason(autoLegacyNoPrioReason)
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 legacy entry purged, n=%d err=%v", n, err)
+	}
+	memo := s.st.AutoPlanSeenMap()
+	if _, ok := memo["movie|旧跳过|"]; ok {
+		t.Fatal("legacy skip entry should be gone")
+	}
+	if _, ok := memo["movie|真无资源|"]; !ok {
+		t.Fatal("other skip reasons must be kept")
+	}
+}
+
 func TestAutoTryTitleFallsBackFromDeadSharesAndRemembersBadSources(t *testing.T) {
 	s := newTestServer(t, "")
 	it := unifiedItem{ID: 1, MediaType: "movie", Title: "测试片", Year: "2026"}
-	ranked := []jying.Resource{
+	ranked := []cuegateway.Resource{
 		{ID: 11, Description: "2160p remux A"},
 		{ID: 12, Description: "2160p web B"},
 		{ID: 13, Description: "1080p C"},
@@ -132,7 +262,7 @@ func TestAutoTryTitleSkipsKnownBadAndBoundsAttempts(t *testing.T) {
 	// Mark all three resources as bad → should return skipped, no transfers.
 	s.autoMarkBadResource(1, "https://115.com/s/aaa")
 	s.autoMarkBadResource(2, "https://115.com/s/bbb")
-	ranked := []jying.Resource{{ID: 1}, {ID: 2}}
+	ranked := []cuegateway.Resource{{ID: 1}, {ID: 2}}
 	attempts := 0
 	deps := autoTryDeps{
 		resolveLink: func(ctx context.Context, id int) (string, string, error) {
@@ -151,9 +281,9 @@ func TestAutoTryTitleSkipsKnownBadAndBoundsAttempts(t *testing.T) {
 	}
 
 	// A film with many candidates only tries autoMaxTryPerTitle of them.
-	many := make([]jying.Resource, 20)
+	many := make([]cuegateway.Resource, 20)
 	for i := range many {
-		many[i] = jying.Resource{ID: 100 + i}
+		many[i] = cuegateway.Resource{ID: 100 + i}
 	}
 	attempts = 0
 	deps.resolveLink = func(ctx context.Context, id int) (string, string, error) {

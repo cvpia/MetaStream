@@ -80,11 +80,11 @@ public final class Models {
         public String language = "zh-CN";
     }
 
-    public static class JYingConfig {
-        public String baseUrl = "https://www.jying.top";
-        public String username = "";
-        public String password = "";
-        public boolean hasPassword;
+    public static class CueConfig {
+        public String baseUrl = "";
+        public boolean hasToken;
+        public String primary = CueGateway.PRIMARY;
+        public String fallback = CueGateway.FALLBACK;
     }
 
     public static class Account115 {
@@ -98,6 +98,15 @@ public final class Models {
         public long spaceUse;
         public long spaceRemain;
         public String updatedAt;
+    }
+
+    /** PanSou 115 share search configuration as returned by /api/bootstrap. */
+    public static class PanSouConfig {
+        public String baseUrl = "";
+        public String effectiveBaseUrl = "";
+        public String defaultBaseUrl = "";
+        public boolean hasToken;
+        public boolean disabled;
     }
 
     public static class Pan115Info {
@@ -184,7 +193,8 @@ public final class Models {
         public String version = "";
         public UIState ui = new UIState();
         public TMDBConfig tmdb = new TMDBConfig();
-        public JYingConfig jying = new JYingConfig();
+        public CueConfig cue = new CueConfig();
+        public PanSouConfig pansou = new PanSouConfig();
         public Pan115Info pan115 = new Pan115Info();
         public PlayConfig play = new PlayConfig();
         public String mount = "MetaStream";
@@ -347,7 +357,7 @@ public final class Models {
         public String kind() { return isMagnet() ? "magnet" : isEd2k() ? "ed2k" : "115"; }
     }
 
-    public static class JYMovie {
+    public static class CueMovie {
         public int id;
         public String title = "";
         public String description = "";
@@ -362,7 +372,7 @@ public final class Models {
     }
 
     public static class Candidate {
-        public JYMovie movie = new JYMovie();
+        public CueMovie movie = new CueMovie();
         public double score;
         public List<Resource> resources = new ArrayList<>();
         public int allCount;
@@ -418,6 +428,8 @@ public final class Models {
         public List<Integer> genreIds = new ArrayList<>();
         public List<String> originCountry = new ArrayList<>();
         public String originalLanguage = "";
+        public int totalEpisodes;
+        public String sourceName = "";
         public String magnet;
         public String link;
     }
@@ -441,11 +453,18 @@ public final class Models {
         public String message;
         public boolean completed;
         public boolean watching;
+        public boolean skipped;
+        public String reason;
         public List<TransferItem> items = new ArrayList<>();
         public int count;
         public int updated;
         public int mergedGroups;
         public int versionFiles;
+        // series backfill progress returned by local PanSou 115 share matching
+        public int seriesTotal;
+        public List<Integer> seriesCovered = new ArrayList<>();
+        public List<Integer> missing = new ArrayList<>();
+        public List<String> picked = new ArrayList<>();
     }
 
     public static class LibItem {
@@ -883,6 +902,8 @@ public final class Models {
         public String title, originalTitle = "";
         public int year, tmdbId;
         public String mediaType = "movie";
+        public int season;
+        public String sourceName = "";
         public FindResourcesRequest(String title, String originalTitle, int year, int tmdbId, String mediaType) {
             this.title = title; this.originalTitle = originalTitle == null ? "" : originalTitle;
             this.year = year; this.tmdbId = tmdbId; this.mediaType = mediaType;

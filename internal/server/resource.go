@@ -16,32 +16,32 @@ import (
 	"time"
 	"unicode"
 
-	"meta/internal/jying"
+	"meta/internal/cuegateway"
 	"meta/internal/media"
 	"meta/internal/pan115"
+	"meta/internal/pansou"
 	"meta/internal/store"
 )
 
-func (s *Server) jy() *jying.Client {
-	cfg := s.cfg().JYing
-	return jying.New(cfg.BaseURL, cfg.Username, cfg.Password, cfg.Token, cfg.CSRF, func(token, csrf string) {
-		_ = s.st.Update(func(d *store.Data) {
-			d.Config.JYing.Token = token
-			d.Config.JYing.CSRF = csrf
-			d.Config.JYing.LoginAt = time.Now()
-		})
-	})
+func (s *Server) gw() *cuegateway.Client {
+	cfg := s.cfg().Cue
+	return cuegateway.New(cfg.BaseURL, cfg.Token)
+}
+
+func (s *Server) panSouClient() *pansou.Client {
+	cfg := s.cfg().PanSou
+	return pansou.New(pansou.EffectiveBase(cfg.BaseURL, cfg.Disabled), cfg.Token)
 }
 
 // findCacheTTL: repeat clicks on the same title are served from memory and
-// never touch jying again until the entry expires.
+// never touch the Cue gateway again until the entry expires.
 const (
 	findCacheTTL = 5 * time.Minute
 	findCooldown = 3 * time.Second
 )
 
 type findCacheEntry struct {
-	res *jying.FindResult
+	res *cuegateway.FindResult
 	at  time.Time
 }
 
@@ -55,7 +55,7 @@ func (s *Server) clearFindCache() {
 	s.resMu.Unlock()
 }
 
-// handleFindResources is the ONLY endpoint that talks to jying, and only when
+// handleFindResources is the ONLY endpoint that talks to the Cue gateway, and only when
 // the user explicitly clicks "查找 115 资源". One click resolves to a bounded
 // request budget inside Find115 (search → resource list → one link access);
 // repeat clicks within findCacheTTL cost zero upstream requests.
@@ -84,7 +84,7 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 		out := snapshotFindResult(e.res)
 		s.findMu.Unlock()
 		out.Cached = true
-		out.Requests = jying.RequestStats{}
+		out.Requests = cuegateway.RequestStats{}
 		s.annotateFindResultInLibrary(out, in.TMDBID, in.MediaType, in.Title)
 		writeJSON(w, 200, out)
 		return
@@ -103,7 +103,8 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	res, err := s.jy().Find115(ctx, in.Title, in.OriginalTitle, in.Year, in.TMDBID, in.MediaType)
+
+	res, psItems, err := s.findBoth(ctx, in.Title, in.OriginalTitle, in.Year, in.TMDBID, in.MediaType)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -112,7 +113,12 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 	pref := s.cfg().AutoPlan.Priority
 	for i := range res.Candidates {
 		res.Candidates[i].Movie.Cover = s.proxyImg(res.Candidates[i].Movie.Cover)
-		res.Candidates[i].Resources = rankResources(res.Candidates[i].Resources, pref, "")
+		if rs := rankResources(res.Candidates[i].Resources, pref, ""); len(rs) > 0 {
+			res.Candidates[i].Resources = rs
+		} else if len(res.Candidates[i].Resources) > 0 {
+			// 优先条件（链接类型 / 最低分辨率）没有命中时放宽条件，保留其他可用资源。
+			res.Candidates[i].Resources = rankResourcesRelaxed(res.Candidates[i].Resources, pref, "")
+		}
 		// Stash access tickets / pre-exposed links server-side so later copy /
 		// transfer / cloud-download actions resolve by resourceId without
 		// sending tickets from the client.
@@ -122,7 +128,7 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 			nm := &resCacheMeta{
 				Ticket: r.AccessTicket, IsMagnet: r.IsMagnet() || r.IsED2K(),
 				ShareLink: r.ShareLink, ExtractionCode: r.ExtractionCode,
-				Desc: r.Description, CachedAt: nowMeta,
+				Desc: r.Description, AccessMode: r.AccessMode, CachedAt: nowMeta,
 			}
 			// Preserve an already-resolved link cache if the ticket is unchanged.
 			if old := s.resMeta[r.ID]; old != nil && old.Ticket == r.AccessTicket && old.Link != "" {
@@ -140,11 +146,162 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 	out := snapshotFindResult(res)
 	s.findMu.Unlock()
 	s.annotateFindResultInLibrary(out, in.TMDBID, in.MediaType, in.Title)
-	s.log().Info("jying", "查找聚影资源完成", map[string]any{
+	s.log().Info("cue", "查找资源完成", map[string]any{
 		"title": in.Title, "candidates": len(out.Candidates), "requests": out.Requests,
-		"requestId": requestIDFrom(r),
+		"pansou": len(psItems), "requestId": requestIDFrom(r),
 	})
 	writeJSON(w, 200, out)
+}
+
+// findBoth queries Cue and PanSou concurrently and returns the merged result.
+// Either source may fail without blocking the other; PanSou is skipped when
+// explicitly disabled.
+func (s *Server) findBoth(ctx context.Context, title, altTitle string, year, tmdbID int, mediaType string) (*cuegateway.FindResult, []pansou.Item, error) {
+	ps := s.panSouClient()
+	type psOutcome struct {
+		items []pansou.Item
+		err   error
+	}
+	psCh := make(chan psOutcome, 1)
+	if ps.Enabled() {
+		go func() {
+			items, err := ps.Search115(ctx, title)
+			if err == nil && len(items) == 0 && strings.TrimSpace(altTitle) != "" &&
+				!strings.EqualFold(strings.TrimSpace(altTitle), strings.TrimSpace(title)) {
+				items, err = ps.Search115(ctx, altTitle)
+			}
+			psCh <- psOutcome{items, err}
+		}()
+	} else {
+		psCh <- psOutcome{}
+	}
+
+	res, cueErr := s.gw().Find115(ctx, title, altTitle, year, tmdbID, mediaType)
+	psOut := <-psCh
+	if cueErr != nil && len(psOut.items) == 0 {
+		if psOut.err != nil {
+			s.log().Warn("pansou", "PanSou 搜索失败", map[string]any{"error": psOut.err.Error()})
+		}
+		return nil, nil, cueErr
+	}
+	if res == nil {
+		res = &cuegateway.FindResult{
+			Title: title, Query: firstNonEmpty(title, altTitle),
+			Candidates: []cuegateway.Candidate{{
+				Movie: cuegateway.Movie{
+					Title: title, TMDBID: strconv.Itoa(tmdbID), TMDBMediaType: mediaType,
+					ReleaseYear: year, Year: year, MovieType: mediaType,
+				},
+				Score: 1, Checked: true,
+			}},
+		}
+	}
+	if cueErr != nil {
+		s.log().Warn("cue", "Cue 网关搜索失败，仅使用 PanSou 结果", map[string]any{"error": cueErr.Error()})
+	}
+	if psOut.err != nil {
+		s.log().Warn("pansou", "PanSou 搜索失败，仅使用 Cue 结果", map[string]any{"error": psOut.err.Error()})
+	} else if len(psOut.items) > 0 {
+		mergePanSouItems(res, psOut.items, title, altTitle, year, tmdbID, mediaType)
+	}
+	renumberResources(res)
+	return res, psOut.items, nil
+}
+
+// mergePanSouItems appends PanSou 115 share links to the first candidate.
+// PanSou links are already exposed share URLs: resolveResourceLink returns
+// them directly without spending a Cue Resolve call.
+func mergePanSouItems(res *cuegateway.FindResult, items []pansou.Item, title, altTitle string, year, tmdbID int, mediaType string) {
+	if len(res.Candidates) == 0 {
+		res.Candidates = []cuegateway.Candidate{{
+			Movie: cuegateway.Movie{
+				Title: title, TMDBID: strconv.Itoa(tmdbID), TMDBMediaType: mediaType,
+				ReleaseYear: year, Year: year, MovieType: mediaType,
+			},
+			Score: 1, Checked: true,
+		}}
+	}
+	c := &res.Candidates[0]
+	seen := map[string]bool{}
+	for _, r := range c.Resources {
+		if u := strings.TrimSpace(r.ShareLink); u != "" {
+			seen[u] = true
+		}
+	}
+	for _, it := range items {
+		u := strings.TrimSpace(it.URL)
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		note := strings.TrimSpace(it.Note)
+		if note == "" {
+			note = title
+		}
+		desc := note
+		if it.Source != "" {
+			desc += " · " + it.Source
+		}
+		c.Resources = append(c.Resources, cuegateway.Resource{
+			ResourceType:     "115",
+			ResourceTypeDisp: "115 分享",
+			ShareLink:        u,
+			ExtractionCode:   it.Password,
+			Description:      desc,
+			ResourceDesc:     note,
+			LinkExposed:      true,
+			AccessMode:       "pansou",
+			AddedBy:          "PanSou",
+			Priority:         cuegateway.DetectPriority(note),
+		})
+	}
+}
+
+// renumberResources assigns collision-free 1..N IDs across Cue and PanSou
+// results and refreshes aggregate counters.
+func renumberResources(res *cuegateway.FindResult) {
+	id := 0
+	seen := map[string]bool{}
+	for ci := range res.Candidates {
+		c := &res.Candidates[ci]
+		out := make([]cuegateway.Resource, 0, len(c.Resources))
+		for _, r := range c.Resources {
+			key := strings.TrimSpace(r.ShareLink) + "|" + r.AccessTicket
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			id++
+			r.ID = id
+			out = append(out, r)
+		}
+		c.Resources = out
+		c.AllCount = len(out)
+		c.Total115, c.TotalMagnet, c.TotalED2K, c.More115 = 0, 0, 0, 0
+		for _, r := range out {
+			switch {
+			case r.IsMagnet():
+				c.TotalMagnet++
+			case r.IsED2K():
+				c.TotalED2K++
+			case r.Is115():
+				c.Total115++
+			}
+		}
+	}
+	first := 0
+	if len(res.Candidates) > 0 {
+		for _, r := range res.Candidates[0].Resources {
+			if r.Is115() {
+				first = r.ID
+				break
+			}
+		}
+		if first == 0 && len(res.Candidates[0].Resources) > 0 {
+			first = res.Candidates[0].Resources[0].ID
+		}
+	}
+	res.First115 = first
 }
 
 // ---------- Transfer ----------
@@ -161,6 +318,10 @@ type transferReq struct {
 	Episode          int      `json:"episode"`
 	ResourceID       int      `json:"resourceId"`
 	ResourceDesc     string   `json:"resourceDesc"`
+	SourceName       string   `json:"sourceName"`
+	TotalEpisodes    int      `json:"totalEpisodes"`
+	SeriesTotal      int      `json:"-"`
+	SeriesCovered    []int    `json:"-"`
 	Original         string   `json:"originalTitle"`
 	Overview         string   `json:"overview"`
 	Year             int      `json:"year"`
@@ -364,13 +525,13 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	// Check 115 login before spending a 聚影 Access request.
+	// Check 115 login before spending a Cue 网关 Resolve request.
 	if strings.TrimSpace(s.cfg().Pan115.Cookie) == "" {
 		writeErr(w, 400, "请先在「系统设置 → 115 网盘」登录账号")
 		return
 	}
 	// Lazy link resolution: if the user clicks 转存 directly without copying
-	// first, resolve once via 聚影 Access (cached afterwards). If they already
+	// first, resolve once via Cue 网关 Resolve (cached afterwards). If they already
 	// copied, the link is in cache and costs ZERO extra Access requests.
 	if strings.TrimSpace(in.ShareLink) == "" && in.ResourceID != 0 {
 		ctx0, cancel0 := context.WithTimeout(r.Context(), 30*time.Second)
@@ -396,6 +557,9 @@ func (s *Server) transferCore(baseCtx context.Context, r *http.Request, in trans
 	cfg := s.cfg()
 	if strings.TrimSpace(cfg.Pan115.Cookie) == "" {
 		return nil, errors.New("请先在「系统设置 → 115 网盘」登录账号")
+	}
+	if s.isPanSouTransfer(in) {
+		return s.transferPanSouShare(baseCtx, r, in)
 	}
 	shareCode, pwd := pan115.ParseShareLink(in.ShareLink, in.ReceiveCode)
 	if shareCode == "" {
@@ -524,7 +688,9 @@ func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, 
 		it := store.LibItem{
 			ID: v.FID, PickCode: v.PickCode, FileName: v.Name, Size: v.Size,
 			Title: title, MediaType: mediaType, TMDBID: in.TMDBID,
-			Season: in.Season, Episode: in.Episode, Poster: in.Poster, Backdrop: in.Backdrop,
+			Season: in.Season, Episode: in.Episode,
+			SeriesTotal: in.SeriesTotal, SeriesCovered: in.SeriesCovered,
+			Poster: in.Poster, Backdrop: in.Backdrop,
 			ShareLink: in.ShareLink, ResourceID: in.ResourceID, SourceName: in.ResourceDesc,
 			CID: firstNonEmpty(v.CID, targetCID), AddedAt: now, PanDir: tf.PanPath,
 			OriginalTitle: in.Original, Overview: in.Overview, ReleaseDate: in.ReleaseDate,
@@ -573,7 +739,7 @@ func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, 
 	return items, nil
 }
 
-// ---------- Lazy link resolution (聚影 Access) ----------
+// ---------- Lazy link resolution (Cue 网关 Resolve) ----------
 // One user action = at most ONE Access API request; cached for 30 minutes so
 // copy -> transfer -> retry never burns extra quota or triggers rate limits.
 
@@ -583,6 +749,7 @@ type resCacheMeta struct {
 	ShareLink      string
 	ExtractionCode string
 	Desc           string
+	AccessMode     string
 	Link           string
 	ResolvedAt     time.Time
 	CachedAt       time.Time
@@ -590,7 +757,7 @@ type resCacheMeta struct {
 
 const (
 	resLinkTTL        = 30 * time.Minute
-	resAccessCooldown = 1200 * time.Millisecond
+	resAccessCooldown = 150 * time.Millisecond
 )
 
 type resFlight struct {
@@ -600,15 +767,15 @@ type resFlight struct {
 	err  error
 }
 
-func snapshotFindResult(res *jying.FindResult) *jying.FindResult {
+func snapshotFindResult(res *cuegateway.FindResult) *cuegateway.FindResult {
 	if res == nil {
 		return nil
 	}
 	out := *res
-	out.Candidates = make([]jying.Candidate, len(res.Candidates))
+	out.Candidates = make([]cuegateway.Candidate, len(res.Candidates))
 	copy(out.Candidates, res.Candidates)
 	for i := range out.Candidates {
-		rs := make([]jying.Resource, len(res.Candidates[i].Resources))
+		rs := make([]cuegateway.Resource, len(res.Candidates[i].Resources))
 		copy(rs, res.Candidates[i].Resources)
 		out.Candidates[i].Resources = rs
 	}
@@ -645,7 +812,7 @@ func (s *Server) resolveResourceLink(ctx context.Context, resourceID int) (link,
 		}
 	}
 	// Single-flight per resource: concurrent copy/transfer clicks on the same
-	// entry share ONE Access request instead of hammering 聚影.
+	// entry share ONE Access request instead of hammering Cue 网关.
 	if s.accessFlight == nil {
 		s.accessFlight = map[int]*resFlight{}
 	}
@@ -690,7 +857,7 @@ func (s *Server) resolveResourceLink(ctx context.Context, resourceID int) (link,
 	}
 	s.resMu.Unlock()
 	if ticket == "" {
-		err := errors.New("该资源缺少访问票据，请重新点击「查找 115 资源」")
+		err := errors.New("该资源缺少网关引用，请重新点击「查找 115 资源」")
 		s.resMu.Lock()
 		delete(s.accessFlight, resourceID)
 		f.err = err
@@ -699,8 +866,8 @@ func (s *Server) resolveResourceLink(ctx context.Context, resourceID int) (link,
 		return "", "", 0, err
 	}
 
-	actx, acancel := context.WithTimeout(ctx, 15*time.Second)
-	target, aerr := s.jy().Access(actx, resourceID, ticket)
+	actx, acancel := context.WithTimeout(ctx, 20*time.Second)
+	target, aerr := s.gw().Resolve(actx, ticket)
 	acancel()
 	if aerr != nil {
 		s.resMu.Lock()
@@ -724,7 +891,7 @@ func (s *Server) resolveResourceLink(ctx context.Context, resourceID int) (link,
 	delete(s.accessFlight, resourceID)
 	close(f.done)
 	s.resMu.Unlock()
-	s.log().Info("jying", "聚影 Access 换取真实链接", map[string]any{
+	s.log().Info("cue", "Cue 网关解析磁力链接", map[string]any{
 		"resourceId": resourceID, "kind": linkKind(target), "shareLink": target,
 	})
 	return target, ec, 1, nil

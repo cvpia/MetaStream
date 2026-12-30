@@ -801,7 +801,16 @@ html[data-theme="light"] .hero::before { background: linear-gradient(90deg, rgba
 .player-controls { flex-direction: column; align-items: stretch; gap: 8px; padding: 40px 16px 12px; }
 .pc-progress { display: flex; align-items: center; gap: 12px; }
 .pc-progress input[type="range"] { flex: 1; min-width: 80px; }
-.pc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pc-row { display: flex; align-items: center; gap: 7px; flex-wrap: nowrap; }
+.pc-row > * { flex: none; }
+.pc-row > .pc-spacer { flex: 1; }
+.player-controls .pc-btn { width: 34px; height: 34px; position: relative; }
+.player-controls .pc-btn svg { width: 17px; height: 17px; }
+@media (max-width: 1240px) {
+  .pc-row { gap: 5px; }
+  .player-controls .pc-btn { width: 31px; height: 31px; border-radius: 9px; }
+  .player-controls .pc-btn svg { width: 16px; height: 16px; }
+}
 .pc-spacer { flex: 1; min-width: 4px; }
 .player-controls .pc-btn.active, .player-controls .pc-pill.active { background: color-mix(in srgb, var(--accent) 82%, rgba(255, 255, 255, .15)); color: var(--accent-ink); }
 .player-controls .pc-pill {

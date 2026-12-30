@@ -4,10 +4,12 @@ on:
   push:
     branches:
       - ios
+      - main
     paths:
       - "ios/**"
       - ".github/workflows/ios-ipa.yml"
       - "VERSION"
+  workflow_call:
   workflow_dispatch:
     inputs:
       ref_override:

@@ -1,0 +1,188 @@
+name: Build All (Android + Server + iOS)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-all-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ------------------------------------------------------------------
+  # Android: 手机端 + TV 端，全部 ABI（arm64-v8a / armeabi-v7a / x86 / x86_64 + universal）
+  # ------------------------------------------------------------------
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK platform 36
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Generate debug keystore (used by release signing config)
+        run: |
+          set -euo pipefail
+          if [ ! -f android/debug.keystore ]; then
+            keytool -genkeypair -keystore android/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=MetaStream, OU=Mobile, O=MetaStream, L=Local, C=CN"
+          fi
+          ls -l android/debug.keystore
+
+      - name: Unit tests (core / mobile / tv)
+        working-directory: android
+        run: gradle --no-daemon :core:testDebugUnitTest :mobile:testDebugUnitTest :tv:testDebugUnitTest
+
+      - name: Build Release APKs for all ABIs
+        working-directory: android
+        run: gradle --no-daemon -PallAbis=true :mobile:assembleRelease :tv:assembleRelease
+
+      - name: Collect APKs and checksums
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d ' \r\n' < VERSION)
+          OUT="dist/ci-${VERSION}/android"
+          mkdir -p "$OUT"
+          shopt -s nullglob
+          for f in android/mobile/build/outputs/apk/release/mobile-*-release.apk; do
+            abi="$(basename "$f" -release.apk)"; abi="${abi#mobile-}"
+            cp -f "$f" "$OUT/MetaStream-Mobile-${VERSION}-${abi}.apk"
+          done
+          for f in android/tv/build/outputs/apk/release/tv-*-release.apk; do
+            abi="$(basename "$f" -release.apk)"; abi="${abi#tv-}"
+            cp -f "$f" "$OUT/MetaStream-TV-${VERSION}-${abi}.apk"
+          done
+          (cd "$OUT" && sha256sum ./*.apk > SHA256SUMS.txt)
+          ls -lh "$OUT"
+          cat "$OUT/SHA256SUMS.txt"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetaStream-Android
+          path: dist/ci-*/android/*
+          if-no-files-found: error
+          retention-days: 30
+
+  # ------------------------------------------------------------------
+  # Server: Go 单二进制，覆盖 Linux / Windows / macOS 与 amd64 / arm64 / armv7
+  # ------------------------------------------------------------------
+  server-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test ./... -count=1
+
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: server-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, goarm: "" }
+          - { goos: linux, goarch: arm64, goarm: "" }
+          - { goos: linux, goarch: arm, goarm: "7" }
+          - { goos: windows, goarch: amd64, goarm: "" }
+          - { goos: darwin, goarch: amd64, goarm: "" }
+          - { goos: darwin, goarch: arm64, goarm: "" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Fetch embedded ffmpeg (Windows only)
+        if: matrix.goos == 'windows'
+        run: bash scripts/fetch-ffmpeg.sh
+
+      - name: Build server binary
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d ' \r\n' < VERSION)
+          OUT="dist/ci-${VERSION}/server"
+          mkdir -p "$OUT"
+          EXT=""
+          [ "${{ matrix.goos }}" = "windows" ] && EXT=".exe"
+          ARM="${GOARM_LABEL:-}"
+          if [ "${{ matrix.goarch }}" = "arm" ]; then
+            ARM="armv${{ matrix.goarm }}"
+          else
+            ARM="${{ matrix.goarch }}"
+          fi
+          NAME="MetaStream-Server-${VERSION}-${{ matrix.goos }}-${ARM}${EXT}"
+          CGO_ENABLED=0 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" GOARM="${{ matrix.goarm }}" \
+            go build -trimpath -ldflags="-s -w -X meta/internal/server.Version=${VERSION}" -o "$OUT/$NAME" .
+          ls -lh "$OUT/$NAME"
+          (cd "$OUT" && sha256sum "$NAME" > "$NAME.sha256")
+
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetaStream-Server-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goarm }}
+          path: dist/ci-*/server/*
+          if-no-files-found: error
+          retention-days: 30
+
+  # ------------------------------------------------------------------
+  # iOS: 复用 ios-ipa.yml（arm64 unsigned IPA）
+  # ------------------------------------------------------------------
+  ios:
+    uses: ./.github/workflows/ios-ipa.yml
+    permissions:
+      contents: write
+
+  # ------------------------------------------------------------------
+  # 打 tag（v*）时把全部产物汇总到 GitHub Release
+  # ------------------------------------------------------------------
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android, server, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: List artifacts
+        run: find artifacts -type f | sort
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true

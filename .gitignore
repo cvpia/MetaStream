@@ -38,3 +38,6 @@
 # workbuddy local scratch / local toolchain (not part of repo)
 /.workbuddy/tmp/
 /.workbuddy/xtool-local/
+
+# scratch notes
+*.miora

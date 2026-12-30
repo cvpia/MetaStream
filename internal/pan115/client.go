@@ -146,6 +146,13 @@ func New(cookie string) *Client {
 }
 
 // SetCookie parses and stores the credential.
+// SetHTTPClient allows tests to inject a custom transport.
+func (c *Client) SetHTTPClient(hc *http.Client) {
+	if hc != nil {
+		c.hc = hc
+	}
+}
+
 func (c *Client) SetCookie(cookie string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -295,7 +302,9 @@ func QRStart(ctx context.Context, app string) (*QRSession, error) {
 		return nil, fmt.Errorf("不支持的登录渠道: %s", app)
 	}
 	hc := &http.Client{Timeout: 20 * time.Second}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://qrcodeapi.115.com/api/1.0/"+app+"/1.0/token/", nil)
+	// 115 的二维码 token 必须走 web 渠道（通用扫码码），所选渠道只用于扫码确认后的换票。
+	// 用 wechatmini / alipaymini 拿 token 时，115 App 扫码会提示「参数错误」。
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://qrcodeapi.115.com/api/1.0/web/1.0/token/", nil)
 	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("Accept", "application/json")
 	resp, err := hc.Do(req)
@@ -333,11 +342,8 @@ func QRStart(ctx context.Context, app string) (*QRSession, error) {
 
 // QRImage fetches the QR image (PNG) rendered by 115 for the given uid and channel.
 func QRImage(ctx context.Context, uid, app string) ([]byte, error) {
-	if app == "" {
-		app = "wechatmini"
-	}
 	hc := &http.Client{Timeout: 20 * time.Second}
-	u := "https://qrcodeapi.115.com/api/1.0/" + app + "/1.0/qrcode?uid=" + url.QueryEscape(uid)
+	u := "https://qrcodeapi.115.com/api/1.0/web/1.0/qrcode?uid=" + url.QueryEscape(uid)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	req.Header.Set("User-Agent", UserAgent)
 	resp, err := hc.Do(req)

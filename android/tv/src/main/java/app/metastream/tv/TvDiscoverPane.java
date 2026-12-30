@@ -69,8 +69,14 @@ public class TvDiscoverPane {
         LinearLayout head = TvUi.hbox(act);
         head.addView(TvUi.titleCompact(act, "发现"));
         head.addView(TvUi.gap(act, 12));
-        srcTmdb = TvUi.chipSmall(act, "TMDB", true, v -> setSource("tmdb"));
-        srcDouban = TvUi.chipSmall(act, "豆瓣", false, v -> setSource("douban"));
+        boolean tmdbReady = core.boot != null && core.boot.tmdb != null
+                && ((core.boot.tmdb.apiKey != null && !core.boot.tmdb.apiKey.isEmpty()) || (core.boot.tmdb.accessToken != null && !core.boot.tmdb.accessToken.isEmpty()));
+        if (core.isLocalMode() && !tmdbReady) {
+            source = "douban";
+            category = "hot";
+        }
+        srcTmdb = TvUi.chipSmall(act, "TMDB", "tmdb".equals(source), v -> setSource("tmdb"));
+        srcDouban = TvUi.chipSmall(act, "豆瓣", "douban".equals(source), v -> setSource("douban"));
         head.addView(srcTmdb);
         head.addView(TvUi.gap(act, 6));
         head.addView(srcDouban);
@@ -126,8 +132,9 @@ public class TvDiscoverPane {
     }
 
     public void requestInitialFocus() {
-        srcTmdb.post(() -> {
-            if (!srcTmdb.requestFocus() && items.size() > 0 && !cards.isEmpty()) cards.get(0).requestFocus();
+        TextView first = "douban".equals(source) ? srcDouban : srcTmdb;
+        first.post(() -> {
+            if (!first.requestFocus() && items.size() > 0 && !cards.isEmpty()) cards.get(0).requestFocus();
         });
     }
 
@@ -306,7 +313,7 @@ public class TvDiscoverPane {
                 && ((core.boot.tmdb.apiKey != null && !core.boot.tmdb.apiKey.isEmpty()) || (core.boot.tmdb.accessToken != null && !core.boot.tmdb.accessToken.isEmpty()));
         if ("tmdb".equals(source) && core.boot != null && core.boot.tmdb != null && !tmdbOk) {
             errorTitle = "尚未配置 TMDB";
-            error = "TMDB 需要先配置 API Key（访问令牌），配置完成后即可使用 TMDB 发现页；豆瓣来源可直接使用。";
+            error = "TMDB 需要先配置 API Key（访问令牌），配置完成后即可使用发现页。";
             needsTmdb = true;
             loading = false;
             items.clear();
@@ -401,10 +408,7 @@ public class TvDiscoverPane {
                 box.addView(m);
                 LinearLayout acts = TvUi.hbox(act);
                 if (needsTmdb && core.isAdmin()) {
-                    TextView go = TvUi.btn(act, "去配置 TMDB", true, v -> host.openSettings("tmdb"));
-                    acts.addView(go);
-                    acts.addView(TvUi.gap(act, 10));
-                    acts.addView(TvUi.btn(act, "改用豆瓣", false, v -> setSource("douban")));
+                    acts.addView(TvUi.btn(act, "去配置 TMDB", true, v -> host.openSettings("tmdb")));
                 } else if (core.metaData == null) {
                     acts.addView(TvUi.btn(act, "重试", true, v -> {
                         error = "";
@@ -413,8 +417,6 @@ public class TvDiscoverPane {
                     }));
                 } else {
                     acts.addView(TvUi.btn(act, "重试", true, v -> load(true)));
-                    acts.addView(TvUi.gap(act, 10));
-                    acts.addView(TvUi.btn(act, "改用豆瓣", false, v -> setSource("douban")));
                 }
                 box.addView(acts);
             } else {

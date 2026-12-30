@@ -17,7 +17,7 @@ import (
 	"meta/internal/store"
 )
 
-func newTestServer(t *testing.T, jyURL string) *Server {
+func newTestServer(t *testing.T, gwURL string) *Server {
 	t.Helper()
 	st, err := store.Open(t.TempDir() + "/config.json")
 	if err != nil {
@@ -25,73 +25,77 @@ func newTestServer(t *testing.T, jyURL string) *Server {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	_ = st.Update(func(d *store.Data) {
-		d.Config.JYing.BaseURL = jyURL
-		d.Config.JYing.Token = "tok-test"
-		d.Config.JYing.CSRF = "csrf-test"
+		d.Config.Cue.BaseURL = gwURL
+		d.Config.Cue.Token = "tok-test"
+		// Isolate tests from the built-in public PanSou instance; PanSou tests
+		// point at their own httptest servers and re-enable it explicitly.
+		d.Config.PanSou.Disabled = true
 	})
 	return New(st)
 }
 
-func TestLazyResourceResolutionAntiFengKong(t *testing.T) {
-	var searchHits, resHits, accessHits atomic.Int32
+func TestLazyResourceResolutionGateway(t *testing.T) {
+	var searchHits, resolveHits atomic.Int32
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/app/movies/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/search", func(w http.ResponseWriter, r *http.Request) {
 		searchHits.Add(1)
-		_, _ = w.Write([]byte(`{"status":"success","data":{"page":1,"has_more":false,"results":[
-			{"id":11,"title":"测试影片","tmdb_id":"246412","movie_type":"movie","release_year":2025,"netdisk_count":2}
-		]}}`))
+		var in map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if in["query"] != "测试影片" {
+			t.Errorf("unexpected query %q", in["query"])
+		}
+		_, _ = w.Write([]byte(`{"items":[
+			{"title":"测试影片","name":"测试影片 2025 2160p REMUX","year":2025,"resolution":2160,"size":50000000000,"ref":"ref-1"},
+			{"title":"测试影片","name":"测试影片 2025 1080p","year":2025,"resolution":1080,"size":8000000000,"ref":"ref-2","magnet":"magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+			{"title":"测试影片","name":"测试影片 2025 720p","year":2025,"resolution":720,"size":2000000000,"ref":"ref-3"}
+		]}`))
 	})
-	mux.HandleFunc("/api/app/movie/11/resources/", func(w http.ResponseWriter, r *http.Request) {
-		resHits.Add(1)
-		_, _ = w.Write([]byte(`{"status":"success","data":{"movie_id":11,"resources":[
-			{"id":101,"resource_type":"115","share_link":"","access_ticket":"t1","description":"115 分享一"},
-			{"id":102,"resource_type":"115","share_link":"https://115.com/s/preexposed","access_ticket":"t2","description":"预公开 115"},
-			{"id":105,"resource_type":"magnet","resource_type_display":"磁力","share_link":"","access_ticket":"t4","description":"磁力 4K"},
-			{"id":106,"resource_type":"magnet","resource_type_display":"磁力","share_link":"magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","access_ticket":"t5","description":"公开磁力"},
-			{"id":104,"resource_type":"quark","share_link":"https://pan.quark.cn/s/abc","description":"夸克"}
-		]}}`))
+	mux.HandleFunc("/v1/resolve", func(w http.ResponseWriter, r *http.Request) {
+		resolveHits.Add(1)
+		var in map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if in["ref"] == "ref-1" {
+			timeSleep(60) // slow response: concurrent callers must join single-flight
+		}
+		_, _ = w.Write([]byte(`{"magnet":"magnet:?xt=urn:btih:` + strings.Repeat("a", 40) + `"}`))
 	})
-	mux.HandleFunc("/api/app/resource/101/access/", func(w http.ResponseWriter, r *http.Request) {
-		accessHits.Add(1)
-		timeSleep(60) // slow response: concurrent callers must join single-flight
-		_, _ = w.Write([]byte(`{"status":"success","target":"https://115.com/s/sw123?password=abcd"}`))
-	})
-	mux.HandleFunc("/api/app/resource/105/access/", func(w http.ResponseWriter, r *http.Request) {
-		accessHits.Add(1)
-		_, _ = w.Write([]byte(`{"status":"success","target":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"}`))
-	})
-	jysrv := httptest.NewServer(mux)
-	defer jysrv.Close()
+	gwsrv := httptest.NewServer(mux)
+	defer gwsrv.Close()
 
-	s := newTestServer(t, jysrv.URL)
+	s := newTestServer(t, gwsrv.URL)
 
-	// 1) Find lists 115 + magnet, and makes ZERO Access requests.
+	// 1) Find calls /v1/search once and ZERO /v1/resolve.
 	body := strings.NewReader(`{"title":"测试影片","year":2025,"tmdbId":246412,"mediaType":"movie"}`)
 	rr := httptest.NewRecorder()
 	s.handleFindResources(rr, httptest.NewRequest(http.MethodPost, "/api/resources/find", body))
 	if rr.Code != 200 {
 		t.Fatalf("find status=%d body=%s", rr.Code, rr.Body.String())
 	}
-	if accessHits.Load() != 0 || searchHits.Load() != 1 || resHits.Load() != 1 {
-		t.Fatalf("find budget wrong: search=%d res=%d access=%d", searchHits.Load(), resHits.Load(), accessHits.Load())
+	if searchHits.Load() != 1 || resolveHits.Load() != 0 {
+		t.Fatalf("find budget wrong: search=%d resolve=%d", searchHits.Load(), resolveHits.Load())
 	}
 	var found struct {
 		Candidates []struct {
-			Total115    int `json:"total115"`
 			TotalMagnet int `json:"totalMagnet"`
 			Resources   []struct {
-				ID int `json:"id"`
+				ID           int    `json:"id"`
+				AccessTicket string `json:"access_ticket"`
+				ShareLink    string `json:"share_link"`
 			} `json:"resources"`
 		} `json:"candidates"`
 	}
 	if err := json.Unmarshal(rr.Body.Bytes(), &found); err != nil {
 		t.Fatalf("decode find: %v", err)
 	}
-	if len(found.Candidates) == 0 || found.Candidates[0].Total115 != 2 || found.Candidates[0].TotalMagnet != 2 || len(found.Candidates[0].Resources) != 4 {
-		t.Fatalf("expected 2x115 + 2 magnet listed (quark filtered), got %+v", found.Candidates)
+	if len(found.Candidates) != 1 || found.Candidates[0].TotalMagnet != 3 || len(found.Candidates[0].Resources) != 3 {
+		t.Fatalf("expected 3 magnet resources, got %+v", found.Candidates)
+	}
+	ids := map[string]int{}
+	for _, res := range found.Candidates[0].Resources {
+		ids[res.AccessTicket] = res.ID
 	}
 
-	// 2) 8 concurrent clicks on the SAME resource must only cost ONE Access call.
+	// 2) 8 concurrent clicks on the SAME resource must only cost ONE Resolve.
 	const N = 8
 	var wg sync.WaitGroup
 	links := make([]string, N)
@@ -100,7 +104,7 @@ func TestLazyResourceResolutionAntiFengKong(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			l, _, u, err := s.resolveResourceLink(context.Background(), 101)
+			l, _, u, err := s.resolveResourceLink(context.Background(), ids["ref-1"])
 			if err != nil {
 				t.Errorf("resolve %d: %v", i, err)
 			}
@@ -108,46 +112,44 @@ func TestLazyResourceResolutionAntiFengKong(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if accessHits.Load() != 1 {
-		t.Fatalf("concurrent resolve cost %d Access calls, want 1", accessHits.Load())
+	if resolveHits.Load() != 1 {
+		t.Fatalf("concurrent resolve cost %d gateway calls, want 1", resolveHits.Load())
 	}
 	for i := 0; i < N; i++ {
-		if links[i] != "https://115.com/s/sw123?password=abcd" {
+		if !strings.HasPrefix(links[i], "magnet:?xt=urn:btih:") {
 			t.Fatalf("goroutine %d got link %q", i, links[i])
 		}
 	}
-	// 3) Subsequent copy/transfer for same resource: 0 Access.
-	_, _, used, err := s.resolveResourceLink(context.Background(), 101)
-	if err != nil || used != 0 || accessHits.Load() != 1 {
-		t.Fatalf("repeat resolve used=%d err=%v totalAccess=%d", used, err, accessHits.Load())
+
+	// 3) Subsequent copy/transfer for same resource: 0 Resolve.
+	_, _, used, err := s.resolveResourceLink(context.Background(), ids["ref-1"])
+	if err != nil || used != 0 || resolveHits.Load() != 1 {
+		t.Fatalf("repeat resolve used=%d err=%v totalResolve=%d", used, err, resolveHits.Load())
 	}
-	// 4) Pre-exposed 115 link and direct magnet URI never call Access.
-	_, _, used, _ = s.resolveResourceLink(context.Background(), 102)
-	if used != 0 {
-		t.Fatalf("pre-exposed link used Access: %d", used)
+	// 4) Search already exposed a direct magnet URI: 0 Resolve.
+	_, _, used, _ = s.resolveResourceLink(context.Background(), ids["ref-2"])
+	if used != 0 || resolveHits.Load() != 1 {
+		t.Fatalf("pre-exposed magnet used Resolve: %d", used)
 	}
-	_, _, used, _ = s.resolveResourceLink(context.Background(), 106)
-	if used != 0 {
-		t.Fatalf("direct magnet URI used Access: %d", used)
-	}
-	// 5) Another magnet resource: 1 Access via /api/resources/link handler, then cached.
+	// 5) Another magnet resource: 1 Resolve via /api/resources/link handler, then cached.
 	for k := 0; k < 2; k++ {
 		rr = httptest.NewRecorder()
-		s.handleResourceLink(rr, httptest.NewRequest(http.MethodPost, "/api/resources/link", strings.NewReader(`{"resourceId":105}`)))
+		payload := fmt.Sprintf(`{"resourceId":%d}`, ids["ref-3"])
+		s.handleResourceLink(rr, httptest.NewRequest(http.MethodPost, "/api/resources/link", strings.NewReader(payload)))
 		if rr.Code != 200 || !strings.Contains(rr.Body.String(), "magnet:?xt=") {
 			t.Fatalf("magnet link handler status=%d body=%s", rr.Code, rr.Body.String())
 		}
 	}
-	if accessHits.Load() != 2 {
-		t.Fatalf("expected 2 total Access calls so far, got %d", accessHits.Load())
+	if resolveHits.Load() != 2 {
+		t.Fatalf("expected 2 total Resolve calls so far, got %d", resolveHits.Load())
 	}
-	// 6) Transfer without 115 login refuses BEFORE touching 聚影 Access.
+	// 6) Transfer without 115 login refuses BEFORE touching gateway Resolve.
 	rr = httptest.NewRecorder()
-	s.handleTransfer(rr, httptest.NewRequest(http.MethodPost, "/api/transfer", strings.NewReader(`{"resourceId":101}`)))
-	if rr.Code != 400 || accessHits.Load() != 2 {
-		t.Fatalf("unauthenticated transfer should cost 0 Access (status=%d access=%d)", rr.Code, accessHits.Load())
+	s.handleTransfer(rr, httptest.NewRequest(http.MethodPost, "/api/transfer", strings.NewReader(fmt.Sprintf(`{"resourceId":%d}`, ids["ref-1"]))))
+	if rr.Code != 400 || resolveHits.Load() != 2 {
+		t.Fatalf("unauthenticated transfer should cost 0 Resolve (status=%d resolve=%d)", rr.Code, resolveHits.Load())
 	}
-	fmt.Println("verified upstream Access count =", accessHits.Load())
+	fmt.Println("verified gateway Resolve count =", resolveHits.Load())
 }
 
 func TestPickFromZipAndMagnetHash(t *testing.T) {

@@ -3,7 +3,7 @@
    - 发现（TMDB / 豆瓣、分类、筛选、分页）
    - 搜索（TMDB + 豆瓣）
    - 详情（演员 / 推荐 / 查找 115 资源 / 转存并播放）
-   - 系统设置（外观 / 115 扫码与 Cookie / 聚影 / TMDB / 播放与硬件 / 访问安全）
+   - 系统设置（外观 / 115 扫码与 Cookie / Cue 网关 / TMDB / 播放与硬件 / 访问安全）
    - 图层管理（底部面板 / 右侧抽屉 / 居中对话框）、确认框、TV 输入框编辑
    ============================================================ */
 (function () {
@@ -667,8 +667,7 @@
             <div class="ds-dov">${esc(d.overview || '暂无简介')}</div>
             ${(d.directors && d.directors.length) ? `<div class="ds-dorig">导演：${esc(d.directors.join(' / '))}</div>` : ''}
             <div class="ds-dactions">
-              ${canAdd() ? `<button class="ds-btn primary lg" ${tf} id="dsFind">${ic('search')} 查找 115 资源</button>
-              <a class="ds-btn lg" href="https://www.jying.top/" target="_blank" rel="noreferrer" ${tf}>${ic('link')} 聚影站点</a>`
+              ${canAdd() ? `<button class="ds-btn primary lg" ${tf} id="dsFind">${ic('search')} 查找 115 资源</button>`
                 : `<span class="ds-badge">${ic('shield')} 当前账号为${esc(ROLE_TEXT[authUser().role] || '浏览')}，未开通「添加资源」权限，仅可浏览</span>`}
             </div>
           </div>
@@ -693,8 +692,8 @@
   function quotaText(res) {
     const rq = res.requests || {};
     const used = (rq.search || 0) + (rq.resources || 0) + (rq.access || 0) + (rq.login || 0);
-    if (res.cached) return '缓存命中 · 本次访问聚影 0 次（结果 5 分钟内复用）';
-    return `本次访问聚影 ${used} 次：搜索 ${rq.search || 0} · 资源列表 ${rq.resources || 0} · 取链接 ${rq.access || 0}${rq.login ? ` · 登录 ${rq.login}` : ''}`;
+    if (res.cached) return '缓存命中 · 本次访问 Cue 网关 0 次（结果 5 分钟内复用）';
+    return `本次访问 Cue 网关 ${used} 次：搜索 ${rq.search || 0} · 磁力解析 ${rq.access || 0}`;
   }
 
   function isMagnetRes(r) {
@@ -738,7 +737,7 @@
       <div class="ds-res-desc">${esc(r.description || (kind === 'ed2k' ? '电驴 eD2k 资源，可推送 115 云下载' : cloud ? '磁力资源' : '115 分享资源'))}</div>
       <div class="ds-res-meta">${metaBits.join('')}</div>
       ${inlib ? `<div class="ds-inlib-tip">${ic('check')}<span>${esc(inlibNote)}</span></div>` : ''}
-      <div class="ds-res-link" data-ltext="${esc(r.id)}">${esc(link || '链接待解析 · 点击按钮时才向聚影申请')}</div>
+      <div class="ds-res-link" data-ltext="${esc(r.id)}">${esc(link || '链接待解析 · 点击按钮时才向 Cue 网关解析')}</div>
       <div class="ds-res-actions">
         ${canAdd() ? `<button class="ds-btn sm ghost" ${tf} data-res-copy="1" data-cloud="${cloud ? 1 : 0}" data-link="${esc(link)}" data-rid="${esc(r.id)}">${ic('copy')} ${kind === 'magnet' ? '复制磁力' : kind === 'ed2k' ? '复制电驴' : '复制'}</button>
         ${cloud
@@ -773,7 +772,7 @@
       const m = c.movie;
       let resHtml;
       if (!c.checked) {
-        resHtml = `<div class="ds-res-note">本次未查询该条目的资源列表（每次查找只查询匹配度最高的一条，以节省聚影访问次数）</div>`;
+        resHtml = `<div class="ds-res-note">本次未查询该条目的资源列表（每次查找只查询匹配度最高的一条）</div>`;
       } else if (c.resources && c.resources.length) {
         resHtml = c.resources.map((r) => resourceItemHTML(r, c, tf)).join('');
       } else {
@@ -785,7 +784,7 @@
           ${m.cover ? `<img src="${esc(m.cover)}" class="ds-cand-cover" alt="">` : ''}
           <div class="ds-cand-main">
             <div class="ds-cand-t">${esc(m.title)} ${m.release_year ? `<em>(${m.release_year})</em>` : ''}</div>
-            <div class="ds-cand-s">聚影 #${m.id} · ${candTypeLabel(m.movie_type)}${m.region ? ' · ' + esc(m.region) : ''} · 匹配度 ${Math.round(c.score)}</div>
+            <div class="ds-cand-s">Cue 网关 · ${candTypeLabel(m.movie_type)}${m.region ? ' · ' + esc(m.region) : ''} · 匹配度 ${Math.round(c.score)}</div>
           </div>
           <span class="ds-badge ${total ? 'accent' : ''}">${total ? `${c.total115 || 0} 个115 · ${c.totalMagnet || 0} 磁力 · ${c.totalEd2k || 0} 电驴` : (c.checked ? '无可用资源' : '未查询')}</span>
         </div>
@@ -931,8 +930,8 @@
   function openResourcePanel(d, dev, ctx) {
     if (!canAdd()) { toast('当前账号未开通「添加资源」权限，不能查找 / 转存资源', 'info', 3200); return; }
     const tf = dev.tf || '';
-    const headHtml = `<div class="ds-sheet-head"><div class="ds-sheet-title"><b>115 / 磁力 / 电驴资源 · ${esc(d.title)}</b><span>${esc(d.year || '')} · 同时列出 115 分享、磁力与电驴链接；仅点击复制 / 转存 / 115云下载 时取链接</span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>`;
-    const loadingHtml = `${headHtml}<div class="ds-tbody"><div class="ds-loading"><span class="spinner"></span><div>正在聚影检索 115 与磁力资源…</div><div class="ds-dim">只读取资源列表，不在查找阶段预取真实链接</div></div></div>`;
+    const headHtml = `<div class="ds-sheet-head"><div class="ds-sheet-title"><b>115 / 磁力 / 电驴资源 · ${esc(d.title)}</b><span>${esc(d.year || '')} · Cue 云端检索网关列出 4K / 杜比视界 / 原盘等磁力资源；仅点击复制 / 115云下载 时解析真实磁力</span></div><button class="ds-icon-btn" data-layer-close aria-label="关闭">${ic('x')}</button></div>`;
+    const loadingHtml = `${headHtml}<div class="ds-tbody"><div class="ds-loading"><span class="spinner"></span><div>正在通过 Cue 网关检索磁力资源…</div><div class="ds-dim">先取资源引用，不在查找阶段预解析磁力</div></div></div>`;
     const layer = openLayer(dev, {
       variant: 'panel',
       html: loadingHtml,
@@ -955,17 +954,14 @@
         if (layer.isClosed()) return;
         let body;
         if (!res.candidates || !res.candidates.length) {
-          body = emptyBox('search', '聚影暂未收录该片', '已按片名与年份在聚影检索，没有找到匹配条目。可以稍后重试，或前往聚影站点反馈求片。', `<a class="ds-btn" href="https://www.jying.top/" target="_blank" rel="noreferrer" ${tf}>${ic('link')} 打开聚影</a>`);
+          body = emptyBox('search', 'Cue 网关暂未找到该片', '已按片名在 Cue 云端检索网关查询，没有找到匹配资源。可以换个关键词或稍后重试。', `<button class="ds-btn" ${tf} data-retry-find>${ic('refresh')} 重试</button>`);
         } else {
           body = resourcesBodyHTML(res, d, tf);
         }
         layer.setHTML(`${headHtml}<div class="ds-tbody">${body}</div>`, '[data-offline], [data-transfer], .ds-btn.primary, [data-layer-close]');
       } catch (e) {
         if (layer.isClosed()) return;
-        const needKey = /API Key|聚影/i.test(e.message || '');
-        const action = needKey
-          ? `<button class="ds-btn primary" ${tf} data-navto="settings?tab=jying">${ic('key')} 去配置聚影账号</button><button class="ds-btn" ${tf} data-retry-find>重试</button>`
-          : `<button class="ds-btn" ${tf} data-retry-find>${ic('refresh')} 重试</button><button class="ds-btn" ${tf} data-navto="settings?tab=jying">检查设置</button>`;
+        const action = `<button class="ds-btn" ${tf} data-retry-find>${ic('refresh')} 重试</button><button class="ds-btn" ${tf} data-navto="settings?tab=cue">${ic('key')} 检查 Cue 网关设置</button>`;
         layer.setHTML(`${headHtml}<div class="ds-tbody">${emptyBox('alert', '检索失败', e.message || String(e), action)}</div>`, '[data-retry-find]');
       }
     }
@@ -983,7 +979,7 @@
           let used = 0;
           if (!link) {
             const r = await api('/api/resources/link', { method: 'POST', body: { resourceId: parseInt(cp.dataset.rid, 10) || 0 } });
-            if (!r.link) throw new Error('聚影未返回有效链接');
+            if (!r.link) throw new Error('Cue 网关未返回有效磁力链接');
             link = r.link; used = r.access || 0;
             syncDsResolvedLink(layer.panel, parseInt(cp.dataset.rid, 10) || 0, link, r.extractionCode || '');
           }
@@ -1132,7 +1128,8 @@
       ...(appMode ? [['server', '服务器地址', 'server']] : []),
       ['appearance', '外观皮肤', 'palette'],
       ['pan115', '115 网盘', 'cloud'],
-      ['jying', '聚影账号', 'key'],
+      ['cue', 'Cue 检索网关', 'key'],
+      ['pansou', 'PanSou 资源', 'search'],
       ['tmdb', 'TMDB 与代理', 'film'],
       ['play', '播放与硬件加速', 'chip'],
       ['dirs', '目录分类', 'folder'],
@@ -1156,7 +1153,8 @@
       if (k === 'server') return serverHTML();
       if (k === 'appearance') return appearanceHTML();
       if (k === 'pan115') return panHTML();
-      if (k === 'jying') return jyingHTML();
+      if (k === 'cue') return cueHTML();
+      if (k === 'pansou') return panSouHTML();
       if (k === 'tmdb') return tmdbHTML();
       if (k === 'play') return playHTML();
       if (k === 'security') return securityHTML();
@@ -1303,19 +1301,40 @@
         </div>`;
     }
 
-    function jyingHTML() {
-      const jy = boot().jying || {};
+    function cueHTML() {
+      const cueCfg = boot().cue || {};
       return `<div class="ds-card">
-        <div class="ds-card-head"><div class="ds-card-ico">${ic('key')}</div><div><h3>聚影（jying.top）账号</h3><p>使用聚影网站账号密码调用站内接口。每次点击「查找资源」固定 1 次搜索 + 1 次资源列表，查找阶段 0 次取链接（结果缓存 5 分钟、查找冷却 3 秒）；仅当你点击「复制」「转存」或「115云下载」时才按资源取 1 次真实链接（间隔 ≥1.2 秒，已解析链接缓存 30 分钟，先复制再转存 / 云下载不重复扣次数）。</p></div></div>
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('key')}</div><div><h3>Cue 云端检索网关</h3><p>默认连接内置主备镜像（${esc(cueCfg.primary || 'https://cue-api.nyork.cn')} / ${esc(cueCfg.fallback || 'https://cue.mukicheung.com')}），主备故障自动切换，无需账号。查找阶段只取资源引用，点击复制或 115 云下载时才解析真实磁力。</p></div></div>
         <div class="ds-form">
-          <div class="ds-field"><label>站点地址</label><input class="ds-input" id="dsJyBase" value="${esc(jy.baseUrl || 'https://www.jying.top')}" placeholder="https://www.jying.top" ${tf}></div>
-          <div class="ds-field"><label>聚影账号（用户名或邮箱）</label><input class="ds-input" id="dsJyUser" value="${esc(jy.username || '')}" placeholder="聚影登录用户名 / 邮箱" autocomplete="username" ${tf}></div>
-          <div class="ds-field"><label>密码</label>
-            <div class="ds-inputwrap"><input class="ds-input" id="dsJyPass" type="password" value="" placeholder="${jy.hasPassword ? '已保存，留空则不修改' : '聚影登录密码'}" autocomplete="current-password" ${tf}><button class="ds-reveal" type="button" ${tf} data-reveal="dsJyPass">${ic('eye')}</button></div>
-            <div class="ds-hint">${jy.hasPassword ? '账号密码已保存' : '尚未保存账号密码'}。保存不会登录聚影，仅在点击「查找 115 资源」时使用；登录态失效会在那次查找中自动重新登录。账号密码只保存在本机数据文件中。</div>
+          <div class="ds-field"><label>自定义网关地址（可选，留空使用内置主备）</label><input class="ds-input" id="dsCueBase" value="${esc(cueCfg.baseUrl || '')}" placeholder="https://gateway.example" ${tf}></div>
+          <div class="ds-field"><label>独立访问令牌（可选）</label>
+            <div class="ds-inputwrap"><input class="ds-input" id="dsCueToken" type="password" value="" placeholder="${cueCfg.hasToken ? '已保存，留空则不修改' : '公开网关无需令牌'}" autocomplete="off" ${tf}><button class="ds-reveal" type="button" ${tf} data-reveal="dsCueToken">${ic('eye')}</button></div>
+            <div class="ds-hint">${cueCfg.hasToken ? '已保存独立授权令牌' : '公开网关免令牌'}。令牌加密保存在本机，不从 Web API 返回；留空保存会清除令牌。</div>
           </div>
         </div>
-        <div class="ds-actions"><button class="ds-btn primary" id="dsJySave" ${tf}>${ic('check')} 保存账号</button></div>
+        <div class="ds-actions"><button class="ds-btn primary" id="dsCueSave" ${tf}>${ic('check')} 保存网关</button></div>
+      </div>`;
+    }
+
+    function panSouHTML() {
+      const psCfg = boot().pansou || {};
+      const psDefault = psCfg.defaultBaseUrl || 'https://so.252035.xyz';
+      return `<div class="ds-card">
+        <div class="ds-card-head"><div class="ds-card-ico">${ic('search')}</div><div><h3>PanSou 资源搜索</h3><p>已内置公共盘搜 ${esc(psDefault)}，无需配置即可使用；也可以填写自建或可用的 PanSou API 地址覆盖内置地址，或勾选禁用。与 Cue 网关并行查询，只取 115 分享链接；转存时按 TMDB / 豆瓣条目精准匹配版本（优先 MKV、4K / 2K），匹配不到跳过；剧集按集号清点并只补缺集。</p></div></div>
+        <div class="ds-form">
+          <div class="ds-field"><label>PanSou API 地址（留空使用内置）</label><input class="ds-input" id="dsPanSouBase" value="${esc(psCfg.baseUrl || '')}" placeholder="内置 ${esc(psDefault)}，可填自建地址覆盖" ${tf}>
+            <div class="ds-hint">当前生效：${esc(psCfg.effectiveBaseUrl || '未启用（已禁用）')}${psCfg.baseUrl ? '（自定义）' : (psCfg.disabled ? '' : '（内置）')}。</div>
+          </div>
+          <div class="ds-field"><label>访问令牌（可选）</label>
+            <div class="ds-inputwrap"><input class="ds-input" id="dsPanSouToken" type="password" value="" placeholder="${psCfg.hasToken ? '已保存，留空则不修改' : '未启用认证可留空'}" autocomplete="off" ${tf}><button class="ds-reveal" type="button" ${tf} data-reveal="dsPanSouToken">${ic('eye')}</button></div>
+            <div class="ds-hint">${psCfg.hasToken ? '已保存访问令牌' : '公开实例无需令牌'}。令牌不通过 Web API 返回；留空保存会清除令牌。</div>
+          </div>
+          <div class="ds-field" style="grid-column:1/-1">
+            <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="dsPanSouDisabled" ${psCfg.disabled ? 'checked' : ''} ${tf} style="width:16px;height:16px"> 禁用 PanSou 搜索（不查询 115 分享链接）</label>
+            <div class="ds-hint">取消勾选且地址留空时使用内置地址；填写自定义地址后优先使用自定义地址；勾选禁用后两者都不生效。</div>
+          </div>
+        </div>
+        <div class="ds-actions"><button class="ds-btn primary" id="dsPanSouSave" ${tf}>${ic('check')} 保存 PanSou</button><button class="ds-btn" id="dsPanSouTest" ${tf}>${ic('refresh')} 测试连接</button></div>
       </div>`;
     }
 
@@ -1736,17 +1755,38 @@
         }
         return;
       }
-      /* ----- 聚影 ----- */
-      const jySave = e.target.closest('#dsJySave');
-      if (jySave) {
+      /* ----- Cue gateway ----- */
+      const cueSave = e.target.closest('#dsCueSave');
+      if (cueSave) {
         try {
-          const res = await api('/api/settings/jying', { method: 'POST', body: { baseUrl: val('dsJyBase'), username: val('dsJyUser'), password: rawVal('dsJyPass') } });
+          const res = await api('/api/settings/cue', { method: 'POST', body: { baseUrl: val('dsCueBase'), token: rawVal('dsCueToken') } });
           await sh().refreshBoot();
-          const pw = view.querySelector('#dsJyPass');
-          if (pw) pw.value = '';
-          repaintPane('jying', '[data-pane="jying"] #dsJySave');
-          toast((res && res.message) || '聚影账号已保存', 'ok', 2800);
+          const tok = view.querySelector('#dsCueToken');
+          if (tok) tok.value = '';
+          repaintPane('cue', '[data-pane="cue"] #dsCueSave');
+          toast((res && res.message) || 'Cue 网关配置已保存', 'ok', 2800);
         } catch (err) { toast(err.message || '保存失败', 'err', 4000); }
+        return;
+      }
+      /* ----- PanSou ----- */
+      const panSouSave = e.target.closest('#dsPanSouSave');
+      if (panSouSave) {
+        try {
+          const res = await api('/api/settings/pansou', { method: 'POST', body: { baseUrl: val('dsPanSouBase'), token: rawVal('dsPanSouToken'), disabled: !!(view.querySelector('#dsPanSouDisabled') && view.querySelector('#dsPanSouDisabled').checked) } });
+          await sh().refreshBoot();
+          const tok = view.querySelector('#dsPanSouToken');
+          if (tok) tok.value = '';
+          repaintPane('pansou', '[data-pane="pansou"] #dsPanSouSave');
+          toast((res && res.message) || 'PanSou 配置已保存', 'ok', 2800);
+        } catch (err) { toast(err.message || '保存失败', 'err', 4000); }
+        return;
+      }
+      const panSouTest = e.target.closest('#dsPanSouTest');
+      if (panSouTest) {
+        try {
+          const res = await api('/api/settings/pansou/test', { method: 'POST', body: { baseUrl: val('dsPanSouBase'), token: rawVal('dsPanSouToken'), disabled: !!(view.querySelector('#dsPanSouDisabled') && view.querySelector('#dsPanSouDisabled').checked) } });
+          toast((res && res.message) || 'PanSou 连接正常', 'ok', 2800);
+        } catch (err) { toast(err.message || '连接失败', 'err', 4000); }
         return;
       }
       /* ----- TMDB ----- */

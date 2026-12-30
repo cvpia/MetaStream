@@ -649,8 +649,7 @@ func TestBootstrapRedactsCredentialsForNonAdmin(t *testing.T) {
 		d.Config.Auth.Secret = "test-secret-32"
 		d.Config.TMDB.APIKey = "tmdb-key"
 		d.Config.Pan115.Cookie = "UID=u; CID=c; SEID=s"
-		d.Config.JYing.Username = "jy-user"
-		d.Config.JYing.Password = "jy-pass"
+		d.Config.Cue.Token = "cue-gateway-token"
 		d.Config.AutoPlan.Enabled = true
 	})
 	s := New(st)
@@ -675,8 +674,8 @@ func TestBootstrapRedactsCredentialsForNonAdmin(t *testing.T) {
 	if guestResp["pan115"].(map[string]any)["cookie"] != "" {
 		t.Fatalf("guest bootstrap leaked 115 cookie")
 	}
-	if guestResp["jying"].(map[string]any)["username"] != "" {
-		t.Fatalf("guest bootstrap leaked jying username")
+	if guestResp["cue"].(map[string]any)["hasToken"] != false {
+		t.Fatalf("guest bootstrap leaked cue gateway token state")
 	}
 	if guestResp["autoPlan"].(map[string]any)["enabled"] == true {
 		t.Fatalf("guest bootstrap leaked autoplan config")

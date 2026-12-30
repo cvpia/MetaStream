@@ -64,16 +64,116 @@ public final class Ui {
         return d;
     }
 
+    private static final android.util.LruCache<String, android.graphics.Bitmap> LOCAL_IMG_CACHE =
+            new android.util.LruCache<String, android.graphics.Bitmap>(12 * 1024 * 1024) {
+                @Override
+                protected int sizeOf(String key, android.graphics.Bitmap value) {
+                    return value == null ? 0 : value.getByteCount();
+                }
+            };
+
     public static void loadImage(ImageView iv, String pathOrUrl) {
-        loadImage(iv, pathOrUrl, 0);
+        loadImage(iv, pathOrUrl, 0, null);
     }
 
     public static void loadImage(ImageView iv, String pathOrUrl, int placeholderRes) {
+        loadImage(iv, pathOrUrl, placeholderRes, null);
+    }
+
+    /**
+     * Loads an image. {@code fallbackUrl} is tried when the primary URL fails to download (e.g.
+     * poster unavailable -> backdrop), which keeps local-mode poster walls from staying blank.
+     */
+    public static void loadImage(ImageView iv, String pathOrUrl, int placeholderRes, String fallbackUrl) {
         if (iv == null) return;
         if (pathOrUrl == null || pathOrUrl.trim().isEmpty()) {
+            if (fallbackUrl != null && !fallbackUrl.trim().isEmpty()) {
+                loadImage(iv, fallbackUrl, placeholderRes, null);
+                return;
+            }
             if (placeholderRes != 0) iv.setImageResource(placeholderRes);
             else iv.setImageDrawable(null);
             return;
+        }
+        // Local mode has no HTTP server for QR images: read the PNG straight from the 115 client.
+        try {
+            Core c = Core.get();
+            if (c.isLocalMode() && pathOrUrl.startsWith("/api/115/qrcode/image")) {
+                final LocalEngine eng = c.api.localEngine();
+                final String uid = queryParam(pathOrUrl, "uid");
+                final String app = queryParam(pathOrUrl, "app");
+                if (eng != null && !uid.isEmpty()) {
+                    final ImageView view = iv;
+                    c.io(() -> {
+                        byte[] png = eng.qrImagePng(uid, app);
+                        if (png == null || png.length == 0) return;
+                        final android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(png, 0, png.length);
+                        if (bmp == null) return;
+                        c.main(() -> {
+                            try { view.setImageBitmap(bmp); } catch (RuntimeException ignored) {}
+                        });
+                    });
+                    return;
+                }
+            }
+            if (c.isLocalMode() && pathOrUrl.startsWith("/api/img")) {
+                final LocalEngine eng = c.api.localEngine();
+                final String u = queryParam(pathOrUrl, "u");
+                if (eng != null && !u.isEmpty()) {
+                    final ImageView view = iv;
+                    final android.graphics.Bitmap hit = LOCAL_IMG_CACHE.get(u);
+                    if (hit != null && !hit.isRecycled()) {
+                        view.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                        view.setImageBitmap(hit);
+                        return;
+                    }
+                    final String fbU = fallbackUrl != null && fallbackUrl.startsWith("/api/img")
+                            ? queryParam(fallbackUrl, "u") : "";
+                    c.io(() -> {
+                        android.graphics.Bitmap bmp = fetchLocalBitmap(eng, u);
+                        if (bmp != null) {
+                            LOCAL_IMG_CACHE.put(u, bmp);
+                        } else {
+                            try { eng.addLog("WARN", "image", "海报加载失败：" + u); } catch (RuntimeException ignored) {}
+                            if (!fbU.isEmpty() && !fbU.equals(u)) {
+                                bmp = fetchLocalBitmap(eng, fbU);
+                                if (bmp != null) LOCAL_IMG_CACHE.put(fbU, bmp);
+                            }
+                        }
+                        if (bmp == null) return;
+                        final android.graphics.Bitmap out = bmp;
+                        c.main(() -> {
+                            try {
+                                view.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                                view.setImageBitmap(out);
+                            } catch (RuntimeException ignored) {
+                            }
+                        });
+                    });
+                    return;
+                }
+            }
+            if (c.isLocalMode() && pathOrUrl.startsWith("/api/ui/background")) {
+                final LocalEngine eng = c.api.localEngine();
+                if (eng != null) {
+                    final ImageView view = iv;
+                    c.io(() -> {
+                        byte[] data = eng.backgroundBytes();
+                        if (data == null || data.length == 0) return;
+                        final android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
+                        if (bmp == null) return;
+                        c.main(() -> {
+                            try {
+                                view.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                                view.setImageBitmap(bmp);
+                            } catch (RuntimeException ignored) {
+                            }
+                        });
+                    });
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
         }
         String url = Core.get().api.resolve(pathOrUrl);
         try {
@@ -82,6 +182,33 @@ public final class Ui {
             Coil.imageLoader(iv.getContext()).enqueue(b.build());
         } catch (Throwable ignored) {
         }
+    }
+
+    private static android.graphics.Bitmap fetchLocalBitmap(LocalEngine eng, String url) {
+        try {
+            byte[] data = eng.imageBytes(url);
+            if (data == null || data.length == 0) return null;
+            return android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static String queryParam(String path, String key) {
+        try {
+            int qi = path.indexOf('?');
+            if (qi < 0) return "";
+            String q = path.substring(qi + 1);
+            int hi = q.indexOf('#');
+            if (hi >= 0) q = q.substring(0, hi);
+            for (String part : q.split("&")) {
+                int i = part.indexOf('=');
+                if (i <= 0) continue;
+                if (key.equals(part.substring(0, i))) return java.net.URLDecoder.decode(part.substring(i + 1), "UTF-8");
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     public static String str(EditText et) {

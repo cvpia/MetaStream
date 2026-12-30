@@ -538,7 +538,7 @@ public class PlayerController {
         emitTime();
     }
 
-    private void tryDirect(int at, boolean fresh) {
+    private void tryDirect(final int at, boolean fresh) {
         manualServer = false;
         streamKind = "direct";
         streamMode = "";
@@ -548,6 +548,39 @@ public class PlayerController {
         emitState("direct", "", "115 CDN 302 直连");
         emitBuffer(true, "正在 302 跳转 115 直链…", "视频流由 115 CDN 直发本设备，不经过服务器中转", true);
         armWatchdog(15000, "timeout");
+        if (core.isLocalMode()) {
+            // 本地独立模式：视频地址由本机 115 Cookie 解析，完全不经过服务端。
+            String cached = info != null && info.directUrl != null ? info.directUrl : "";
+            if (!fresh && (cached.startsWith("http://") || cached.startsWith("https://"))) {
+                playSource(cached, null, at * 1000L, true);
+                emitTime();
+                return;
+            }
+            final boolean refresh = fresh || cached.isEmpty();
+            core.async(() -> core.meta.localPlayDirect(id, refresh), new Core.Cb<String>() {
+                @Override
+                public void ok(String url) {
+                    if (destroyed || !"direct".equals(streamKind)) return;
+                    if (url == null || url.isEmpty()) {
+                        lastErrorDetail = "115 未返回播放直链";
+                        onPlaybackError("");
+                        return;
+                    }
+                    if (info != null) info.directUrl = url;
+                    playSource(url, null, at * 1000L, true);
+                    emitTime();
+                }
+
+                @Override
+                public void fail(ApiException e) {
+                    if (destroyed || !"direct".equals(streamKind)) return;
+                    lastErrorDetail = e == null || e.getMessage() == null ? "115 播放直链解析失败" : e.getMessage();
+                    onPlaybackError("");
+                }
+            });
+            emitTime();
+            return;
+        }
         playSource(core.meta.directUrl(id, fresh), null, at * 1000L, true);
         emitTime();
     }
@@ -713,9 +746,14 @@ public class PlayerController {
                     : "115 302 直链已返回，但当前设备原生解码器与内置 FFmpeg 均不支持该封装/编码。";
             else why = isoDirect ? "115 ISO Range 请求失败或被 CDN 拒绝。" : "115 302 直链请求失败或被 CDN 拒绝。";
             if (!lastErrorDetail.isEmpty()) why += "（" + lastErrorDetail + "）";
-            String tail = relayOK
-                    ? (isoDirect ? " 未自动启动 NAS 转码；可手动选择服务器转码兜底。" : " 已停止自动服务器中转/转码，NAS 不会因此产生上行视频流量。可改用外部播放器 302 原画播放，或手动开启服务器转封装。")
-                    : " 当前账号未开通 NAS 纯转发（转封装 / 转码）权限，只能 302 直连播放；请联系管理员开通权限，或换用支持该编码的外部播放器。";
+            String tail;
+            if (core.isLocalMode()) {
+                tail = " 本地独立模式只做 115 直连原画播放（本机硬解优先，FFmpeg 软解兜底）。";
+            } else {
+                tail = relayOK
+                        ? (isoDirect ? " 未自动启动 NAS 转码；可手动选择服务器转码兜底。" : " 已停止自动服务器中转/转码，NAS 不会因此产生上行视频流量。可改用外部播放器 302 原画播放，或手动开启服务器转封装。")
+                        : " 当前账号未开通 NAS 纯转发（转封装 / 转码）权限，只能 302 直连播放；请联系管理员开通权限，或换用支持该编码的外部播放器。";
+            }
             fatal(why + tail, fallbackAt, true);
             return;
         }

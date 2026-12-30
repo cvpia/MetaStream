@@ -59,6 +59,9 @@
     camera: S('<path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13" r="3.2"/>'),
     pip: S('<rect x="3" y="5" width="18" height="14" rx="2.5"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor" stroke="none"/>'),
     cast: S('<path d="M4 6h16v10h-5"/><path d="M4 10a10 10 0 0 1 10 10M4 14a6 6 0 0 1 6 6M4 18a2 2 0 0 1 2 2"/>'),
+    quality: S('<rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/><path d="M7 13V8l3 3 3-3v5M16 8h2a2.5 2.5 0 0 1 0 5h-2z"/>'),
+    speed: S('<path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 13.5l4.2-4.2"/><circle cx="12" cy="13.5" r="1.3" fill="currentColor" stroke="none"/>'),
+    layers: S('<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>'),
   };
 
   const MODE_LABEL = { direct: '直接播放 · 302', remux: '转封装 · 无损', transcode: '硬件转码' };
@@ -694,7 +697,6 @@
       if (D.error) {
         let action = '';
         if (D.needsTmdb) action = `<button class="btn primary" data-goto="settings?tab=tmdb">${ICON.key} 去配置 TMDB 代理与 Key</button>`;
-        else if (D.needsJy) action = `<button class="btn primary" data-goto="settings?tab=jying">${ICON.key} 去配置聚影账号</button>`;
         else action = `<button class="btn" id="retryLoad">${ICON.refresh} 重试</button>`;
         gridHost.innerHTML = emptyState(ICON.alert, D.errorTitle || '加载失败', D.error, action);
         loadMore.innerHTML = '';
@@ -858,8 +860,7 @@
             ${(d.directors && d.directors.length) ? `<div class="orig">导演：${esc(d.directors.join(' / '))}</div>` : ''}
             <div class="hero-actions">
               ${canAdd()
-                ? `<button class="btn primary lg" id="btnFind">${ICON.search} 查找 115 资源</button>
-                   <a class="btn lg ghost" href="https://www.jying.top/" target="_blank" rel="noreferrer">${ICON.link} 聚影站点</a>`
+                ? `<button class="btn primary lg" id="btnFind">${ICON.search} 查找 115 资源</button>`
                 : `<span class="badge warn" style="padding:8px 12px">当前账号没有查找 / 添加资源权限</span>`}
               <button class="btn lg ghost" id="btnBack">${ICON.arrowLeft} 返回</button>
             </div>
@@ -974,7 +975,7 @@
       method: 'POST',
       body: { resourceId: parseInt(btn.dataset.rid, 10) || 0, shareLink: '' },
     });
-    if (!res.link) throw new Error('聚影未返回有效链接');
+    if (!res.link) throw new Error('Cue 网关未返回有效磁力链接');
     syncResolvedLink(parseInt(btn.dataset.rid, 10) || 0, res.link, res.extractionCode || '');
     return { link: res.link, used: res.access || 0 };
   }
@@ -986,11 +987,11 @@
       <aside class="drawer" role="dialog" aria-label="115 与磁力资源">
         <div class="drawer-head">
           <div style="flex:1;min-width:0"><h3 style="margin:0">115 与磁力资源 · ${esc(d.title)}</h3>
-          <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(d.year || '')} · 聚影（jying.top）列出 115 分享、磁力与电驴链接；仅点击复制 / 转存 / 115云下载 时才取链接</div></div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(d.year || '')} · Cue 云端检索网关列出 4K / 杜比视界 / 原盘等磁力资源；仅点击复制 / 115云下载 时才解析真实磁力</div></div>
           <button class="icon-btn" data-close="1" title="关闭">${ICON.x}</button>
         </div>
         <div class="drawer-body" id="drawerBody">
-          <div class="empty-state" style="padding:40px 16px;border:none;background:transparent"><div class="spinner" style="border-color:var(--border);border-top-color:var(--accent)"></div><div class="t">正在聚影检索 115 与磁力资源…</div><div class="d">只读取列表与票据，不在查找阶段预取真实链接</div></div>
+          <div class="empty-state" style="padding:40px 16px;border:none;background:transparent"><div class="spinner" style="border-color:var(--border);border-top-color:var(--accent)"></div><div class="t">正在通过 Cue 网关检索磁力资源…</div><div class="d">先取资源引用，不在查找阶段预解析磁力</div></div>
         </div>
       </aside>`;
     layers.onclick = async (e) => {
@@ -1033,9 +1034,10 @@
         },
       });
       if (!res.candidates || !res.candidates.length) {
-        body.innerHTML = emptyState(ICON.search, '聚影暂未收录该片',
-          '已按片名与年份在聚影检索，没有找到匹配条目。可以稍后重试，或前往聚影站点反馈求片。',
-          `<a class="btn" href="https://www.jying.top/" target="_blank" rel="noreferrer">${ICON.link} 打开聚影</a>`);
+        body.innerHTML = emptyState(ICON.search, 'Cue 网关暂未找到该片',
+          '已按片名在 Cue 云端检索网关查询，没有找到匹配资源。可以换个关键词或稍后重试。',
+          `<button class="btn" id="retryFind">${ICON.refresh} 重试</button>`);
+        const rf = $('#retryFind'); if (rf) rf.addEventListener('click', () => openResourceDrawer(d));
         return;
       }
       const sum115 = res.candidates.reduce((a, c) => a + (c.total115 || 0), 0);
@@ -1044,8 +1046,8 @@
       const rq = res.requests || {};
       const used = (rq.search || 0) + (rq.resources || 0) + (rq.access || 0) + (rq.login || 0);
       const quotaText = res.cached
-        ? '缓存命中 · 本次查找访问聚影 0 次（结果 5 分钟内复用）'
-        : `本次查找访问聚影 ${used} 次：搜索 ${rq.search || 0} · 资源列表 ${rq.resources || 0} · 取链接 ${rq.access || 0}${rq.login ? ` · 登录 ${rq.login}` : ''}`;
+        ? '缓存命中 · 本次查找访问 Cue 网关 0 次（结果 5 分钟内复用）'
+        : `本次查找访问 Cue 网关 ${used} 次：搜索 ${rq.search || 0} · 磁力解析 ${rq.access || 0}`;
       let html = `<div class="kv-line" style="flex-wrap:wrap;gap:8px;align-items:center">
         <span class="badge accent">${ICON.cloud} 命中 ${res.candidates.length} 个条目</span>
         <span class="badge ${sum115 ? 'ok' : ''}">115 分享 ${sum115} 条</span>
@@ -1066,7 +1068,7 @@
         const m = c.movie;
         let resHtml;
         if (!c.checked) {
-          resHtml = `<div style="padding:12px 14px;color:var(--muted);font-size:12.5px">本次未查询该条目的资源列表（每次查找只查询匹配度最高的一条，以节省聚影访问次数）</div>`;
+          resHtml = `<div style="padding:12px 14px;color:var(--muted);font-size:12.5px">本次未查询该条目的资源列表（每次查找只查询匹配度最高的一条）</div>`;
         } else if (c.resources && c.resources.length) {
           resHtml = c.resources.map((r) => resourceItemHTML(r, c)).join('');
         } else {
@@ -1078,7 +1080,7 @@
             ${m.cover ? `<img src="${esc(m.cover)}" style="width:40px;height:56px;border-radius:7px;object-fit:cover;flex:none" alt="">` : ''}
             <div style="flex:1;min-width:0">
               <div class="ct">${esc(m.title)} ${m.release_year ? `<span style="color:var(--muted);font-weight:500">(${m.release_year})</span>` : ''}</div>
-              <div style="font-size:11.5px;color:var(--muted)">聚影 #${m.id} · ${candTypeLabel(m.movie_type)}${m.region ? ' · ' + esc(m.region) : ''} · 匹配度 ${Math.round(c.score)}</div>
+              <div style="font-size:11.5px;color:var(--muted)">Cue 网关 · ${candTypeLabel(m.movie_type)}${m.region ? ' · ' + esc(m.region) : ''} · 匹配度 ${Math.round(c.score)}</div>
             </div>
             <span class="badge ${total ? 'accent' : ''}">${total ? `${c.total115 || 0} 个115 · ${c.totalMagnet || 0} 磁力 · ${c.totalEd2k || 0} 电驴` : (c.checked ? '无可用资源' : '未查询')}</span>
           </div>
@@ -1087,9 +1089,8 @@
       }).join('');
       body.innerHTML = html;
     } catch (e) {
-      const needKey = /API Key|聚影/i.test(e.message);
       body.innerHTML = emptyState(ICON.alert, '检索失败', e.message,
-        needKey ? `<button class="btn primary" data-goto="settings?tab=jying">${ICON.key} 去配置聚影账号</button>` : `<button class="btn" data-goto="settings?tab=jying">检查设置</button>`);
+        `<button class="btn" data-goto="settings?tab=cue">${ICON.key} 检查 Cue 网关设置</button>`);
     }
   }
 
@@ -1362,8 +1363,18 @@
         const state = video.paused ? 'paused' : 'playing';
         if (btn.dataset.playState !== state) { btn.dataset.playState = state; btn.innerHTML = video.paused ? ICON.play : ICON.pause; }
       }
-      const qp = $('#pQuality2'); if (qp && qp.textContent !== qualityLabel()) qp.textContent = qualityLabel();
-      const rp = $('#pRate'); if (rp && rp.textContent !== rate + 'x') rp.textContent = rate + 'x';
+      const qp = $('#pQuality2');
+      if (qp) {
+        const qt = '画质：' + qualityLabel() + ' · 点击切换';
+        if (qp.title !== qt) qp.title = qt;
+        qp.classList.toggle('active', quality !== 'original');
+      }
+      const rp = $('#pRate');
+      if (rp) {
+        const rt = '倍速：' + rate + 'x · 点击切换';
+        if (rp.title !== rt) rp.title = rt;
+        rp.classList.toggle('active', Number(rate) !== 1);
+      }
       const pl = $('#plList .pl-item.active .pl-prog > i'); if (pl && dur > 0) pl.style.width = Math.min(100, (pos / dur) * 100) + '%';
     };
     let frameHandle = null, frameKind = '';
@@ -1751,12 +1762,12 @@
                 ${info.nextId ? `<button class="pc-btn" id="pNext" title="下一集">${ICON.arrowRight}</button>` : ''}
                 <button class="pc-btn pc-volume" id="pMute" title="静音 / 取消静音">${ICON.audio}</button>
                 <span class="pc-spacer"></span>
-                <button class="pc-pill" id="pAudio" data-menu-btn="audio" title="音轨">${ICON.audio}<span>音轨</span></button>
-                ${info.versionCount > 1 ? `<button class="pc-pill" id="pVersion" data-menu-btn="version" title="切换本片的其他版本">${ICON.film}<span>版本 (${info.versionCount})</span></button>` : ''}
-                <button class="pc-pill" id="pSubBtn" title="字幕与在线字幕搜索（快捷键 C）">字幕</button>
-                <button class="pc-pill" id="pQuality2" data-menu-btn="quality" title="画质">${qualityLabel()}</button>
-                <button class="pc-pill" id="pRate" data-menu-btn="rate" title="倍速">${rate}x</button>
-                ${info.toneMap && info.canRelay ? `<button class="pc-pill ${colorFix ? 'active' : ''}" id="pColor" title="直通播放偏色（发灰 / 发绿 / 发紫）？点击切换原画直通 / 转码正色（HDR→SDR 色调映射）">${colorFix ? '转码正色' : '原画直通'}</button>` : ''}
+                <button class="pc-btn" id="pAudio" data-menu-btn="audio" title="音轨">${ICON.audio}</button>
+                ${info.versionCount > 1 ? `<button class="pc-btn" id="pVersion" data-menu-btn="version" title="切换本片的其他版本（${info.versionCount} 个）">${ICON.layers}</button>` : ''}
+                <button class="pc-btn" id="pSubBtn" title="字幕与在线字幕搜索（快捷键 C）">${ICON.cc}</button>
+                <button class="pc-btn ${quality !== 'original' ? 'active' : ''}" id="pQuality2" data-menu-btn="quality" title="画质：${qualityLabel()} · 点击切换">${ICON.quality}</button>
+                <button class="pc-btn ${Number(rate) !== 1 ? 'active' : ''}" id="pRate" data-menu-btn="rate" title="倍速：${rate}x · 点击切换">${ICON.speed}</button>
+                ${info.toneMap && info.canRelay ? `<button class="pc-btn ${colorFix ? 'active' : ''}" id="pColor" title="${colorFix ? '当前：转码正色（HDR→SDR 色调映射）· 点击切回原画直通' : '当前：原画直通（不重新编码）· 点击切换转码正色'}">${ICON.palette}</button>` : ''}
                 <button class="pc-btn" id="pShot" title="截图">${ICON.camera}</button>
                 <button class="pc-btn" id="pPip" title="画中画">${ICON.pip}</button>
                 <button class="pc-btn" id="pCast" title="投屏 / 复制播放地址">${ICON.cast}</button>
@@ -1870,7 +1881,7 @@
         colorFix = !colorFix;
         localStorage.setItem('ms_colorfix', colorFix ? '1' : '0');
         const b = $('#pColor');
-        if (b) { b.textContent = colorFix ? '转码正色' : '原画直通'; b.classList.toggle('active', colorFix); }
+        if (b) { b.classList.toggle('active', colorFix); b.title = colorFix ? '当前：转码正色（HDR→SDR 色调映射）· 点击切回原画直通' : '当前：原画直通（不重新编码）· 点击切换转码正色'; }
         const at = Math.max(0, Math.floor(displayTime()));
         toast(colorFix ? '已切换为转码正色：' + (info.hdr || 'HDR') + ' 色调映射为 SDR BT.709' : '已切回原画直通（不重新编码）', 'info', 2400);
         startPlayback(at);
@@ -2800,7 +2811,8 @@
     const tabs = [
       ['appearance', '外观皮肤', ICON.palette],
       ['pan115', '115 网盘', ICON.cloud],
-      ['jying', '聚影账号', ICON.key],
+      ['cue', 'Cue 检索网关', ICON.key],
+      ['pansou', 'PanSou 资源', ICON.search],
       ['tmdb', 'TMDB 与代理', ICON.film],
       ['play', '播放与硬件加速', ICON.chip],
       ['dirs', '目录与分类', ICON.folder],
@@ -2812,7 +2824,7 @@
     ];
     const accData = await api('/api/accounts').catch(() => ({ users: [], selfId: '' }));
     const meta = S.meta || {};
-    const tm = b.tmdb || {}, jy = b.jying || {}, pl = b.play || {};
+    const tm = b.tmdb || {}, cueCfg = b.cue || {}, psCfg = b.pansou || {}, pl = b.play || {};
     const selOpt = (opts, val) => opts.map(([v, l]) => `<option value="${v}" ${v === val ? 'selected' : ''}>${esc(l)}</option>`).join('');
 
     view.innerHTML = `<div class="settings-layout fade-in">
@@ -2880,20 +2892,42 @@
           <div id="panBody">${panBodyHTML()}</div>
         </section>
 
-        <!-- 聚影 -->
-        <section class="pane ${tab === 'jying' ? '' : 'hidden'}" data-pane="jying">
-          <div class="pane-head"><div class="ico">${ICON.key}</div><div><h3>聚影（jying.top）账号</h3><p>使用聚影网站账号密码调用站内接口。每次点击「查找资源」固定 1 次搜索 + 1 次资源列表，查找阶段 0 次取链接（结果缓存 5 分钟、查找冷却 3 秒）；仅当你点击「复制」「转存」或「115云下载」时才按资源取 1 次真实链接（间隔 ≥1.2 秒，已解析链接缓存 30 分钟，先复制再转存 / 云下载不重复扣次数）。</p></div></div>
+        <!-- Cue 检索网关 -->
+        <section class="pane ${tab === 'cue' ? '' : 'hidden'}" data-pane="cue">
+          <div class="pane-head"><div class="ico">${ICON.key}</div><div><h3>Cue 云端检索网关</h3><p>默认连接内置主备镜像（${esc(cueCfg.primary || 'https://cue-api.nyork.cn')} / ${esc(cueCfg.fallback || 'https://cue.mukicheung.com')}），主备故障自动切换，无需账号。查找阶段只取资源引用，点击复制或 115 云下载时才解析真实磁力（结果缓存 5 分钟、磁力缓存 30 分钟）。</p></div></div>
           <div class="form-grid">
-            <div class="field"><label>站点地址</label><input class="input" id="setJyBase" value="${esc(jy.baseUrl || 'https://www.jying.top')}" placeholder="https://www.jying.top"></div>
-            <div class="field"><label>聚影账号（用户名或邮箱）</label><input class="input" id="setJyUser" value="${esc(jy.username || '')}" placeholder="聚影登录用户名 / 邮箱" autocomplete="username"></div>
-            <div class="field"><label>密码</label>
-              <div class="input-wrap"><input class="input" id="setJyPass" type="password" value="" placeholder="${jy.hasPassword ? '已保存，留空则不修改' : '聚影登录密码'}" autocomplete="current-password"><button class="reveal" data-reveal="setJyPass">${ICON.eye}</button></div>
-              <div class="hint">${jy.hasPassword ? '账号密码已保存' : '尚未保存账号密码'}。保存不会登录聚影，仅在点击「查找 115 资源」时使用；登录态失效会在那次查找中自动重新登录。账号密码只保存在本机数据文件中。</div>
+            <div class="field"><label>自定义网关地址（可选，留空使用内置主备）</label><input class="input" id="setCueBase" value="${esc(cueCfg.baseUrl || '')}" placeholder="https://gateway.example"></div>
+            <div class="field"><label>独立访问令牌（可选）</label>
+              <div class="input-wrap"><input class="input" id="setCueToken" type="password" value="" placeholder="${cueCfg.hasToken ? '已保存，留空则不修改' : '公开网关无需令牌'}" autocomplete="off"><button class="reveal" data-reveal="setCueToken">${ICON.eye}</button></div>
+              <div class="hint">${cueCfg.hasToken ? '已保存独立授权令牌' : '公开网关免令牌'}。令牌加密保存在本机，不从 Web API 返回；留空保存会清除令牌。</div>
             </div>
           </div>
           <div class="form-actions">
-            <button class="btn primary" id="btnJySave">${ICON.check} 保存账号</button>
-            <span id="jyResult"></span>
+            <button class="btn primary" id="btnCueSave">${ICON.check} 保存网关</button>
+            <span id="cueResult"></span>
+          </div>
+        </section>
+
+        <!-- PanSou -->
+        <section class="pane ${tab === 'pansou' ? '' : 'hidden'}" data-pane="pansou">
+          <div class="pane-head"><div class="ico">${ICON.search}</div><div><h3>PanSou 资源搜索</h3><p>已内置公共盘搜 ${esc(psCfg.defaultBaseUrl || 'https://so.252035.xyz')}，无需配置即可使用；也可以填写自建或可用的 PanSou API 地址覆盖内置地址，或勾选禁用。与 Cue 网关并行查询，只取 115 分享链接；转存时打开分享链接，按 TMDB / 豆瓣条目精准匹配版本，优先 MKV、4K / 2K，匹配不到则跳过不保存。剧集按集号清点，残缺与未完结先入库并标记，后续只补缺集。</p></div></div>
+          <div class="form-grid">
+            <div class="field"><label>PanSou API 地址（留空使用内置）</label><input class="input" id="setPanSouBase" value="${esc(psCfg.baseUrl || '')}" placeholder="内置 ${esc(psCfg.defaultBaseUrl || 'https://so.252035.xyz')}，可填自建地址覆盖">
+              <div class="hint">当前生效：${esc(psCfg.effectiveBaseUrl || '未启用（已禁用）')}${psCfg.baseUrl ? '（自定义）' : (psCfg.disabled ? '' : '（内置）')}。</div>
+            </div>
+            <div class="field"><label>访问令牌（可选，启用认证时填写）</label>
+              <div class="input-wrap"><input class="input" id="setPanSouToken" type="password" value="" placeholder="${psCfg.hasToken ? '已保存，留空则不修改' : '未启用认证可留空'}" autocomplete="off"><button class="reveal" data-reveal="setPanSouToken">${ICON.eye}</button></div>
+              <div class="hint">${psCfg.hasToken ? '已保存访问令牌' : '公开实例无需令牌'}。令牌不通过 Web API 返回；留空保存会清除令牌。</div>
+            </div>
+            <div class="field" style="grid-column:1/-1">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:500"><input type="checkbox" id="setPanSouDisabled" ${psCfg.disabled ? 'checked' : ''} style="width:16px;height:16px"> 禁用 PanSou 搜索（不查询 115 分享链接）</label>
+              <div class="hint">取消勾选且地址留空时使用内置地址；填写自定义地址后优先使用自定义地址；勾选禁用后两者都不生效。</div>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" id="btnPanSouSave">${ICON.check} 保存 PanSou</button>
+            <button class="btn" id="btnPanSouTest">${ICON.refresh} 测试连接</button>
+            <span id="panSouResult"></span>
           </div>
         </section>
 
@@ -3025,13 +3059,13 @@
 
         <!-- 自动计划转存 -->
         <section class="pane ${tab === 'autoplan' ? '' : 'hidden'}" data-pane="autoplan">
-          <div class="pane-head"><div class="ico">${ICON.download}</div><div><h3>发现页自动计划转存</h3><p>用发现页的分类 / 年度 / 类型 / 地区 / 评分 / 排序等筛选建立自动规则，定时扫描并逐个转存；可配置秒级间隔与优先版本策略，降低聚影风控风险。</p></div></div>
+          <div class="pane-head"><div class="ico">${ICON.download}</div><div><h3>发现页自动计划转存</h3><p>用发现页的分类 / 年度 / 类型 / 地区 / 评分 / 排序等筛选建立自动规则，定时扫描并逐个转存；可配置秒级间隔与优先版本策略，降低上游请求频率。</p></div></div>
           <div id="autoPlanHost"></div>
         </section>
 
         <!-- 日志中心 -->
         <section class="pane ${tab === 'logs' ? '' : 'hidden'}" data-pane="logs">
-          <div class="pane-head"><div class="ico">${ICON.list}</div><div><h3>企业级日志中心</h3><p>结构化记录 HTTP 请求、安全审计、聚影访问、115 转存与播放事件；支持请求 ID 追踪、级别/模块筛选、敏感字段脱敏、JSONL 轮转与导出。</p></div></div>
+          <div class="pane-head"><div class="ico">${ICON.list}</div><div><h3>企业级日志中心</h3><p>结构化记录 HTTP 请求、安全审计、Cue 网关访问、115 转存与播放事件；支持请求 ID 追踪、级别/模块筛选、敏感字段脱敏、JSONL 轮转与导出。</p></div></div>
           <div id="logCenterHost">${window.MSLogCenter ? window.MSLogCenter.html(false) : ''}</div>
         </section>
 
@@ -3309,17 +3343,34 @@
     }
     bindPan();
 
-    /* ----- jying ----- */
-    async function saveJY() {
-      const res = await api('/api/settings/jying', { method: 'POST', body: { baseUrl: $('#setJyBase').value.trim(), username: $('#setJyUser').value.trim(), password: $('#setJyPass').value } });
+    /* ----- Cue gateway ----- */
+    async function saveCue() {
+      const res = await api('/api/settings/cue', { method: 'POST', body: { baseUrl: $('#setCueBase').value.trim(), token: $('#setCueToken').value.trim() } });
       await refreshBoot();
       return res;
     }
-    $('#btnJySave').addEventListener('click', async () => {
+    $('#btnCueSave').addEventListener('click', async () => {
       try {
-        const res = await saveJY();
-        $('#setJyPass').value = '';
-        toast((res && res.message) || '聚影账号已保存', 'ok', 2800);
+        const res = await saveCue();
+        $('#setCueToken').value = '';
+        toast((res && res.message) || 'Cue 网关配置已保存', 'ok', 2800);
+      } catch (e) { toast(e.message, 'err', 4000); }
+    });
+
+    /* ----- PanSou ----- */
+    const panSouBody = () => ({ baseUrl: $('#setPanSouBase').value.trim(), token: $('#setPanSouToken').value.trim(), disabled: $('#setPanSouDisabled').checked });
+    $('#btnPanSouSave').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/settings/pansou', { method: 'POST', body: panSouBody() });
+        await refreshBoot();
+        $('#setPanSouToken').value = '';
+        toast((res && res.message) || 'PanSou 配置已保存', 'ok', 2800);
+      } catch (e) { toast(e.message, 'err', 4000); }
+    });
+    $('#btnPanSouTest').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/settings/pansou/test', { method: 'POST', body: panSouBody() });
+        toast((res && res.message) || 'PanSou 连接正常', 'ok', 2800);
       } catch (e) { toast(e.message, 'err', 4000); }
     });
 

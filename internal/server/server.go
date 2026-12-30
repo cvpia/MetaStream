@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,10 +26,12 @@ import (
 
 // Server wires all HTTP handlers.
 type Server struct {
-	st   *store.Store
-	mux  *http.ServeMux
-	qrMu sync.Mutex
-	qr   map[string]*pan115.QRSession
+	st  *store.Store
+	mux *http.ServeMux
+	// pan115Factory overrides 115 client construction in tests.
+	pan115Factory func(cookie string) *pan115.Client
+	qrMu          sync.Mutex
+	qr            map[string]*pan115.QRSession
 
 	qrLoginMu sync.Mutex
 	qrLogins  map[string]*qrLoginSession
@@ -38,7 +41,9 @@ type Server struct {
 	probing       map[string]chan struct{}
 	downMu        sync.Mutex
 	downs         map[string]map[string]*downEntry // item ID -> client User-Agent -> cached URL
-	downFetchMu   sync.Mutex                       // serializes proapi downurl calls to avoid burst bad tokens
+	rawPathMu     sync.Mutex
+	rawPaths      map[string]rawPathEntry // 115 pan path -> pickCode (for library-free STRM)
+	downFetchMu   sync.Mutex              // serializes proapi downurl calls to avoid burst bad tokens
 	lastDownFetch time.Time
 	hwMu          sync.Mutex
 	isoMu         sync.Mutex
@@ -109,6 +114,7 @@ func New(st *store.Store) *Server {
 		probes:          map[string]*probeEntry{},
 		probing:         map[string]chan struct{}{},
 		downs:           map[string]map[string]*downEntry{},
+		rawPaths:        map[string]rawPathEntry{},
 		isos:            map[string]*isoJob{},
 		isoPlans:        map[string]*isoPlanCache{},
 		isoMounts:       map[string]*isoMount{},
@@ -123,6 +129,11 @@ func New(st *store.Store) *Server {
 	}
 	s.initLogger()
 	s.ensureAdminAccount()
+	// 旧版本在没有资源满足硬性优先条件时会整部跳过（7 天冷却）；现在改为
+	// 放宽硬性条件继续转存，启动时清掉这类旧记录让影片立即重新参与扫描。
+	if n, err := st.PurgeAutoPlanSeenByReason(autoLegacyNoPrioReason); err == nil && n > 0 {
+		s.log().Info("autoplan", "已清除旧的优先条件跳过记录，下次扫描将放宽条件重新尝试", map[string]any{"cleared": n})
+	}
 	s.routes()
 	// Warm up hardware detection in the background.
 	go func() {
@@ -180,7 +191,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/settings/ui/background", s.handleUIBackgroundDelete)
 	s.mux.HandleFunc("GET /api/ui/background", s.handleUIBackground)
 	s.mux.HandleFunc("POST /api/settings/tmdb", s.handleSaveTMDB)
-	s.mux.HandleFunc("POST /api/settings/jying", s.handleSaveJYing)
+	s.mux.HandleFunc("POST /api/settings/cue", s.handleSaveCue)
+	s.mux.HandleFunc("POST /api/settings/pansou", s.handleSavePanSou)
+	s.mux.HandleFunc("POST /api/settings/pansou/test", s.handleTestPanSou)
 	s.mux.HandleFunc("POST /api/settings/play", s.handleSavePlay)
 	s.mux.HandleFunc("POST /api/settings/library", s.handleSaveLibraryConfig)
 	s.mux.HandleFunc("GET /api/about", s.handleAbout)
@@ -236,6 +249,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/library/merge-versions", s.handleMergeVersions)
 	s.mux.HandleFunc("GET /api/library/{id}/versions", s.handleLibraryVersions)
 
+	s.mux.HandleFunc("GET /api/play/raw/direct", s.handlePlayRawDirect)
 	s.mux.HandleFunc("GET /api/play/{id}/info", s.handlePlayInfo)
 	s.mux.HandleFunc("GET /api/play/{id}/direct", s.handlePlayDirect)
 	s.mux.HandleFunc("GET /api/play/{id}/iso/plan", s.handleISOClientPlan)
@@ -275,6 +289,7 @@ func (s *Server) routes() {
 		}
 		// SPA fallback
 		index, _ := fs.ReadFile(sub, "index.html")
+		index = injectAssetVersion(index)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(index)
@@ -290,8 +305,18 @@ type staticAsset struct {
 
 var staticAssetCache sync.Map // path -> *staticAsset
 
+var assetRefRe = regexp.MustCompile(`((?:src|href)=")/([A-Za-z0-9_.-]+\.(?:js|css))"`)
+
+// injectAssetVersion appends ?v=<Version> to local script/stylesheet URLs in
+// index.html so a new build is fetched immediately even if a browser cached
+// the previous file under the same path.
+func injectAssetVersion(b []byte) []byte {
+	return assetRefRe.ReplaceAll(b, []byte("${1}/${2}?v="+Version+`"`))
+}
+
 // serveStaticAsset serves embedded text assets with a content ETag and
-// precompressed gzip, leaving index.html uncached so version bumps take effect.
+// precompressed gzip. Assets are revalidated on every load (ETag 304 keeps it
+// cheap) so frontend fixes take effect on a normal refresh, not a hard reload.
 func serveStaticAsset(w http.ResponseWriter, r *http.Request, sub fs.FS, p string) {
 	v, ok := staticAssetCache.Load(p)
 	if !ok {
@@ -299,6 +324,9 @@ func serveStaticAsset(w http.ResponseWriter, r *http.Request, sub fs.FS, p strin
 		if err != nil {
 			writeErr(w, http.StatusNotFound, "文件不存在")
 			return
+		}
+		if p == "index.html" {
+			b = injectAssetVersion(b)
 		}
 		sum := sha256.Sum256(b)
 		a := &staticAsset{etag: `"` + hex.EncodeToString(sum[:8]) + `"`, ct: mime.TypeByExtension(filepath.Ext(p)), raw: b}
@@ -315,11 +343,7 @@ func serveStaticAsset(w http.ResponseWriter, r *http.Request, sub fs.FS, p strin
 	a := v.(*staticAsset)
 	w.Header().Set("ETag", a.etag)
 	w.Header().Add("Vary", "Accept-Encoding")
-	if p == "index.html" {
-		w.Header().Set("Cache-Control", "no-cache")
-	} else {
-		w.Header().Set("Cache-Control", "public, max-age=86400, must-revalidate")
-	}
+	w.Header().Set("Cache-Control", "no-cache")
 	if r.Header.Get("If-None-Match") == a.etag {
 		w.WriteHeader(http.StatusNotModified)
 		return

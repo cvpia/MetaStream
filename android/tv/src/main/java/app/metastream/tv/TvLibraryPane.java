@@ -55,7 +55,6 @@ public class TvLibraryPane {
     private int total = 0, totalPages = 1;
     private final List<Models.LibCard> items = new ArrayList<>();
     private Map<String, Integer> counts = new LinkedHashMap<>();
-    private String strmDir = "";
     private boolean loading = false, alive = false, selectMode = false, deletePan = false, metaPending = false;
     private String error = "";
     private int reqId = 0;
@@ -379,7 +378,6 @@ public class TvLibraryPane {
                 page = resp.page > 1 ? resp.page : reqPage;
                 totalPages = Math.max(1, resp.totalPages);
                 if (resp.counts != null) counts = resp.counts;
-                strmDir = resp.strmDir != null ? resp.strmDir : "";
                 error = "";
                 paintTypes();
                 if (!selectMode) paintSelBar();
@@ -428,11 +426,8 @@ public class TvLibraryPane {
         cards.clear();
         // status line
         StringBuilder sb = new StringBuilder();
-        if (counts != null && counts.getOrDefault("all", 0) > 0) sb.append("共 ").append(counts.get("all")).append(" 部");
-        if (!strmDir.isEmpty()) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append("STRM ").append(strmDir);
-        }
+        sb.append(core.isLocalMode() ? "本地媒体库" : "服务端媒体库");
+        if (counts != null && counts.getOrDefault("all", 0) > 0) sb.append(" · 共 ").append(counts.get("all")).append(" 部");
         if (metaPending) sb.append(" · 正在补全元数据…");
         if (!q.isEmpty()) {
             if (sb.length() > 0) sb.append(" · ");
@@ -464,8 +459,11 @@ public class TvLibraryPane {
                 box.addView(TvUi.btn(act, "重试", true, v -> load(true)));
             } else {
                 boolean hasAny = counts != null && counts.getOrDefault("all", 0) > 0;
-                box.addView(TvUi.heading(act, hasAny ? "当前筛选没有匹配的文件" : "影视库还是空的"));
-                TextView h = TvUi.hint(act, hasAny ? "换个分类或调整筛选条件试试。" : "在「发现」页选择电影或电视剧，查找 115 资源并转存后，文件与 .strm 就会出现在这里。");
+                boolean local = core.isLocalMode();
+                box.addView(TvUi.heading(act, hasAny ? "当前筛选没有匹配的文件" : (local ? "本地媒体库还是空的" : "服务端媒体库还是空的")));
+                TextView h = TvUi.hint(act, hasAny ? "换个分类或调整筛选条件试试。" : (local
+                        ? "在设置 → 本地模式扫码登录 115 并配置 Cue 网关，通过「查找资源」转存后，影片与 .strm 会出现在这里。"
+                        : "在「发现」页选择电影或电视剧，查找 115 资源并转存后，文件与 .strm 就会出现在这里。"));
                 h.setGravity(Gravity.CENTER);
                 h.setPadding(0, TvUi.dp(6), 0, TvUi.dp(12));
                 box.addView(h);
@@ -530,7 +528,11 @@ public class TvLibraryPane {
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         iv.setBackgroundResource(R.drawable.bg_poster_placeholder);
         pw.addView(iv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, posterH));
-        Ui.loadImage(iv, it.poster != null && !it.poster.isEmpty() ? it.poster : it.backdrop);
+        boolean hasPoster = it.poster != null && !it.poster.isEmpty();
+        boolean hasBackdrop = it.backdrop != null && !it.backdrop.isEmpty();
+        String primaryArt = hasPoster ? it.poster : it.backdrop;
+        String fallbackArt = hasPoster && hasBackdrop && !it.backdrop.equals(it.poster) ? it.backdrop : null;
+        Ui.loadImage(iv, primaryArt, 0, fallbackArt);
         boolean isSeries = "tv".equals(it.mediaType) && it.episodeCount > 1;
         int pct = isSeries ? it.seriesPct : (it.duration > 0 && it.playPos > 0 ? (int) Math.min(100, Math.round(it.playPos / it.duration * 100)) : 0);
 
@@ -588,8 +590,6 @@ public class TvLibraryPane {
         if (it.year > 0) parts.add(String.valueOf(it.year));
         if (it.size > 0) parts.add(Fmt.fmtSize(it.size));
         if (isSeries) parts.add("共 " + it.episodeCount + " 集");
-        boolean hasStrm = it.strmPath != null && !it.strmPath.isEmpty();
-        parts.add(hasStrm ? "STRM 已生成" : "未生成 STRM");
         if (pct > 0) parts.add(isSeries ? "已看 " + it.watchedCount + "/" + it.episodeCount + " 集" : "已看 " + pct + "%");
         TextView sub = TvUi.hint(act, Fmt.joinNonEmpty(" · ", parts));
         sub.setTextSize(11f);
@@ -783,7 +783,6 @@ public class TvLibraryPane {
         if (canPlay) list.add("继续播放");
         if (admin) {
             list.add("生成 / 更新 STRM");
-            list.add("复制 STRM 路径");
             list.add("从影视库移除");
         }
         if (list.isEmpty()) {
@@ -796,9 +795,6 @@ public class TvLibraryPane {
                 if (canPlay) host.play(it.id);
             } else if (op.startsWith("生成")) {
                 makeStrm(it);
-            } else if (op.startsWith("复制")) {
-                if (it.strmPath != null && !it.strmPath.isEmpty()) copy(it.strmPath, "STRM 路径已复制");
-                else Ui.toast(act, "尚未生成 STRM");
             } else if (op.startsWith("从影视库")) {
                 String msg = "确定从影视库移除「" + (it.title == null || it.title.isEmpty() ? it.fileName : it.title) + "」？"
                         + (isSeries ? "（会移除该剧集全部剧集，共 " + it.episodeCount + " 集）" : "")

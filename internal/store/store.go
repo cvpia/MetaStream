@@ -43,16 +43,50 @@ type TMDB struct {
 	Language    string `json:"language"`
 }
 
-// JYing holds the jying.top account login used to access the website's own
-// API. Token/CSRF are cached after login; Username/Password allow automatic
-// re-login when the session expires.
-type JYing struct {
-	BaseURL  string    `json:"baseUrl"`
-	Username string    `json:"username,omitempty"`
-	Password string    `json:"password,omitempty"`
-	Token    string    `json:"token,omitempty"`
-	CSRF     string    `json:"csrf,omitempty"`
-	LoginAt  time.Time `json:"loginAt,omitempty"`
+// Cue holds the Cue cloud search gateway configuration. The built-in primary
+// and fallback mirrors are used when BaseURL is empty; Token is optional.
+type Cue struct {
+	BaseURL string `json:"baseUrl,omitempty"`
+	Token   string `json:"token,omitempty"`
+}
+
+// PanSou holds the PanSou search API configuration. When BaseURL is empty the
+// built-in public instance is used; Disabled turns PanSou search off entirely.
+// Token is optional and used only when auth is enabled.
+type PanSou struct {
+	BaseURL  string `json:"baseUrl,omitempty"`
+	Token    string `json:"token,omitempty"`
+	Disabled bool   `json:"disabled,omitempty"`
+}
+
+// SeriesProgress tracks which episodes of a TV season have been saved from
+// PanSou 115 shares, including incomplete / non-contiguous runs.
+type SeriesProgress struct {
+	TMDBID    int       `json:"tmdbId"`
+	Season    int       `json:"season"`
+	Title     string    `json:"title"`
+	Total     int       `json:"total"`               // TMDB total episodes for the season
+	Covered   []int     `json:"covered"`             // saved episode numbers
+	ShareLink string    `json:"shareLink,omitempty"` // last known share for incremental backfill
+	Password  string    `json:"password,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+func (p SeriesProgress) Missing() []int {
+	if p.Total <= 0 {
+		return nil
+	}
+	has := make(map[int]bool, len(p.Covered))
+	for _, n := range p.Covered {
+		has[n] = true
+	}
+	var miss []int
+	for n := 1; n <= p.Total; n++ {
+		if !has[n] {
+			miss = append(miss, n)
+		}
+	}
+	return miss
 }
 
 // Account115 is the 115 account snapshot shown in settings. Phone numbers are
@@ -167,7 +201,8 @@ type Config struct {
 	Auth     Auth   `json:"auth"`
 	UI       UI     `json:"ui"`
 	TMDB     TMDB   `json:"tmdb"`
-	JYing    JYing  `json:"jying"`
+	Cue      Cue    `json:"cue"`
+	PanSou   PanSou `json:"pansou"`
 	Pan115   Pan115 `json:"pan115"`
 	Play     Play   `json:"play"`
 	Mount    string `json:"mount"` // root folder created in the user's 115 pan
@@ -179,22 +214,24 @@ type Config struct {
 
 // LibItem is a transferred video file available for playback.
 type LibItem struct {
-	ID         string `json:"id"` // 115 fid
-	PickCode   string `json:"pickCode"`
-	FileName   string `json:"fileName"`
-	Size       int64  `json:"size"`
-	Title      string `json:"title"`
-	MediaType  string `json:"mediaType"`
-	TMDBID     int    `json:"tmdbId,omitempty"`
-	Season     int    `json:"season,omitempty"`
-	Episode    int    `json:"episode,omitempty"`
-	Poster     string `json:"poster,omitempty"`
-	Backdrop   string `json:"backdrop,omitempty"`
-	ShareLink  string `json:"shareLink,omitempty"`
-	ResourceID int    `json:"resourceId,omitempty"`
-	SourceName string `json:"sourceName,omitempty"`
-	CID        string `json:"cid,omitempty"`
-	STRMPath   string `json:"strmPath,omitempty"`
+	ID            string `json:"id"` // 115 fid
+	PickCode      string `json:"pickCode"`
+	FileName      string `json:"fileName"`
+	Size          int64  `json:"size"`
+	Title         string `json:"title"`
+	MediaType     string `json:"mediaType"`
+	TMDBID        int    `json:"tmdbId,omitempty"`
+	Season        int    `json:"season,omitempty"`
+	Episode       int    `json:"episode,omitempty"`
+	SeriesTotal   int    `json:"seriesTotal,omitempty"`
+	SeriesCovered []int  `json:"seriesCovered,omitempty"`
+	Poster        string `json:"poster,omitempty"`
+	Backdrop      string `json:"backdrop,omitempty"`
+	ShareLink     string `json:"shareLink,omitempty"`
+	ResourceID    int    `json:"resourceId,omitempty"`
+	SourceName    string `json:"sourceName,omitempty"`
+	CID           string `json:"cid,omitempty"`
+	STRMPath      string `json:"strmPath,omitempty"`
 	// MoviePilot-style classification fields (TMDB numeric IDs / ISO codes).
 	GenreIDs         []int     `json:"genreIds,omitempty"`
 	OriginCountry    []string  `json:"originCountry,omitempty"`
@@ -235,7 +272,8 @@ func defaultConfig() Config {
 			ImageBase: "https://image.tmdb.org/t/p",
 			Language:  "zh-CN",
 		},
-		JYing: JYing{BaseURL: "https://www.jying.top"},
+		Cue:    Cue{},
+		PanSou: PanSou{},
 		Play: Play{
 			Encoder:  "auto",
 			Quality:  "1080",
@@ -294,9 +332,6 @@ func (s *Store) fillDefaults() {
 	}
 	if c.TMDB.Language == "" {
 		c.TMDB.Language = d.TMDB.Language
-	}
-	if c.JYing.BaseURL == "" {
-		c.JYing.BaseURL = d.JYing.BaseURL
 	}
 	if c.Play.Encoder == "" {
 		c.Play.Encoder = d.Play.Encoder

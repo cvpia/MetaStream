@@ -1805,7 +1805,7 @@ public class TvPlayerActivity extends AppCompatActivity {
         kvRow(infoCard, "音频流", Fmt.probeAudioDesc(j.probe));
         if (j.encoderLabel != null && !j.encoderLabel.isEmpty()) kvRow(infoCard, "编码器", j.encoderLabel);
         if (j.size > 0) kvRow(infoCard, "文件大小", Fmt.fmtSize(j.size));
-        kvRow(infoCard, "STRM", j.strm == null || j.strm.isEmpty() ? "未生成（可在影视库中补生成）" : j.strm);
+        kvRow(infoCard, "STRM", j.strm == null || j.strm.isEmpty() ? "未生成" : "已生成");
         kvRow(infoCard, "文件名", j.fileName == null ? "" : j.fileName);
         LinearLayout.LayoutParams iclp = TvUi.matchWrap();
         iclp.bottomMargin = TvUi.dp(8);
@@ -1961,7 +1961,7 @@ public class TvPlayerActivity extends AppCompatActivity {
         if (!isEmpty(j.encoderLabel)) kvRow(pc, "编码器", j.encoderLabel);
         if (j.toneMap) kvRow(pc, "HDR 色调映射", c.colorFix() ? "已开启（转码正色）" : "关闭（HDR 原画直通）");
         if (!isEmpty(j.reason)) kvRow(pc, "策略说明", j.reason);
-        kvRow(pc, "STRM", isEmpty(j.strm) ? "未生成（可在影视库中补生成）" : j.strm);
+        kvRow(pc, "STRM", isEmpty(j.strm) ? "未生成" : "已生成");
     }
 
     private LinearLayout infoCard() {

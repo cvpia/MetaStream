@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"meta/internal/jying"
+	"meta/internal/cuegateway"
 	"meta/internal/store"
 )
 
@@ -41,7 +41,7 @@ func linkKind(link string) string {
 	}
 }
 
-func resKind(r jying.Resource) string {
+func resKind(r cuegateway.Resource) string {
 	switch {
 	case r.IsMagnet():
 		return "magnet"
@@ -93,13 +93,21 @@ func matchesPref(val, pref string) bool {
 
 // scoreResource applies the user's priority preferences to a resource.
 // A negative score means the resource does not satisfy hard constraints.
-func scoreResource(r jying.Resource, pref store.AutoPriority, kind string) int {
+func scoreResource(r cuegateway.Resource, pref store.AutoPriority, kind string) int {
+	return scoreResourceMode(r, pref, kind, false)
+}
+
+// scoreResourceMode is scoreResource with an optional relax flag. When relax is
+// true the hard filters (link kind / minimum resolution) are skipped so other
+// available resources can still be chosen, while the soft preference bonuses
+// keep working as ordering hints.
+func scoreResourceMode(r cuegateway.Resource, pref store.AutoPriority, kind string, relax bool) int {
 	wantKind := kind
 	if wantKind == "" {
 		wantKind = pref.Kind
 	}
 	actual := resKind(r)
-	if wantKind != "" && wantKind != "any" {
+	if !relax && wantKind != "" && wantKind != "any" {
 		if wantKind == "cloud" {
 			if !r.IsCloudDownload() {
 				return -1
@@ -110,11 +118,11 @@ func scoreResource(r jying.Resource, pref store.AutoPriority, kind string) int {
 	}
 	p := r.Priority
 	if p == nil {
-		p = jying.DetectPriority(r.Description + " " + r.ResourceDesc + " " + r.ShareLink)
+		p = cuegateway.DetectPriority(r.Description + " " + r.ResourceDesc + " " + r.ShareLink)
 	}
 	score := p.Score
 	if pref.Enabled {
-		if pref.MinResolution != "" && pref.MinResolution != "any" && resolutionRank(p.Resolution) < resolutionRank(pref.MinResolution) {
+		if !relax && pref.MinResolution != "" && pref.MinResolution != "any" && resolutionRank(p.Resolution) < resolutionRank(pref.MinResolution) {
 			return -1
 		}
 		if matchesPref(p.Resolution, pref.Resolution) {
@@ -133,7 +141,7 @@ func scoreResource(r jying.Resource, pref store.AutoPriority, kind string) int {
 			score += 15
 		}
 	}
-	if b := jying.ParseFileSize(r.FileSize); b > 0 {
+	if b := cuegateway.ParseFileSize(r.FileSize); b > 0 {
 		score += int(minInt64(b/(1024*1024*1024), 120) / 15) // subtle size tiebreak
 	}
 	return score
@@ -147,24 +155,35 @@ func minInt64(a, b int64) int64 {
 }
 
 // rankResources returns resources sorted by priority score descending.
-func rankResources(rs []jying.Resource, pref store.AutoPriority, kind string) []jying.Resource {
-	out := append([]jying.Resource(nil), rs...)
+func rankResources(rs []cuegateway.Resource, pref store.AutoPriority, kind string) []cuegateway.Resource {
+	return rankResourcesMode(rs, pref, kind, false)
+}
+
+// rankResourcesRelaxed ignores the hard priority filters (link kind / minimum
+// resolution) and ranks every resource by its preference score, so a title
+// with only lower-priority resources is still saved instead of skipped.
+func rankResourcesRelaxed(rs []cuegateway.Resource, pref store.AutoPriority, kind string) []cuegateway.Resource {
+	return rankResourcesMode(rs, pref, kind, true)
+}
+
+func rankResourcesMode(rs []cuegateway.Resource, pref store.AutoPriority, kind string, relax bool) []cuegateway.Resource {
+	out := append([]cuegateway.Resource(nil), rs...)
 	type scored struct {
-		r     jying.Resource
+		r     cuegateway.Resource
 		score int
 	}
 	list := make([]scored, 0, len(out))
 	for _, r := range out {
-		sc := scoreResource(r, pref, kind)
+		sc := scoreResourceMode(r, pref, kind, relax)
 		if sc < 0 {
 			continue
 		}
 		cp := r
-		var pr jying.PriorityInfo
+		var pr cuegateway.PriorityInfo
 		if r.Priority != nil {
 			pr = *r.Priority
 		} else {
-			pr = *jying.DetectPriority(r.Description + " " + r.ResourceDesc + " " + r.ShareLink)
+			pr = *cuegateway.DetectPriority(r.Description + " " + r.ResourceDesc + " " + r.ShareLink)
 		}
 		pr.Score = sc
 		cp.Priority = &pr
@@ -176,7 +195,7 @@ func rankResources(rs []jying.Resource, pref store.AutoPriority, kind string) []
 		}
 		return list[i].r.ID < list[j].r.ID
 	})
-	res := make([]jying.Resource, 0, len(list))
+	res := make([]cuegateway.Resource, 0, len(list))
 	for _, it := range list {
 		res = append(res, it.r)
 	}
@@ -184,7 +203,7 @@ func rankResources(rs []jying.Resource, pref store.AutoPriority, kind string) []
 }
 
 // sortedResourceLabel builds a concise label for logs.
-func sortedResourceLabel(r jying.Resource) string {
+func sortedResourceLabel(r cuegateway.Resource) string {
 	p := r.Priority
 	if p == nil {
 		return strconv.Itoa(r.ID)

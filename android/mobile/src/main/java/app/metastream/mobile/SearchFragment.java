@@ -111,6 +111,10 @@ public class SearchFragment extends Fragment {
         resultsBox.removeAllViews();
         core.markInLibrary(resp.tmdb.items);
         core.markInLibrary(resp.douban.items);
+        if (core.isLocalMode()) {
+            section("搜索结果", resp.tmdb);
+            return;
+        }
         section("TMDB", resp.tmdb);
         section("豆瓣", resp.douban);
         if ((resp.tmdb.items == null || resp.tmdb.items.isEmpty()) && (resp.douban.items == null || resp.douban.items.isEmpty())) {

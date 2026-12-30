@@ -25,6 +25,7 @@ import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentManager;
 import androidx.fragment.app.FragmentTransaction;
 import app.metastream.core.ApiException;
+import app.metastream.core.AppLock;
 import app.metastream.core.Core;
 import app.metastream.core.Fmt;
 import app.metastream.core.Models;
@@ -51,6 +52,7 @@ public class MainActivity extends AppCompatActivity implements Host {
     private boolean searchOpen = false;
     private boolean authScreenVisible = false;
     private boolean loadingVisible = false;
+    private int bootGen = 0;
     private final Runnable uiListener = this::onUiChanged;
 
     @Override
@@ -84,7 +86,160 @@ public class MainActivity extends AppCompatActivity implements Host {
         });
         ViewCompat.requestApplyInsets(root);
         applyIntentTab(getIntent());
-        bootFlow();
+        if (AppLock.isEnabled(this) && !AppLock.isUnlocked()) showAppLock();
+        else bootFlow();
+    }
+
+    /** Device-local launch lock: password only (no biometric prompt). */
+    private TextView lockErrorTv;
+
+    private void showAppLock() {
+        loadingVisible = false;
+        authScreenVisible = true;
+        mainShell = null;
+        purgeFragments();
+        root.removeAllViews();
+        Widgets.applyRootBg(root);
+        applySystemBars();
+        LinearLayout box = Widgets.vbox(this);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        int pad = Widgets.dp(24);
+        box.setPadding(pad, Widgets.dp(78), pad, pad);
+
+        FrameLayout badge = new FrameLayout(this);
+        badge.setBackground(Ui.circle(Ui.alpha(Widgets.accent(), 0.16f)));
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(app.metastream.mobile.R.drawable.ic_launcher);
+        FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(Widgets.dp(46), Widgets.dp(46), Gravity.CENTER);
+        badge.addView(logo, llp);
+        LinearLayout.LayoutParams blp0 = new LinearLayout.LayoutParams(Widgets.dp(82), Widgets.dp(82));
+        box.addView(badge, blp0);
+
+        TextView title = Widgets.tv(this, "MetaStream", 24, Widgets.text(), true);
+        title.setPadding(0, Widgets.dp(16), 0, Widgets.dp(4));
+        title.setGravity(Gravity.CENTER);
+        box.addView(title);
+        TextView sub = Widgets.tv(this, "应用已锁定，请输入解锁密码", 13.5f, Widgets.muted(), false);
+        sub.setGravity(Gravity.CENTER);
+        box.addView(sub);
+
+        LinearLayout card = Widgets.card(this);
+        Widgets.marginTop(card, 24);
+        card.setPadding(Widgets.dp(18), Widgets.dp(18), Widgets.dp(18), Widgets.dp(18));
+        card.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout row = Widgets.hbox(this);
+        row.setBackground(Ui.roundRectStroke(this, Widgets.panel2(), Widgets.border(), 12, 1));
+        row.setPadding(Widgets.dp(12), Widgets.dp(4), Widgets.dp(6), Widgets.dp(4));
+        final EditText et = Widgets.password(this, "输入解锁密码", "");
+        et.setBackground(null);
+        et.setTextSize(16);
+        et.setSingleLine(true);
+        et.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        et.setPadding(Widgets.dp(2), Widgets.dp(10), Widgets.dp(2), Widgets.dp(10));
+        row.addView(et, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView toggle = Widgets.tv(this, "显示", 13, Widgets.accent(), true);
+        toggle.setPadding(Widgets.dp(10), Widgets.dp(8), Widgets.dp(10), Widgets.dp(8));
+        toggle.setOnClickListener(v -> {
+            boolean hidden = et.getTransformationMethod() != null;
+            et.setTransformationMethod(hidden ? null : android.text.method.PasswordTransformationMethod.getInstance());
+            toggle.setText(hidden ? "隐藏" : "显示");
+            et.setSelection(et.getText() == null ? 0 : et.getText().length());
+        });
+        row.addView(toggle);
+        row.setOnClickListener(v -> {
+            et.requestFocus();
+            showKeyboard(et);
+        });
+        card.addView(row);
+
+        lockErrorTv = Widgets.tv(this, "", 12.5f, Widgets.DANGER, false);
+        lockErrorTv.setVisibility(View.GONE);
+        lockErrorTv.setPadding(Widgets.dp(2), Widgets.dp(8), 0, 0);
+        card.addView(lockErrorTv);
+
+        et.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                if (lockErrorTv != null && lockErrorTv.getVisibility() == View.VISIBLE) {
+                    lockErrorTv.setVisibility(View.GONE);
+                }
+            }
+        });
+        et.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                tryUnlock(et);
+                return true;
+            }
+            return false;
+        });
+        et.setOnClickListener(v -> {
+            et.requestFocus();
+            showKeyboard(et);
+        });
+
+        com.google.android.material.button.MaterialButton unlockBtn = Widgets.btn(this, "解锁", true, v -> tryUnlock(et));
+        unlockBtn.setTextSize(15);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Widgets.dp(46));
+        ulp.topMargin = Widgets.dp(16);
+        card.addView(unlockBtn, ulp);
+        box.addView(card);
+
+        TextView foot = Widgets.hint(this, "解锁密码只保存在本机。忘记密码可在系统设置中清除本应用数据（会同时清除本地配置与媒体库）。");
+        foot.setGravity(Gravity.CENTER);
+        foot.setPadding(Widgets.dp(6), Widgets.dp(14), Widgets.dp(6), 0);
+        box.addView(foot);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.addView(box);
+        root.addView(sv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        et.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            et.requestFocus();
+            showKeyboard(et);
+        }, 260);
+    }
+
+    private void showKeyboard(EditText et) {
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(et, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void tryUnlock(EditText et) {
+        String pw = Ui.raw(et);
+        if (pw.isEmpty()) {
+            if (lockErrorTv != null) {
+                lockErrorTv.setText("请输入解锁密码");
+                lockErrorTv.setVisibility(View.VISIBLE);
+            }
+            et.requestFocus();
+            showKeyboard(et);
+            return;
+        }
+        if (AppLock.verify(this, pw)) {
+            AppLock.setUnlocked(true);
+            bootFlow();
+        } else {
+            if (lockErrorTv != null) {
+                lockErrorTv.setText("解锁密码错误，请重新输入");
+                lockErrorTv.setVisibility(View.VISIBLE);
+            }
+            et.setText("");
+            et.requestFocus();
+            showKeyboard(et);
+        }
+    }
+
+    /** Locks immediately (used by the 访问安全 settings card) and shows the lock screen. */
+    public void lockNow() {
+        AppLock.setUnlocked(false);
+        showAppLock();
     }
 
     private void applyInsetsToScreens() {
@@ -128,6 +283,23 @@ public class MainActivity extends AppCompatActivity implements Host {
         c.setAppearanceLightNavigationBars(Widgets.light());
     }
 
+    /** Removes all tab/search fragments so a rebuilt shell never reuses views bound to the old container. */
+    private boolean purgeFragments() {
+        try {
+            FragmentManager fm = getSupportFragmentManager();
+            FragmentTransaction tx = fm.beginTransaction();
+            boolean any = false;
+            for (String tag : new String[]{"discover", "library", "settings", "search"}) {
+                Fragment f = fm.findFragmentByTag(tag);
+                if (f != null) { tx.remove(f); any = true; }
+            }
+            if (any) tx.commitNowAllowingStateLoss();
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     /** Theme / accent / background / glass changed: rebuild the shell and all tab fragments so
      *  every baked colour (cards, chips, headers) picks up the new skin immediately. */
     private void onUiChanged() {
@@ -136,17 +308,7 @@ public class MainActivity extends AppCompatActivity implements Host {
         if (mainShell == null) return;
         int desired = Math.max(0, tabIndex);
         boolean wasSearch = searchOpen;
-        try {
-            FragmentManager fm = getSupportFragmentManager();
-            FragmentTransaction tx = fm.beginTransaction();
-            for (String tag : new String[]{"discover", "library", "settings", "search"}) {
-                Fragment f = fm.findFragmentByTag(tag);
-                if (f != null) tx.remove(f);
-            }
-            tx.commitNowAllowingStateLoss();
-        } catch (RuntimeException ignored) {
-            return;
-        }
+        if (!purgeFragments()) return;
         tabIndex = desired;
         searchOpen = false;
         showMain();
@@ -157,6 +319,36 @@ public class MainActivity extends AppCompatActivity implements Host {
     // Entry flow
     // ------------------------------------------------------------------
     public void bootFlow() {
+        if (AppLock.isEnabled(this) && !AppLock.isUnlocked()) {
+            showAppLock();
+            return;
+        }
+        final int gen = ++bootGen;
+        if (!core.api.hasModeChoice()) {
+            showModeChooser();
+            return;
+        }
+        if (core.isLocalMode()) {
+            showLoading("正在加载本地独立模式…");
+            core.async(() -> {
+                core.refreshAuth();
+                return core.refreshBoot();
+            }, new Core.Cb<Models.Bootstrap>() {
+                @Override
+                public void ok(Models.Bootstrap b) {
+                    if (gen != bootGen || isFinishing() || isDestroyed()) return;
+                    showMain();
+                }
+
+                @Override
+                public void fail(ApiException e) {
+                    if (gen != bootGen || isFinishing() || isDestroyed()) return;
+                    showMain();
+                    Ui.toast(MainActivity.this, "本地模式加载失败：" + Ui.errText(e));
+                }
+            });
+            return;
+        }
         if (mainShell == null) showLoading("正在连接服务器…");
         core.async(() -> {
             Models.AuthStatus st = core.refreshAuth();
@@ -173,6 +365,7 @@ public class MainActivity extends AppCompatActivity implements Host {
         }, new Core.Cb<Models.AuthStatus>() {
             @Override
             public void ok(Models.AuthStatus st) {
+                if (gen != bootGen || isFinishing() || isDestroyed()) return;
                 if (st != null && st.authenticated) {
                     showMain();
                 } else if (st != null && (st.setupRequired || !st.configured)) {
@@ -184,15 +377,50 @@ public class MainActivity extends AppCompatActivity implements Host {
 
             @Override
             public void fail(ApiException e) {
+                if (gen != bootGen || isFinishing() || isDestroyed()) return;
                 showServerSetup(Ui.errText(e));
             }
         });
+    }
+
+    /** First-install choice: connect to this project's Go server, or run fully locally. */
+    private void showModeChooser() {
+        loadingVisible = false;
+        authScreenVisible = true;
+        mainShell = null;
+        purgeFragments();
+        root.removeAllViews();
+        applyInsetsToScreens();
+        Widgets.applyRootBg(root);
+        applySystemBars();
+        LinearLayout box = Widgets.vbox(this);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        int pad = Widgets.dp(22);
+        box.setPadding(pad, Widgets.dp(40), pad, pad);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(app.metastream.mobile.R.drawable.ic_launcher);
+        box.addView(logo, new LinearLayout.LayoutParams(Widgets.dp(68), Widgets.dp(68)));
+        TextView title = Widgets.tv(this, "MetaStream", 24, Widgets.text(), true);
+        title.setPadding(0, Widgets.dp(10), 0, Widgets.dp(4));
+        box.addView(title);
+        box.addView(Widgets.tv(this, "首次安装，请选择运行方式", 13.5f, Widgets.muted(), false));
+
+        box.addView(ModeCards.build(this, core.isLocalMode(), false, local -> {
+            core.setLocalMode(local);
+            if (local) bootFlow();
+            else showServerSetup(null);
+        }));
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.addView(box);
+        root.addView(sv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     private void showLoading(String text) {
         authScreenVisible = false;
         loadingVisible = true;
         mainShell = null;
+        purgeFragments();
         root.removeAllViews();
         applyInsetsToScreens();
         Widgets.applyRootBg(root);
@@ -209,10 +437,15 @@ public class MainActivity extends AppCompatActivity implements Host {
         root.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+    public void openServerSetup() {
+        showServerSetup(null);
+    }
+
     private void showServerSetup(String error) {
         loadingVisible = false;
         authScreenVisible = true;
         mainShell = null;
+        purgeFragments();
         root.removeAllViews();
         applyInsetsToScreens();
         Widgets.applyRootBg(root);
@@ -233,7 +466,7 @@ public class MainActivity extends AppCompatActivity implements Host {
         Widgets.marginTop(card, 20);
         card.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(Widgets.label(this, "服务器地址"));
-        EditText et = Widgets.input(this, "http://192.168.1.10:8080", core.api.getServer(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText et = Widgets.input(this, "http://192.168.1.10:8080", core.api.hasSavedServer() ? core.api.getServer() : "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         card.addView(et);
         TextView hint = Widgets.hint(this, "请输入局域网或公网地址，例如 http://192.168.31.178:8080 或 https://media.example.com。手机需能访问该地址。");
         hint.setPadding(0, Widgets.dp(8), 0, Widgets.dp(8));
@@ -268,6 +501,7 @@ public class MainActivity extends AppCompatActivity implements Host {
         loadingVisible = false;
         authScreenVisible = true;
         mainShell = null;
+        purgeFragments();
         root.removeAllViews();
         applyInsetsToScreens();
         Widgets.applyRootBg(root);
@@ -398,6 +632,7 @@ public class MainActivity extends AppCompatActivity implements Host {
     private void showMain() {
         loadingVisible = false;
         authScreenVisible = false;
+        purgeFragments();
         root.removeAllViews();
         Widgets.applyRootBg(root);
         applySystemBars();
@@ -493,7 +728,9 @@ public class MainActivity extends AppCompatActivity implements Host {
         }
         String tag = tags[idx];
         Fragment target = fm.findFragmentByTag(tag);
-        if (target == null) {
+        boolean stale = target != null && (target.getView() == null || target.getView().getParent() != content);
+        if (target == null || stale) {
+            if (target != null) tx.remove(target);
             if (idx == 0) target = new DiscoverFragment();
             else if (idx == 1) target = new LibraryFragment();
             else target = new SettingsFragment();
