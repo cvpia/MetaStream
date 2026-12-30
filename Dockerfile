@@ -1,6 +1,8 @@
 # ---------- 构建阶段：编译 Go 单二进制（前端通过 go:embed 内嵌） ----------
 # SQLite 使用纯 Go 实现 modernc.org/sqlite，保持 CGO_ENABLED=0 静态编译
-FROM golang:1.26-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 ARG GOPROXY=https://goproxy.cn,direct
 ARG VERSION=dev
 ENV GOPROXY=${GOPROXY}
@@ -10,7 +12,7 @@ RUN go mod download
 COPY main.go ./
 COPY internal ./internal
 COPY web ./web
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X meta/internal/server.Version=${VERSION}" -o /out/meta .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X meta/internal/server.Version=${VERSION}" -o /out/meta .
 
 # ---------- 运行阶段：alpine 最小体积，含 ffmpeg 与 Intel QSV/VAAPI/Vulkan 驱动 ----------
 FROM alpine:3.20
