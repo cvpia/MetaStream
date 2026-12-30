@@ -26,6 +26,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Drop local-only Gradle JDK path
+        run: sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
