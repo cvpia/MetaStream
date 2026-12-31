@@ -502,6 +502,41 @@ pre .p { color: #8fb4ff; }
 .footer-col a:hover { color: var(--accent); }
 .footer-bottom { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding-top: 18px; font-size: 12px; }
 .footer-bottom .note { max-width: 720px; line-height: 1.65; }
+/* ===== Community / QQ Group ===== */
+.community { padding: 0 0 64px; }
+.community-card {
+  position: relative; overflow: hidden;
+  display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap;
+  padding: 30px 34px; border-radius: 20px;
+  background: linear-gradient(125deg, color-mix(in srgb, var(--accent) 13%, var(--glass)), var(--glass));
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  box-shadow: 0 18px 52px rgba(0,0,0,.14);
+}
+.community-card::after {
+  content: ""; position: absolute; right: -70px; top: -90px; width: 280px; height: 280px; border-radius: 50%;
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 22%, transparent), transparent 68%);
+  pointer-events: none;
+}
+.community-info { position: relative; z-index: 1; max-width: 620px; }
+.community-eyebrow { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; letter-spacing: .5px; color: var(--accent); margin-bottom: 8px; }
+.community-info h2 { margin: 0 0 8px; font-size: 23px; letter-spacing: -.3px; }
+.community-info p { margin: 0; color: var(--text-2); font-size: 13.5px; line-height: 1.7; }
+.community-num { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; padding: 7px 12px; border-radius: 10px; background: var(--panel-3); border: 1px solid var(--border); font-family: var(--mono); font-size: 13px; color: var(--text); }
+.community-num b { color: var(--accent); font-size: 15px; letter-spacing: .6px; }
+.community-num button { border: 0; background: none; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; padding: 2px; }
+.community-num button:hover { color: var(--accent); }
+.community-num .ic { width: 14px; height: 14px; }
+.community-actions { position: relative; z-index: 1; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.community-actions .btn { text-decoration: none; }
+#joinQQGroup .ic { width: 17px; height: 17px; }
+.site-toast { position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 16px); z-index: 999; padding: 11px 18px; border-radius: 12px; background: var(--panel); border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border)); color: var(--text); font-size: 13px; box-shadow: 0 12px 36px rgba(0,0,0,.28); opacity: 0; pointer-events: none; transition: opacity .22s, transform .22s; max-width: min(90vw, 460px); text-align: center; }
+.site-toast.show { opacity: 1; transform: translate(-50%, 0); }
+@media (max-width: 680px) {
+  .community-card { padding: 24px 20px; }
+  .community-info h2 { font-size: 20px; }
+  .community-actions { width: 100%; }
+  .community-actions .btn { flex: 1 1 auto; justify-content: center; }
+}
 
 /* reveal */
 .reveal { opacity: 0; transform: translateY(18px); transition: opacity .6s cubic-bezier(.2,.7,.2,1), transform .6s cubic-bezier(.2,.7,.2,1); }
@@ -589,6 +624,7 @@ pre .p { color: #8fb4ff; }
   <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8z"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12.5 5 5L20 6.5"/></symbol>
   <symbol id="i-github" viewBox="0 0 24 24"><path d="M9 19c-4.5 1.5-4.5-2.3-6-2.8m12 5v-3.6c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.7 4.7 0 0 0-1.3-3.3 4.4 4.4 0 0 0-.1-3.3s-1.4-.5-4.6 1.7a13 13 0 0 0-6.8 0C4.9.5 3.5 1 3.5 1a4.4 4.4 0 0 0-.1 3.3A4.7 4.7 0 0 0 2 7.6c0 4.6 2.7 5.7 5.5 6-.4.3-.7.8-.8 1.5-.7.3-2.6 1-3.7-1.1"/></symbol>
+  <symbol id="i-qq" viewBox="0 0 24 24"><path d="M12 3c-4.4 0-8 3.1-8 7 0 1.5.5 2.9 1.4 4.1L4.5 19l3.7-1.5c1.2.5 2.5.8 3.8.8s2.6-.3 3.8-.8L19.5 19l-1-4.9c.9-1.2 1.5-2.6 1.5-4.1 0-3.9-3.6-7-8-7z"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="10" r="1"/></symbol>
   <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
   <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
@@ -686,7 +722,7 @@ pre .p { color: #8fb4ff; }
       <div class="hero-grid">
         <div class="hero-copy reveal">
           <div class="hero-badge">
-            <span class="pill">v0.4.13</span>
+            <span class="pill">v0.4.15</span>
             <span>纯 Go 单文件 · 115 网盘 302 影视中心</span>
           </div>
           <h1>把 115 网盘，<br/>变成你的<span class="grad-text">私人影视中心</span></h1>
@@ -695,6 +731,7 @@ pre .p { color: #8fb4ff; }
             <a class="btn primary lg" href="#deploy"><svg class="ic"><use href="#i-play"/></svg> 快速部署</a>
             <a class="btn lg" href="#wiki"><svg class="ic"><use href="#i-log"/></svg> 阅读 Wiki</a>
             <a class="btn ghost lg" href="https://github.com/cvpia/MetaStream" target="_blank" rel="noopener"><svg class="ic"><use href="#i-github"/></svg> 查看源码</a>
+            <a class="btn ghost lg" href="#community"><svg class="ic"><use href="#i-qq"/></svg> 官方交流群</a>
           </div>
           <div class="hero-tags">
             <span class="tag"><svg class="ic"><use href="#i-check"/></svg> 零外部运行时依赖</span>
@@ -972,6 +1009,24 @@ pre .p { color: #8fb4ff; }
               <p>打开页面先创建管理员账号（默认用户名 <code>admin</code>，未创建前除认证接口外全部返回 401），之后在「系统设置」依次配置 115 网盘、Cue 检索网关 / PanSou、TMDB 与播放项，即可开始发现与转存。</p>
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= COMMUNITY ================= -->
+  <section class="community" id="community">
+    <div class="wrap">
+      <div class="community-card reveal">
+        <div class="community-info">
+          <span class="community-eyebrow"><svg class="ic"><use href="#i-qq"/></svg> 官方交流群 · QQ 群</span>
+          <h2>部署卡住？进群一起聊</h2>
+          <p>NAS 部署、115 扫码 / Cookie、核显硬解、Cue 网关与 PanSou 配置答疑，版本更新与功能建议都在群里。点击右侧按钮即可一键申请加入，或复制群号在 QQ 中搜索。</p>
+          <div class="community-num">群号：<b id="qqGroupId">169535050</b><button type="button" id="copyQQGroup" title="复制群号" aria-label="复制群号"><svg class="ic"><use href="#i-copy"/></svg></button></div>
+        </div>
+        <div class="community-actions">
+          <button type="button" class="btn primary lg" id="joinQQGroup"><svg class="ic"><use href="#i-qq"/></svg> 一键加入官方群</button>
+          <a class="btn lg" href="https://github.com/cvpia/MetaStream/discussions" target="_blank" rel="noopener"><svg class="ic"><use href="#i-github"/></svg> GitHub 讨论区</a>
         </div>
       </div>
     </div>
@@ -1294,6 +1349,12 @@ pre .p { color: #8fb4ff; }
           <a href="https://github.com/cvpia/MetaStream/releases" target="_blank" rel="noopener">发布版本</a>
         </div>
         <div class="footer-col">
+          <b>社区</b>
+          <a href="#community">官方 QQ 群</a>
+          <a href="https://github.com/cvpia/MetaStream/discussions" target="_blank" rel="noopener">GitHub Discussions</a>
+          <a href="https://github.com/cvpia/MetaStream/issues" target="_blank" rel="noopener">问题反馈</a>
+        </div>
+        <div class="footer-col">
           <b>镜像</b>
           <a href="https://hub.docker.com/r/xxoo520zls/metastream" target="_blank" rel="noopener">Docker Hub</a>
           <a href="#w-docker">NAS 核显 QSV</a>
@@ -1303,7 +1364,7 @@ pre .p { color: #8fb4ff; }
     </div>
     <div class="footer-bottom">
       <span>© 2026 MetaStream · 开源项目</span>
-      <span class="note">内容依据 MetaStream v0.4.13 仓库 README 与功能整理；首页界面和设备画面为纯 CSS 示意，非实际截图；外观主题色与背景色可在右上角调色盘中实时调节。本项目仅供学习与技术交流，不存储、不传播任何影视资源。</span>
+      <span class="note">内容依据 MetaStream v0.4.15 仓库 README 与功能整理；首页界面和设备画面为纯 CSS 示意，非实际截图；外观主题色与背景色可在右上角调色盘中实时调节。本项目仅供学习与技术交流，不存储、不传播任何影视资源。</span>
     </div>
   </div>
 </footer>
@@ -1484,6 +1545,45 @@ pre .p { color: #8fb4ff; }
       a.addEventListener('click', function () { mainNav.classList.remove('open'); menuBtn.setAttribute('aria-expanded', 'false'); });
     });
   }
+
+  /* ===== Official QQ Group =====
+     QQ_GROUP_JOIN_URL 为群主在 qun.qq.com/join.html 生成的官方一键加群链接，
+     点击按钮直接跳转到QQ加群确认页；若链接失效，则退化为复制群号 + 打开 QQ 群官网。
+  */
+  var QQ_GROUP_ID = '169535050';
+  var QQ_GROUP_JOIN_URL = 'https://qm.qq.com/cgi-bin/qm/qr?k=HWqjac2vrY39cY-qajhpDP3wx05CBk9P&jump_from=webapi&authKey=FsrGwc4VrVw5ZJphJF1OmamSgxFaPXP82Nj7iG6lhYg6uSMrKEYuTtufISauiLRg';
+
+  var toastEl = document.createElement('div');
+  toastEl.className = 'site-toast';
+  toastEl.setAttribute('role', 'status');
+  document.body.appendChild(toastEl);
+  var toastTimer;
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2600);
+  }
+  function copyText(text, cb) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(cb).catch(function () { fallbackCopy(text, cb); });
+    } else fallbackCopy(text, cb);
+  }
+  var copyGroupBtn = document.getElementById('copyQQGroup');
+  if (copyGroupBtn) copyGroupBtn.addEventListener('click', function () {
+    copyText(QQ_GROUP_ID, function () { showToast('群号 ' + QQ_GROUP_ID + ' 已复制，打开 QQ 搜索群号即可加入'); });
+  });
+  var joinGroupBtn = document.getElementById('joinQQGroup');
+  if (joinGroupBtn) joinGroupBtn.addEventListener('click', function () {
+    if (QQ_GROUP_JOIN_URL) {
+      window.open(QQ_GROUP_JOIN_URL, '_blank', 'noopener');
+      return;
+    }
+    copyText(QQ_GROUP_ID, function () {
+      showToast('已复制群号 ' + QQ_GROUP_ID + '，正在打开 QQ 群页面，粘贴群号即可加入');
+    });
+    window.open('https://qun.qq.com/', '_blank', 'noopener');
+  });
 
   /* ===== Copy code button ===== */
   document.querySelectorAll('[data-copy]').forEach(function (btn) {
