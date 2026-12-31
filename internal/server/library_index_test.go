@@ -22,6 +22,12 @@ func TestLibraryIndexMatchingAndFindAnnotate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := st.UpsertLibrary(store.LibItem{
+		ID: "f2", Title: "重生2", MediaType: "movie", Year: 2026,
+		ResourceID: 1, ShareLink: "magnet:?xt=urn:btih:3c39d5747ad45b0a78159264362f0c3239cb03a5",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	hash := "0123456789abcdef0123456789abcdef01234567"
 	if err := st.RecordTransfer(&store.TransferRecord{
 		Kind: "offline", Title: "磁力下载中片", Status: "downloading", Source: hash, ResourceID: 202,
@@ -62,12 +68,20 @@ func TestLibraryIndexMatchingAndFindAnnotate(t *testing.T) {
 					{ID: 996, ShareLink: "https://115.com/s/swunrelated1"},
 				},
 			},
+			{
+				// 资源 ID 复用 1（与影视库里「重生2」的旧 ResourceID 相同），
+				// 但分享链接不同：绝不能因为序号碰撞误判为已入库。
+				Movie: cuegateway.Movie{Title: "有翡", TMDBID: "555"},
+				Resources: []cuegateway.Resource{
+					{ID: 1, ShareLink: "https://115cdn.com/s/sww4j5m3wrb?password=z970", ExtractionCode: "z970"},
+				},
+			},
 		},
 	}
 	s.annotateFindResultInLibrary(res, 1400940, "movie", "泥面人")
 	got := res.Candidates[0].Resources
-	if !got[0].InLibrary || !got[0].InLibraryExact {
-		t.Fatalf("rid 101 should be exact match: %+v", got[0])
+	if !got[0].InLibrary || got[0].InLibraryExact {
+		t.Fatalf("resource without link should only be movie-level match: %+v", got[0])
 	}
 	if !got[1].InLibrary || !got[1].InLibraryExact {
 		t.Fatalf("same share code should be exact match: %+v", got[1])
@@ -80,6 +94,9 @@ func TestLibraryIndexMatchingAndFindAnnotate(t *testing.T) {
 	}
 	if res.Candidates[1].Resources[0].InLibrary {
 		t.Fatalf("unrelated resource must not be marked: %+v", res.Candidates[1].Resources[0])
+	}
+	if r := res.Candidates[2].Resources[0]; r.InLibrary || r.InLibraryExact || r.InLibraryNote != "" {
+		t.Fatalf("renumbered resource id collision must not mark in-library: %+v", r)
 	}
 }
 

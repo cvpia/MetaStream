@@ -28,7 +28,6 @@ type libraryIndex struct {
 	tmdb    map[string]string // "movie:123" -> label
 	titles  map[string]string // norm title -> label
 	titleYr map[string]bool   // "norm|year" -> exists
-	resIDs  map[int]string    // Cue gateway resource id -> note
 	shares  map[string]string // 115 share code -> note
 	hashes  map[string]string // magnet hex info hash -> note
 }
@@ -45,7 +44,6 @@ func buildLibraryIndex(st *store.Store) *libraryIndex {
 		tmdb:    map[string]string{},
 		titles:  map[string]string{},
 		titleYr: map[string]bool{},
-		resIDs:  map[int]string{},
 		shares:  map[string]string{},
 		hashes:  map[string]string{},
 	}
@@ -74,11 +72,6 @@ func buildLibraryIndex(st *store.Store) *libraryIndex {
 				idx.titleYr[nt+"|"+strconv.Itoa(it.Year)] = true
 			}
 		}
-		if it.ResourceID > 0 {
-			if _, ok := idx.resIDs[it.ResourceID]; !ok {
-				idx.resIDs[it.ResourceID] = "已入库：" + label
-			}
-		}
 		if strings.Contains(strings.ToLower(it.ShareLink), "/s/") {
 			if code, _ := pan115.ParseShareLink(it.ShareLink, ""); code != "" {
 				idx.shares[strings.ToLower(code)] = "已入库：" + label
@@ -105,11 +98,6 @@ func buildLibraryIndex(st *store.Store) *libraryIndex {
 			if h := strings.ToLower(strings.TrimSpace(r.Source)); h != "" {
 				if _, ok := idx.hashes[h]; !ok {
 					idx.hashes[h] = tag
-				}
-			}
-			if r.ResourceID > 0 {
-				if _, ok := idx.resIDs[r.ResourceID]; !ok {
-					idx.resIDs[r.ResourceID] = tag
 				}
 			}
 		}
@@ -225,12 +213,11 @@ func (s *Server) annotateFindResultInLibrary(res *cuegateway.FindResult, reqTMDB
 			r.InLibraryExact = false
 			r.InLibraryNote = ""
 
+			// 仅按真实资源标识（115 分享码 / 磁力 info hash / eD2K hash）匹配。
+			// 不能按 r.ID 匹配：资源 ID 是每次查找时 renumberResources 重新
+			// 编号的 1..N 序号，与影视库条目里保存的旧 ID 没有任何关系，
+			// 会把毫不相干的影片误判为「已入库」。
 			note := ""
-			if r.ID > 0 {
-				if n, ok := idx.resIDs[r.ID]; ok {
-					note = n
-				}
-			}
 			links := []string{r.ShareLink}
 			if cl := cachedLinks[r.ID]; cl != "" {
 				links = append(links, cl)
