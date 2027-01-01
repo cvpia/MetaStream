@@ -234,6 +234,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [android, server, docker, ios]
     runs-on: ubuntu-latest
+    # actions:read is required to list/download run artifacts via the REST API.
+    permissions:
+      contents: write
+      actions: read
     steps:
       # download-artifact@v4 cannot see artifacts uploaded inside a reusable
       # workflow (ios-ipa.yml), so download everything via the REST API
