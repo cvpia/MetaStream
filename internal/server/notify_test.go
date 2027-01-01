@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"meta/internal/cuegateway"
+	"meta/internal/pan115"
 	"meta/internal/store"
 	"meta/internal/torznab"
 )
@@ -68,6 +69,92 @@ func TestNotifyWebhookDelivery(t *testing.T) {
 	defer mu.Unlock()
 	if len(got) != 1 {
 		t.Fatalf("disabled notify still delivered: %+v", got)
+	}
+}
+
+func TestPan115ExpiryNotifyRepeats(t *testing.T) {
+	type payload struct {
+		Event string `json:"event"`
+	}
+	var mu sync.Mutex
+	var got []payload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p payload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		got = append(got, p)
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	authErr := &pan115.CodeError{Code: 99, Msg: "请重新登录"}
+
+	// No channel configured: the failure must NOT consume the notify slot.
+	_ = st.Update(func(d *store.Data) { d.Config.Notify = store.Notify{Enabled: true} })
+	s := New(st)
+	s.markPan115AuthError(authErr)
+	mu.Lock()
+	if len(got) != 0 {
+		mu.Unlock()
+		t.Fatalf("unexpected delivery without channel: %+v", got)
+	}
+	mu.Unlock()
+
+	// A channel is configured later: the next detected failure must notify.
+	_ = st.Update(func(d *store.Data) { d.Config.Notify = store.Notify{Enabled: true, WebhookURL: srv.URL} })
+	s.markPan115AuthError(authErr)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(got) != 1 || got[0].Event != "pan115.expired" {
+		mu.Unlock()
+		t.Fatalf("after channel setup deliveries = %+v, want one pan115.expired", got)
+	}
+	mu.Unlock()
+
+	// Within 24h: repeated detections must not spam.
+	s.markPan115AuthError(authErr)
+	time.Sleep(150 * time.Millisecond)
+	mu.Lock()
+	if len(got) != 1 {
+		mu.Unlock()
+		t.Fatalf("repeated detection delivered again: %+v", got)
+	}
+	mu.Unlock()
+
+	// More than 24h since the last notice: it must re-fire.
+	s.authMu.Lock()
+	s.pan115AuthNotifiedAt = time.Now().Add(-25 * time.Hour)
+	s.authMu.Unlock()
+	s.markPan115AuthError(authErr)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("deliveries = %+v, want a second one after 24h", got)
 	}
 }
 

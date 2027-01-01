@@ -3086,21 +3086,21 @@
           <div id="panBody">${panBodyHTML()}</div>
         </section>
 
-        <!-- BT 索引器（Prowlarr / Jackett / Torznab） -->
+        <!-- BT 索引器（Prowlarr / Jackett / Torznab，数量不限） -->
         <section class="pane ${tab === 'indexers' ? '' : 'hidden'}" data-pane="indexers">
-          <div class="pane-head"><div class="ico">${ICON.search}</div><div><h3>BT 索引器（Prowlarr / Jackett / Torznab）</h3><p>把你在用的 Torznab 索引器地址加进来：Prowlarr 填形如 <code>http://主机:9696/1/api</code> 的地址，Jackett 填 <code>http://主机:9117/api/v2.0/indexers/all/results/torznab/api</code>。检索时与 Cue / PanSou 并行查询，磁力结果走「115 云下载」入库，并自动经过内容筛选。只做检索聚合，不内置任何站点。</p></div></div>
+          <div class="pane-head"><div class="ico">${ICON.search}</div><div><h3>BT 索引器（可添加任意多个）</h3><p>Prowlarr、Jackett 以及任何 Torznab 格式的索引器都支持，<b>数量没有限制</b>：每填一组「名称 + Torznab 地址 + API Key」点一次保存，就是新增一条；保存后表单自动清空，可以继续添加下一个。检索时会并行查询所有已启用的索引器。Prowlarr 填形如 <code>http://主机:9696/1/api</code>，Jackett 填 <code>http://主机:9117/api/v2.0/indexers/all/results/torznab/api</code>。磁力结果走「115 云下载」入库，并自动经过内容筛选。只做检索聚合，不内置任何站点。</p></div></div>
           <div class="form-grid">
-            <div class="field"><label>名称</label><input class="input" id="ixName" placeholder="例如 Prowlarr / Jackett"></div>
+            <div class="field"><label>名称</label><input class="input" id="ixName" placeholder="例如 Prowlarr / Jackett / 某站点"></div>
             <div class="field"><label>Torznab 地址</label><input class="input" id="ixBase" placeholder="http://192.168.1.10:9696/1/api"></div>
             <div class="field"><label>API Key</label><input class="input" id="ixKey" placeholder="留空 = 保持已保存的 Key" autocomplete="off"></div>
           </div>
           <div class="form-actions">
-            <button class="btn primary" id="btnIxAdd">${ICON.check} 保存索引器</button>
-            <button class="btn" id="btnIxTest">${ICON.refresh} 测试连接</button>
+            <button class="btn primary" id="btnIxAdd">${ICON.check} 保存索引器（新增一条）</button>
+            <button class="btn" id="btnIxTest">${ICON.refresh} 测试上方填写的地址</button>
             <span id="ixResult"></span>
           </div>
           <hr class="hr">
-          <div class="fb-title" style="font-size:12px;color:var(--muted);margin-bottom:8px">已添加的索引器</div>
+          <div class="fb-title" style="font-size:12px;color:var(--muted);margin-bottom:8px">已添加的索引器 <span id="ixCount" class="badge"></span> <span class="hint" style="display:inline">每一条都会在检索时并行查询；可单独测试连接或临时停用。</span></div>
           <div id="ixList" class="hint">加载中…</div>
         </section>
 
@@ -3120,7 +3120,9 @@
             <div class="field"><label>Telegram Chat ID</label>
               <input class="input" id="setNfTgChat" value="${esc(nf.telegramChat || '')}" placeholder="例如 123456789"></div>
             <div class="field"><label>Server酱 SendKey</label>
-              <input class="input" id="setNfScKey" type="password" value="" placeholder="${nf.hasServerChan ? '已保存，留空则不修改' : '可选，sctapi.ftqq.com 的 SendKey'}" autocomplete="off"></div>
+              <input class="input" id="setNfScKey" type="password" value="" placeholder="${nf.hasServerChan ? '已保存，留空则不修改' : '可选，sctapi.ftqq.com 的 SendKey'}" autocomplete="off">
+              <div class="hint">会推送的事件：115 登录失效（每天最多提醒一次，直到重新扫码）、转存 / 云下载入库成功与失败、求片与订阅结果、账号即将到期。保存后点下方「发送测试通知」验证是否收到。</div>
+            </div>
           </div>
           <div class="form-actions">
             <button class="btn primary" id="btnNfSave">${ICON.check} 保存通知设置</button>
@@ -3718,14 +3720,21 @@
     async function loadIndexers() {
       if (!ixPane) return;
       const box = ixPane.querySelector('#ixList');
+      const count = ixPane.querySelector('#ixCount');
       try {
         const res = await api('/api/indexers');
         const list = res.indexers || [];
+        if (count) count.textContent = list.length ? `${list.length} 个` : '';
         box.innerHTML = list.length ? list.map((ix) => `<div class="kv-line" style="gap:10px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--border)">
           <span class="badge ${ix.enabled ? 'ok' : ''}">${ix.enabled ? '已启用' : '已停用'}</span>
           <b>${esc(ix.name)}</b><code style="word-break:break-all">${esc(ix.baseUrl)}</code>
           <span class="hint">${ix.hasKey ? '已保存 Key' : '无 Key'}</span>
-          <button class="btn sm danger" data-ix-del="${esc(ix.id)}">删除</button></div>`).join('') : '<div class="hint">尚未添加索引器，添加后 BT 磁力结果会出现在查找结果里。</div>';
+          <span style="display:inline-flex;gap:6px;margin-left:auto">
+            <button class="btn sm" data-ix-test="${esc(ix.id)}">测试</button>
+            <button class="btn sm" data-ix-toggle="${esc(ix.id)}">${ix.enabled ? '停用' : '启用'}</button>
+            <button class="btn sm danger" data-ix-del="${esc(ix.id)}">删除</button>
+          </span></div>`).join('') : '<div class="hint">尚未添加索引器，添加后 BT 磁力结果会出现在查找结果里。可以添加任意多个：Prowlarr、Jackett、任意 Torznab 站点各加一条即可。</div>';
+        box._ixList = list;
       } catch (e) { box.innerHTML = `<div class="hint">${esc(e.message)}</div>`; }
     }
     if (ixPane) {
@@ -3755,10 +3764,34 @@
     });
     if (ixPane) ixPane.addEventListener('click', async (e) => {
       const del = e.target.closest('[data-ix-del]');
-      if (!del) return;
-      if (!confirm('确定删除这个索引器？')) return;
-      try { await api('/api/indexers/' + encodeURIComponent(del.getAttribute('data-ix-del')), { method: 'DELETE' }); await loadIndexers(); }
-      catch (err) { toast(err.message, 'err'); }
+      if (del) {
+        if (!confirm('确定删除这个索引器？')) return;
+        try { await api('/api/indexers/' + encodeURIComponent(del.getAttribute('data-ix-del')), { method: 'DELETE' }); await loadIndexers(); }
+        catch (err) { toast(err.message, 'err'); }
+        return;
+      }
+      const tbtn = e.target.closest('[data-ix-test]');
+      if (tbtn) {
+        const ix = ((ixPane.querySelector('#ixList') || {})._ixList || []).find((x) => x.id === tbtn.getAttribute('data-ix-test'));
+        const box = $('#ixResult');
+        tbtn.disabled = true;
+        box.innerHTML = `<span class="test-result">正在测试 ${esc(ix ? ix.name : '')} …</span>`;
+        try {
+          const res = await api('/api/indexers/test', { method: 'POST', body: { id: ix && ix.id, baseUrl: ix && ix.baseUrl } });
+          box.innerHTML = res.ok ? `<span class="test-result ok">${esc((ix ? ix.name + '：' : '') + (res.message || '连接成功'))}</span>` : `<span class="test-result err">${esc(res.error || '连接失败')}</span>`;
+        } catch (err) { box.innerHTML = `<span class="test-result err">${esc(err.message)}</span>`; }
+        tbtn.disabled = false;
+        return;
+      }
+      const tog = e.target.closest('[data-ix-toggle]');
+      if (tog) {
+        const ix = ((ixPane.querySelector('#ixList') || {})._ixList || []).find((x) => x.id === tog.getAttribute('data-ix-toggle'));
+        if (!ix) return;
+        try {
+          await api('/api/indexers', { method: 'POST', body: { id: ix.id, name: ix.name, baseUrl: ix.baseUrl, enabled: !ix.enabled } });
+          await loadIndexers();
+        } catch (err) { toast(err.message, 'err'); }
+      }
     });
 
     /* ----- notifications ----- */

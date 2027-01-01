@@ -16,6 +16,17 @@ import (
 
 var notifyHTTP = &http.Client{Timeout: 10 * time.Second}
 
+// notifyChannelConfigured reports whether at least one push channel is set up
+// and enabled.
+func notifyChannelConfigured(n store.Notify) bool {
+	if !n.Enabled {
+		return false
+	}
+	return strings.TrimSpace(n.WebhookURL) != "" ||
+		(strings.TrimSpace(n.TelegramToken) != "" && strings.TrimSpace(n.TelegramChat) != "") ||
+		strings.TrimSpace(n.ServerChanKey) != ""
+}
+
 // notify dispatches an event to the configured push channels: a generic JSON
 // Webhook (all events), a Telegram bot and Server酱. Delivery is best-effort
 // and asynchronous so it never blocks playback or transfers.
@@ -66,6 +77,11 @@ func (s *Server) notify(event, title, text string) {
 					s.log().Warn("notify", "Telegram 推送失败", map[string]any{"event": event, "error": derr.Error()})
 				} else {
 					resp.Body.Close()
+					if resp.StatusCode >= 300 {
+						s.log().Warn("notify", "Telegram 返回非 2xx", map[string]any{"event": event, "status": resp.StatusCode})
+					} else {
+						s.log().Info("notify", "Telegram 已推送", map[string]any{"event": event, "status": resp.StatusCode})
+					}
 				}
 			}
 		}
@@ -77,7 +93,13 @@ func (s *Server) notify(event, title, text string) {
 				if resp, derr := notifyHTTP.Do(req); derr != nil {
 					s.log().Warn("notify", "Server酱推送失败", map[string]any{"event": event, "error": derr.Error()})
 				} else {
+					body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 					resp.Body.Close()
+					if resp.StatusCode >= 300 {
+						s.log().Warn("notify", "Server酱 返回非 2xx", map[string]any{"event": event, "status": resp.StatusCode, "body": string(body)})
+					} else {
+						s.log().Info("notify", "Server酱 已推送", map[string]any{"event": event, "status": resp.StatusCode})
+					}
 				}
 			}
 		}
@@ -149,7 +171,7 @@ func (s *Server) handleNotifyTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.cfg().Notify
-	if strings.TrimSpace(cfg.WebhookURL) == "" && (cfg.TelegramToken == "" || cfg.TelegramChat == "") && cfg.ServerChanKey == "" {
+	if !notifyChannelConfigured(cfg) {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "尚未配置任何推送渠道"})
 		return
 	}

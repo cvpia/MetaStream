@@ -87,8 +87,11 @@ type Server struct {
 	// (errno 99 / 请重新登录) so bootstrap and playback can clearly prompt for a
 	// fresh QR login instead of misreporting a 302 / codec failure. Cleared on
 	// any successful downurl/account call or when a new cookie is saved.
-	authMu              sync.Mutex
-	pan115AuthExpiredAt time.Time
+	authMu               sync.Mutex
+	pan115AuthExpiredAt  time.Time
+	// pan115AuthNotifiedAt is the last time an expiry notification was sent;
+	// guarded by authMu. Expiry notifications re-fire at most once a day.
+	pan115AuthNotifiedAt time.Time
 	// downURLFetch overrides the 115 downurl call in tests.
 	downURLFetch func(ctx context.Context, cookie, pickCode, userAgent string) (*pan115.DownloadInfo, error)
 
