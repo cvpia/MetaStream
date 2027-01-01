@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>MetaStream — 把 115 网盘变成你的私人影视中心</title>
-<meta name="description" content="MetaStream：纯 Go 单文件影视中心。MoviePilot 风格发现页（TMDB / 豆瓣）、Cue 网关 + PanSou 双源防风控检索、115 分享转存与云下载、302 直链播放、全格式硬解转码、自动计划转存、多版本合并，以及 Web 桌面 / 手机 / TV、原生 Android 手机 / TV 与 iOS 客户端。" />
+<meta name="description" content="MetaStream：纯 Go 单文件影视中心。MoviePilot 风格发现页（TMDB / 豆瓣）、Cue 网关 + PanSou + Prowlarr/Jackett 多源防风控检索、115 分享转存与云下载、四层内容筛选拦截广告、多用户隔离与求片订阅、302 直链播放、全格式硬解转码、Webhook 告警，以及 Web 桌面 / 手机 / TV、原生 Android 手机 / TV 与 iOS 客户端。" />
 <meta property="og:title" content="MetaStream — 115 网盘 302 影视中心" />
 <meta property="og:description" content="发现、转存、播放、管理，一套纯 Go 单文件影视中心。支持 Docker 部署、手机 / TV / Android 客户端与硬件加速。" />
 <meta property="og:type" content="website" />
@@ -655,7 +655,7 @@ pre .p { color: #8fb4ff; }
       <a href="#wiki">Wiki</a>
     </nav>
     <div class="header-actions">
-      <span class="ver-chip">v0.4.13</span>
+      <span class="ver-chip">v0.5.0</span>
       <button class="icon-btn" id="appearanceBtn" type="button" aria-label="外观与主题色" aria-expanded="false" aria-controls="appearancePanel">
         <svg class="ic"><use href="#i-palette"/></svg>
       </button>
@@ -722,11 +722,11 @@ pre .p { color: #8fb4ff; }
       <div class="hero-grid">
         <div class="hero-copy reveal">
           <div class="hero-badge">
-            <span class="pill">v0.4.15</span>
+            <span class="pill">v0.5.0</span>
             <span>纯 Go 单文件 · 115 网盘 302 影视中心</span>
           </div>
           <h1>把 115 网盘，<br/>变成你的<span class="grad-text">私人影视中心</span></h1>
-          <p class="hero-sub">从发现、查资源、转存、整理到播放，一套跑在浏览器里的完整影视工作流。MoviePilot 风格分类、Cue 网关 + PanSou 双源检索、115 云下载与 302 原画直连，Web 桌面 / 手机 / TV 与原生 Android / iOS 客户端全覆盖。</p>
+          <p class="hero-sub">从发现、查资源、转存、整理到播放，一套跑在浏览器里的完整影视工作流。MoviePilot 风格分类、Cue 网关 + PanSou + Prowlarr/Jackett 多源检索、四层内容筛选拦截广告、多用户隔离与求片订阅、115 云下载与 302 原画直连，Web 桌面 / 手机 / TV 与原生 Android / iOS 客户端全覆盖。</p>
           <div class="hero-cta">
             <a class="btn primary lg" href="#deploy"><svg class="ic"><use href="#i-play"/></svg> 快速部署</a>
             <a class="btn lg" href="#wiki"><svg class="ic"><use href="#i-log"/></svg> 阅读 Wiki</a>
@@ -737,6 +737,8 @@ pre .p { color: #8fb4ff; }
             <span class="tag"><svg class="ic"><use href="#i-check"/></svg> 零外部运行时依赖</span>
             <span class="tag"><svg class="ic"><use href="#i-check"/></svg> SQLite 持久化</span>
             <span class="tag"><svg class="ic"><use href="#i-check"/></svg> Docker / NAS 硬解</span>
+            <span class="tag"><svg class="ic"><use href="#i-check"/></svg> 多用户 · 求片订阅</span>
+            <span class="tag"><svg class="ic"><use href="#i-check"/></svg> 内容筛选防广告</span>
             <span class="tag"><svg class="ic"><use href="#i-check"/></svg> 液态玻璃外观</span>
           </div>
         </div>
@@ -788,7 +790,7 @@ pre .p { color: #8fb4ff; }
       <div class="stats reveal">
         <div class="stat"><b>1 个可执行文件</b><span>Go 静态编译，内嵌全部前端与 Windows ffmpeg</span></div>
         <div class="stat"><b>3 端一致</b><span>桌面浏览器 / 手机版 / TV 大屏遥控器操作</span></div>
-        <div class="stat"><b>12 大设置分区</b><span>外观、115、Cue 网关、PanSou、TMDB、播放、分类、自动计划、账号、安全、日志、关于</span></div>
+        <div class="stat"><b>15 大设置分区</b><span>外观、115、Cue 网关、PanSou、TMDB、播放、分类、BT 索引器、内容筛选、通知、自动计划、账号、安全、日志、关于</span></div>
         <div class="stat"><b>0 外部依赖</b><span>SQLite 纯 Go 驱动，Docker 镜像开箱即用</span></div>
       </div>
     </div>
@@ -826,6 +828,30 @@ pre .p { color: #8fb4ff; }
           <h3>发现页自动计划转存</h3>
           <p>把发现页筛选一键加入自动转存规则。双源列表先合并去重，再逐部经 Cue 网关检索资源；跳过已入库、不占配额，失败按 1h → 6h → 24h → 72h 退避。支持秒级转存间隔、试运行、立即执行与随时停止。</p>
           <div class="fmeta"><span class="mini-tag">规则可编辑</span><span class="mini-tag">优先选源</span><span class="mini-tag">跳过缓存</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-shield"/></svg></div>
+          <h3>内容筛选 · 广告拦在网盘外</h3>
+          <p>四层拦截混在分享和种子里的广告片、预告片与几 MB 短视频：候选列表先按关键词与体积过滤，转存前后逐文件复查并把被拦文件移入 115 回收站，整包全是广告直接拒绝转存；入库后还会定时巡检清理。电影 &lt; 300MB、单集 &lt; 60MB、时长 ≤ 60s 默认阈值，支持「仅标记」观察模式。</p>
+          <div class="fmeta"><span class="mini-tag">候选级过滤</span><span class="mini-tag">文件级复查</span><span class="mini-tag">整包拒绝</span><span class="mini-tag">定时巡检</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-search"/></svg></div>
+          <h3>Prowlarr / Jackett BT 索引器</h3>
+          <p>兼容 Torznab 协议，填入 Prowlarr 或 Jackett 地址即可把 BT 磁力候选并入检索结果：与 Cue / PanSou 并行查询、按做种数排序，磁力直接走 115 云下载秒下。只做检索聚合，不内置任何站点，站点可用性由你自己掌控。</p>
+          <div class="fmeta"><span class="mini-tag">Torznab</span><span class="mini-tag">Prowlarr</span><span class="mini-tag">Jackett</span><span class="mini-tag">磁力秒下</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-db"/></svg></div>
+          <h3>多用户隔离 · 求片与追更订阅</h3>
+          <p>播放进度、收藏、继续观看按账号独立，家人朋友互不打架。成员提交「求片」后服务端自动检索、优选、转存、入库并回写结果；「追更订阅」对标 Sonarr / Radarr：电影入库即完成，剧集按 TMDB 总集数持续补缺集。</p>
+          <div class="fmeta"><span class="mini-tag">进度隔离</span><span class="mini-tag">收藏</span><span class="mini-tag">求片</span><span class="mini-tag">自动补集</span></div>
+        </article>
+        <article class="feature reveal">
+          <div class="fic"><svg class="ic"><use href="#i-bolt"/></svg></div>
+          <h3>Webhook / Telegram / Server酱 告警</h3>
+          <p>115 登录失效、转存完成 / 失败、求片与订阅结果、账号即将到期，第一时间推送到手机或群聊；支持通用 JSON Webhook、Telegram Bot 与 Server酱，设置页一键发送测试通知，NAS 出问题不再靠猜。</p>
+          <div class="fmeta"><span class="mini-tag">Webhook</span><span class="mini-tag">Telegram</span><span class="mini-tag">Server酱</span><span class="mini-tag">测试通知</span></div>
         </article>
         <article class="feature reveal">
           <div class="fic"><svg class="ic"><use href="#i-layers"/></svg></div>
@@ -1038,7 +1064,7 @@ pre .p { color: #8fb4ff; }
       <div class="sec-head center reveal">
         <span class="eyebrow">Wiki · 使用文档</span>
         <h2>从配置到排错，一页读懂</h2>
-        <p>整理自项目 README 与 v0.4.13 实际功能，按主题分篇。支持搜索关键词，点击左侧目录自动展开对应章节。</p>
+        <p>整理自项目 README 与 v0.5.0 实际功能，按主题分篇。支持搜索关键词，点击左侧目录自动展开对应章节。</p>
       </div>
       <div class="wiki-layout">
         <aside class="wiki-side">

@@ -48,7 +48,9 @@ android {
     buildTypes {
         debug { signingConfig signingConfigs.release }
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
             signingConfig signingConfigs.release
         }
     }

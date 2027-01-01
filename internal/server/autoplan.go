@@ -203,6 +203,9 @@ func (s *Server) autoFind115(ctx context.Context, it unifiedItem) (*cuegateway.F
 	if err != nil {
 		return nil, err
 	}
+	if n := s.filterFindResultBySieve(res, it.MediaType, s.cfg().Sieve); n > 0 {
+		res.SieveFiltered = n
+	}
 	// Stash access tickets server-side so resolveResourceLink can resolve the
 	// chosen resource exactly like a manual transfer does.
 	nowMeta := time.Now()

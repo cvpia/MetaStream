@@ -10,6 +10,8 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -98,6 +100,28 @@ type Server struct {
 	// Dead resources / share codes remembered so auto-plan stops re-picking them.
 	autoBadRes   map[int]time.Time
 	autoBadShare map[string]time.Time
+
+	// streamSem bounds concurrent ffmpeg processes so a few 4K transcodes
+	// cannot saturate the NAS and starve every other API.
+	streamSem chan struct{}
+
+	// libCards caches buildLibraryCards keyed by store revision.
+	libCardsMu  sync.Mutex
+	libCardsRev uint64
+	libCardsOK  bool
+	libCardsVal []libCard
+	// Per-account card cache (progress / favorites overlaid) and write counters.
+	userCards   map[string]userCardsEntry
+	userProgRev map[string]uint64
+	// expiryNotified remembers the last day an account expiry alert was sent.
+	expiryNotified map[string]string
+
+	// image proxy cache (memory LRU + disk + singleflight).
+	imgMu     sync.Mutex
+	imgMem    map[string]*imgMemEntry
+	imgFlight map[string]*imgFlightCall
+	imgBytes  int64
+	imgDir    string
 }
 
 type probeEntry struct {
@@ -135,9 +159,16 @@ func New(st *store.Store) *Server {
 		offlineCIDs:     map[int64]string{},
 		offlineStable:   map[int64]offlineStability{},
 		subCache:        map[string]*subCacheEntry{},
+		streamSem:       make(chan struct{}, 2),
+		imgMem:          map[string]*imgMemEntry{},
+		imgFlight:       map[string]*imgFlightCall{},
+		userCards:       map[string]userCardsEntry{},
+		userProgRev:     map[string]uint64{},
+		expiryNotified:  map[string]string{},
 	}
 	s.initLogger()
 	s.ensureAdminAccount()
+	s.migrateLegacyProgress()
 	// 旧版本在没有资源满足硬性优先条件时会整部跳过（7 天冷却）；现在改为
 	// 放宽硬性条件继续转存，启动时清掉这类旧记录让影片立即重新参与扫描。
 	if n, err := st.PurgeAutoPlanSeenByReason(autoLegacyNoPrioReason); err == nil && n > 0 {
@@ -157,23 +188,72 @@ func New(st *store.Store) *Server {
 	go s.offlineReconcilerLoop()
 	go s.autoPlanLoop()
 	go s.isoCacheLoop()
+	go s.cacheJanitorLoop()
+	go s.requestLoop()
+	go s.subscriptionLoop()
 	return s
 }
 
 // Handler returns the root handler.
 func (s *Server) Handler() http.Handler {
 	return s.requestLogger(s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Allow LAN access from other origins during MVP.
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Range")
-		w.Header().Set("Access-Control-Expose-Headers", "Content-Length,Content-Range,Accept-Ranges")
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		// CORS is restricted to the same host (plus an optional MS_CORS_ORIGINS
+		// allowlist) instead of reflecting every origin for authenticated APIs.
+		if origin := r.Header.Get("Origin"); origin != "" && corsAllowedOrigin(origin, r.Host) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Range")
+			w.Header().Set("Access-Control-Expose-Headers", "Content-Length,Content-Range,Accept-Ranges")
+			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		s.mux.ServeHTTP(w, r)
 	})))
+}
+
+func corsAllowedOrigin(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	origin = strings.TrimRight(origin, "/")
+	for _, item := range strings.Split(os.Getenv("MS_CORS_ORIGINS"), ",") {
+		if item = strings.TrimRight(strings.TrimSpace(item), "/"); item != "" && strings.EqualFold(item, origin) {
+			return true
+		}
+	}
+	return false
+}
+
+// libraryCards returns the grouped library cards, rebuilding them only when
+// the store revision changed (avoiding a full Snapshot + rebuild per page).
+func (s *Server) libraryCards() []libCard {
+	rev := s.st.Revision()
+	s.libCardsMu.Lock()
+	if s.libCardsOK && s.libCardsRev == rev {
+		cards := s.libCardsVal
+		s.libCardsMu.Unlock()
+		return cards
+	}
+	s.libCardsMu.Unlock()
+	snap := s.st.Snapshot()
+	cards := buildLibraryCards(snap.Library)
+	s.libCardsMu.Lock()
+	s.libCardsVal = cards
+	s.libCardsRev = rev
+	s.libCardsOK = true
+	s.libCardsMu.Unlock()
+	return cards
 }
 
 func (s *Server) routes() {
@@ -205,6 +285,23 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/settings/pansou/test", s.handleTestPanSou)
 	s.mux.HandleFunc("POST /api/settings/play", s.handleSavePlay)
 	s.mux.HandleFunc("POST /api/settings/library", s.handleSaveLibraryConfig)
+	s.mux.HandleFunc("POST /api/settings/sieve", s.handleSaveSieve)
+	s.mux.HandleFunc("POST /api/settings/notify", s.handleSaveNotify)
+	s.mux.HandleFunc("POST /api/settings/notify/test", s.handleNotifyTest)
+
+	// Torznab indexers (Prowlarr / Jackett / standalone BT trackers).
+	s.mux.HandleFunc("GET /api/indexers", s.handleIndexersList)
+	s.mux.HandleFunc("POST /api/indexers", s.handleIndexerSave)
+	s.mux.HandleFunc("POST /api/indexers/test", s.handleIndexerTest)
+	s.mux.HandleFunc("DELETE /api/indexers/{id}", s.handleIndexerDelete)
+
+	// 求片 (requests) and 追更订阅 (Sonarr/Radarr-style subscriptions).
+	s.mux.HandleFunc("GET /api/requests", s.handleRequestsList)
+	s.mux.HandleFunc("POST /api/requests", s.handleRequestCreate)
+	s.mux.HandleFunc("DELETE /api/requests/{id}", s.handleRequestDelete)
+	s.mux.HandleFunc("GET /api/subscriptions", s.handleSubscriptionsList)
+	s.mux.HandleFunc("POST /api/subscriptions", s.handleSubscriptionCreate)
+	s.mux.HandleFunc("DELETE /api/subscriptions/{id}", s.handleSubscriptionDelete)
 	s.mux.HandleFunc("GET /api/about", s.handleAbout)
 	s.mux.HandleFunc("GET /api/transfers", s.handleTransfersList)
 	s.mux.HandleFunc("GET /api/autoplan", s.handleAutoPlanGet)
@@ -253,6 +350,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/library/delete", s.handleLibraryDeleteBatch)
 	s.mux.HandleFunc("DELETE /api/library/{id}", s.handleLibraryDelete)
 	s.mux.HandleFunc("POST /api/library/{id}/progress", s.handleProgress)
+	s.mux.HandleFunc("POST /api/library/{id}/favorite", s.handleFavorite)
+	s.mux.HandleFunc("GET /api/library/continue", s.handleContinue)
 	s.mux.HandleFunc("POST /api/library/{id}/strm", s.handleMakeSTRM)
 	s.mux.HandleFunc("POST /api/library/organize-strm", s.handleOrganizeSTRM)
 	s.mux.HandleFunc("POST /api/library/merge-versions", s.handleMergeVersions)

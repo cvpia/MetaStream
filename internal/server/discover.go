@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -788,14 +787,6 @@ func hostAllowed(host string, extraBases ...string) bool {
 	return false
 }
 
-var (
-	imgCacheMu sync.Mutex
-	imgCache   = map[string]struct {
-		ct   string
-		body []byte
-	}{}
-)
-
 func doubanImageCandidates(raw string) []string {
 	out := []string{}
 	u, err := url.Parse(raw)
@@ -861,100 +852,3 @@ func imageDirectClient() *http.Client {
 	return imageDirectHC
 }
 
-func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
-	raw := r.URL.Query().Get("u")
-	if raw == "" {
-		http.Error(w, "missing url", 400)
-		return
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		http.Error(w, "bad url", 400)
-		return
-	}
-	cfg := s.cfg()
-	if !hostAllowed(u.Hostname(), cfg.TMDB.ImageBase, cfg.TMDB.APIBase, cfg.Cue.BaseURL) {
-		http.Error(w, "host not allowed", 403)
-		return
-	}
-	imgCacheMu.Lock()
-	cached, hit := imgCache[raw]
-	imgCacheMu.Unlock()
-	if hit {
-		w.Header().Set("Content-Type", cached.ct)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		_, _ = w.Write(cached.body)
-		return
-	}
-
-	var clients []*http.Client
-	var candidates []string
-	host := strings.ToLower(u.Hostname())
-	uaDesktop := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	uaMobile := "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-	if strings.Contains(host, "douban") {
-		candidates = doubanImageCandidates(raw)
-		clients = []*http.Client{{Timeout: 12 * time.Second}}
-	} else {
-		candidates = []string{u.String()}
-		if strings.Contains(host, "tmdb.org") {
-			// Prefer the configured proxy, but image CDNs are often reachable
-			// directly: when the proxy is down, fall back instead of showing
-			// blank posters everywhere.
-			if strings.TrimSpace(cfg.TMDB.Proxy) != "" {
-				if c, err := tmdb.New(cfg.TMDB.APIBase, cfg.TMDB.ImageBase, cfg.TMDB.APIKey, cfg.TMDB.AccessToken, cfg.TMDB.Language, cfg.TMDB.Proxy); err == nil {
-					pc := *c.HTTPClient()
-					pc.Timeout = 8 * time.Second
-					clients = append(clients, &pc)
-				}
-			}
-		}
-		clients = append(clients, imageDirectClient())
-	}
-
-	var lastStatus int
-	for _, hc := range clients {
-		for i, cand := range candidates {
-			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, cand, nil)
-			if err != nil {
-				continue
-			}
-			req.Header.Set("User-Agent", uaDesktop)
-			if strings.Contains(host, "douban") {
-				ref := "https://movie.douban.com/"
-				if i >= len(candidates)-1 || strings.Contains(cand, "-sign.doubanio.com") {
-					ref = "https://m.douban.com/"
-					req.Header.Set("User-Agent", uaMobile)
-				}
-				req.Header.Set("Referer", ref)
-			}
-			resp, err := hc.Do(req)
-			if err != nil {
-				continue
-			}
-			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
-			resp.Body.Close()
-			lastStatus = resp.StatusCode
-			ct := resp.Header.Get("Content-Type")
-			if resp.StatusCode == 200 && readErr == nil && len(body) > 64 && strings.HasPrefix(ct, "image/") {
-				imgCacheMu.Lock()
-				if len(imgCache) > 300 {
-					imgCache = map[string]struct {
-						ct   string
-						body []byte
-					}{}
-				}
-				imgCache[raw] = struct {
-					ct   string
-					body []byte
-				}{ct: ct, body: body}
-				imgCacheMu.Unlock()
-				w.Header().Set("Content-Type", ct)
-				w.Header().Set("Cache-Control", "public, max-age=86400")
-				_, _ = w.Write(body)
-				return
-			}
-		}
-	}
-	http.Error(w, "upstream "+strconv.Itoa(lastStatus), 502)
-}

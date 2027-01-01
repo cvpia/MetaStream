@@ -122,34 +122,58 @@ class LocalMedia {
 
     // ---- http clients ----
 
-    private OkHttpClient tmdbHttp() throws IOException {
-        OkHttpClient.Builder b = new OkHttpClient.Builder()
-                .connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).writeTimeout(15, TimeUnit.SECONDS);
-        String p = proxyStr();
+    private volatile String clientCacheKey;
+    private volatile OkHttpClient tmdbHttpClient;
+    private volatile OkHttpClient doubanHttpClient;
+    private volatile OkHttpClient plainHttpClient;
+
+    /** Builds (and caches) the HTTP clients for the current proxy setting once. */
+    private synchronized void refreshClients(boolean strict) throws IOException {
+        String p = proxyStr().trim();
+        if (p.equals(clientCacheKey) && tmdbHttpClient != null && doubanHttpClient != null) return;
+        Proxy proxy = null;
         if (!p.isEmpty()) {
             HttpUrl pu = HttpUrl.parse(p);
-            if (pu == null || pu.host().isEmpty()) throw new IOException("TMDB 代理地址格式错误");
-            int port = pu.port() > 0 ? pu.port() : ("https".equals(pu.scheme()) ? 443 : 80);
-            b.proxy(new Proxy(Proxy.Type.HTTP, new InetSocketAddress(pu.host(), port)));
+            if (pu == null || pu.host().isEmpty()) {
+                if (strict) throw new IOException("TMDB 代理地址格式错误");
+            } else {
+                int port = pu.port() > 0 ? pu.port() : ("https".equals(pu.scheme()) ? 443 : 80);
+                proxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress(pu.host(), port));
+            }
         }
-        return b.build();
+        OkHttpClient.Builder tb = new OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).writeTimeout(15, TimeUnit.SECONDS);
+        OkHttpClient.Builder db = new OkHttpClient.Builder()
+                .connectTimeout(12, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS);
+        if (proxy != null) {
+            tb.proxy(proxy);
+            db.proxy(proxy);
+        }
+        tmdbHttpClient = tb.build();
+        doubanHttpClient = db.build();
+        clientCacheKey = p;
+    }
+
+    private OkHttpClient tmdbHttp() throws IOException {
+        refreshClients(true);
+        return tmdbHttpClient;
     }
 
     private OkHttpClient doubanHttp() {
-        OkHttpClient.Builder b = new OkHttpClient.Builder()
-                .connectTimeout(12, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS);
-        String p = proxyStr();
-        if (!p.isEmpty()) {
-            try {
-                HttpUrl pu = HttpUrl.parse(p);
-                if (pu != null && !pu.host().isEmpty()) {
-                    int port = pu.port() > 0 ? pu.port() : ("https".equals(pu.scheme()) ? 443 : 80);
-                    b.proxy(new Proxy(Proxy.Type.HTTP, new InetSocketAddress(pu.host(), port)));
-                }
-            } catch (RuntimeException ignored) {
-            }
+        try {
+            refreshClients(false);
+            if (doubanHttpClient != null) return doubanHttpClient;
+        } catch (IOException ignored) {
         }
-        return b.build();
+        return plainHttp();
+    }
+
+    private synchronized OkHttpClient plainHttp() {
+        if (plainHttpClient == null) {
+            plainHttpClient = new OkHttpClient.Builder()
+                    .connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build();
+        }
+        return plainHttpClient;
     }
 
     /** Fetches remote image bytes for /api/img in local mode (adds Douban Referer, uses TMDB proxy). */
@@ -160,7 +184,7 @@ class LocalMedia {
         try {
             cl = u.contains("doubanio.com") ? doubanHttp() : tmdbHttp();
         } catch (IOException e) {
-            cl = new OkHttpClient();
+            cl = plainHttp();
         }
         Request.Builder rb = new Request.Builder().url(u).header("User-Agent", UA_DESKTOP);
         if (u.contains("doubanio.com") || u.contains("douban.com")) rb.header("Referer", "https://movie.douban.com/");

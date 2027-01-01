@@ -13,6 +13,17 @@ final class LocalProxy {
     private let startLock = NSLock()
     private let isoLock = NSLock()
     private var activeISO: (id: String, client: ISOStreamClient)?
+    private let streamRouter = ProxyStreamRouter()
+    // One shared URLSession reuses connections across HTTP range requests
+    // instead of building a throwaway session per connection.
+    private lazy var streamSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 300
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config, delegate: self.streamRouter, delegateQueue: nil)
+    }()
 
     private init() {}
 
@@ -193,15 +204,8 @@ final class LocalProxy {
         if !rangeHeader.isEmpty { req.setValue(rangeHeader, forHTTPHeaderField: "Range") }
 
         let state = StreamState(upstreamHost: upstream.host ?? "", rangeHeader: rangeHeader)
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 300
-        config.httpCookieStorage = nil
-        config.httpCookieAcceptPolicy = .never
-        config.httpShouldSetCookies = false
-        let session = URLSession(configuration: config, delegate: state, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-
-        let task = session.dataTask(with: req)
+        let task = streamSession.dataTask(with: req)
+        streamRouter.register(task: task, state: state)
         task.resume()
 
         // Wait for response headers (or timeout/error)
@@ -372,6 +376,45 @@ private final class LineReader {
             if n <= 0 { eof = true; continue }
             buf.append(contentsOf: chunk[0..<n])
         }
+    }
+}
+
+/// Routes delegate callbacks from the single shared URLSession to the
+/// per-connection StreamState registered for each task.
+private final class ProxyStreamRouter: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
+    private let lock = NSLock()
+    private var states: [Int: StreamState] = [:]
+
+    func register(task: URLSessionTask, state: StreamState) {
+        lock.lock()
+        states[task.taskIdentifier] = state
+        lock.unlock()
+    }
+
+    private func state(for task: URLSessionTask) -> StreamState? {
+        lock.lock()
+        defer { lock.unlock() }
+        return states[task.taskIdentifier]
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        state(for: task)?.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        state(for: dataTask)?.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        state(for: dataTask)?.urlSession(session, dataTask: dataTask, didReceive: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let st = state(for: task)
+        st?.urlSession(session, task: task, didCompleteWithError: error)
+        lock.lock()
+        states.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
     }
 }
 

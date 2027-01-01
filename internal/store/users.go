@@ -207,6 +207,9 @@ func (s *Store) UpdateUser(u *User) error {
 // DeleteUser removes an account.
 func (s *Store) DeleteUser(id string) error {
 	_, err := s.db.Exec(`DELETE FROM users WHERE id = ?`, id)
+	if err == nil && id != "" {
+		_, _ = s.db.Exec(`DELETE FROM user_media WHERE user_id = ?`, id)
+	}
 	return err
 }
 

@@ -29,7 +29,7 @@ type probeRecord struct {
 }
 
 func (s *Server) probeCacheFile() string {
-	cfg := s.st.Snapshot().Config
+	cfg := s.cfg()
 	dir := strings.TrimSpace(cfg.Play.CacheDir)
 	if dir == "" {
 		dir = "./data/cache"

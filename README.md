@@ -29,10 +29,12 @@
 MetaStream 是一个自托管的 115 网盘影视中心：纯 Go 标准库风格实现、单二进制部署，`go:embed` 内嵌全部前端资源，运行期零外部依赖（SQLite 使用纯 Go 驱动）。
 
 - **找片**：TMDB / 豆瓣双源发现页与搜索，详情、演职员、相似推荐、筛选排序一应俱全
-- **找资源**：Cue 检索网关 + PanSou 盘搜并行聚合，列出 115 分享 / 磁力 / 电驴 ed2k 链接，全程防风控
+- **找资源**：Cue 检索网关 + PanSou 盘搜并行聚合，另可接入 **Prowlarr / Jackett（Torznab）BT 索引器**，列出 115 分享 / 磁力 / 电驴链接，全程防风控
 - **存与播**：115 分享转存、磁力 / ed2k 云下载，按 MoviePilot 规则建目录并生成 STRM；播放走 302 原画直连，失败可手动切服务器转封装 / 硬解转码
+- **内容筛选**：四层拦截广告片 / 预告片 / 几 MB 的短视频——候选级过滤、转存前文件级过滤、整包拒绝、入库后定时巡检，广告不进网盘不进库
+- **多用户**：播放进度、收藏、继续观看按账号隔离；成员可提交**求片**（自动检索转存）与**追更订阅**（Sonarr / Radarr 式自动补集）
 - **全平台**：Web（桌面 / 手机 / TV 自适应）、Android 手机、Android TV、iOS 原生客户端；Android 端还支持**不依赖服务端的本地独立模式**
-- **自动化**：发现页规则自动计划转存，跳过缓存 + 退避重试，全程节流保护账号
+- **自动化与告警**：发现页规则自动计划转存，跳过缓存 + 退避重试；115 失效、转存结果、求片完成、账号到期可推送 Webhook / Telegram / Server酱
 
 ## 系统架构
 
@@ -55,9 +57,11 @@ flowchart LR
     subgraph Up["外部服务"]
         CUE["Cue 检索网关"]
         PS["PanSou 盘搜"]
+        TZ["Prowlarr / Jackett (Torznab)"]
         P115["115 网盘"]
         META["TMDB / 豆瓣"]
         OS["OpenSubtitles"]
+        NTF["Webhook / TG / Server酱"]
     end
 
     W --> API
@@ -71,10 +75,12 @@ flowchart LR
     API --> DB
     ENG --> CUE
     ENG --> PS
+    ENG --> TZ
     ENG --> P115
     ENG --> META
     PLAY --> P115
     API --> OS
+    API -. "事件通知" .-> NTF
 ```
 
 ## 功能特性
@@ -110,10 +116,18 @@ flowchart LR
 
 **影视库与自动化**
 
-- 影视库分段 / 搜索 / 分类 / 筛选 / 排序 / 分页，多选批量删除（可选同步删网盘）
+- 影视库分段 / 搜索 / 分类 / 筛选 / 排序 / 分页，多选批量删除（可选同步删网盘）；卡片一键收藏、「仅收藏」筛选
 - 海报墙与元数据自动补全（TMDB / 豆瓣），本地模式转存时直接落库
 - 自动计划转存：规则管理、试运行、跳过缓存（7 天 / 1h→6h→24h→72h 退避）、立即执行与停止、进度历史
 - 「优先转存设置」按分辨率 / 格式 / 原盘 / 音轨 / 链接类型选源
+
+**v0.5.0 新增：多用户 · 内容筛选 · BT · 求片订阅 · 告警**
+
+- **多用户隔离**：播放进度、时长、最近播放按账号独立存储，互不覆盖；收藏 / 继续观看每账号一份；旧共享进度自动迁移给管理员
+- **内容筛选（四层）**：① 候选级——标题关键词（预告 / 花絮 / 广告 / 抖音 / sample / trailer…）与体积阈值直接过滤候选；② 文件级——转存前后逐文件按名称+体积再筛，被拦文件移入 115 回收站；③ 整包兜底——全是广告直接拒绝转存且不再重试；④ 定时巡检——探测时长过短的短视频自动移出影视库。默认电影 < 300MB、单集 < 60MB、时长 ≤ 60s，阈值可调，支持「仅标记」观察模式与自定义关键词
+- **BT 索引器**：兼容 Prowlarr（`/1/api`）与 Jackett（`/api/v2.0/indexers/all/results/torznab/api`）的 Torznab 协议，与 Cue / PanSou 并行检索、按做种数排序，磁力走 115 云下载；只做检索聚合，不内置任何站点
+- **求片**：成员提交片名 → 服务端自动「检索 → 优选 → 转存 → 入库」并回写状态；**追更订阅**：电影入库即完成，剧集按 TMDB 总集数持续补缺集（6 小时节流）
+- **通知推送**：115 登录失效、转存完成 / 失败、求片与订阅结果、账号即将到期，支持通用 JSON Webhook / Telegram Bot / Server酱，设置页可发测试通知
 
 </td></tr>
 </table>
@@ -123,7 +137,7 @@ flowchart LR
 | 模块 | 能力 |
 | --- | --- |
 | 三级角色 | 管理员 / 成员 / 访客；成员可逐账号开关「允许添加资源」`canAdd` 与「允许 NAS 纯转发」`allowRelay` |
-| 访问安全 | 首次启动创建管理员；PBKDF2-HMAC-SHA256（12 万次迭代）存密码；会话 Cookie 30 天；改密 / 停用自动递增 `tokenVersion` 吊销旧会话；连续 5 次失败锁定 30 秒 |
+| 访问安全 | 首次启动创建管理员；PBKDF2-HMAC-SHA256（12 万次迭代）存密码；会话 Cookie 30 天；改密 / 停用 / 登出自动递增 `tokenVersion` 吊销旧会话；连续 5 次失败锁定 30 秒（仅信任可信代理的 XFF，可用 `MS_TRUSTED_PROXIES` 配置）；CORS 默认同源（`MS_CORS_ORIGINS` 白名单），附 `nosniff` / `X-Frame-Options` / `Referrer-Policy` 安全头；ffmpeg 转码全局 2 路并发上限，超限返回 429 |
 | 日志中心 | 结构化 JSON 日志（级别 / 模块 / 请求 ID / 耗时 / IP），敏感字段脱敏，Console + Ring Buffer + JSONL 轮转 gzip + SQLite 索引，支持筛选、导出、轮转、清空、配置 |
 | 外观皮肤 | 深色 / 浅色 / 跟随系统，自定义强调色与页面背景色；上传背景图自动切换液态玻璃主题，桌面 / 手机 / TV 全站同步 |
 | 播放安全 | 302 与 NAS 纯转发（relay）可逐账号控制；外部 STRM `?key=` 免登录通道仅管理员可见 |
@@ -202,8 +216,8 @@ docker run -d --name metastream --restart unless-stopped \
 
 ```bash
 # Linux / macOS 示例
-chmod +x MetaStream-Server-0.4.13-linux-amd64
-./MetaStream-Server-0.4.13-linux-amd64 -addr :8080 -data ./data
+chmod +x MetaStream-Server-0.5.0-linux-amd64
+./MetaStream-Server-0.5.0-linux-amd64 -addr :8080 -data ./data
 ```
 
 ### 方式四：从源码构建
@@ -223,14 +237,14 @@ go build -o meta .
 
 | 客户端 | ABI / 平台 | 文件示例 |
 | --- | --- | --- |
-| Android 手机 | `arm64-v8a`（推荐） | `MetaStream-Mobile-0.4.13-arm64-v8a.apk` |
-| Android 手机 | `armeabi-v7a` / `x86` / `x86_64` / `universal` | `MetaStream-Mobile-0.4.13-*.apk` |
-| Android TV | `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` / `universal` | `MetaStream-TV-0.4.13-*.apk` |
-| iOS | arm64（未签名 IPA） | `MetaStream-iOS-0.4.13-universal-unsigned.ipa` |
-| 服务端 | 6 平台单二进制 | `MetaStream-Server-0.4.13-*.{bin,exe}` |
+| Android 手机 | `arm64-v8a`（推荐） | `MetaStream-Mobile-0.5.0-arm64-v8a.apk` |
+| Android 手机 | `armeabi-v7a` / `x86` / `x86_64` / `universal` | `MetaStream-Mobile-0.5.0-*.apk` |
+| Android TV | `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` / `universal` | `MetaStream-TV-0.5.0-*.apk` |
+| iOS | arm64（未签名 IPA） | `MetaStream-iOS-0.5.0-universal-unsigned.ipa` |
+| 服务端 | 6 平台单二进制 | `MetaStream-Server-0.5.0-*.{bin,exe}` |
 | 校验 | SHA-256 | `SHA256SUMS.txt`、`SHA256SUMS-ios.txt`、`*.sha256` |
 
-Android 安装：`adb install -r MetaStream-Mobile-0.4.13-arm64-v8a.apk`，首次启动在登录页填写服务器地址，或选择「本地独立模式」直接扫码登录 115 使用。
+Android 安装：`adb install -r MetaStream-Mobile-0.5.0-arm64-v8a.apk`，首次启动在登录页填写服务器地址，或选择「本地独立模式」直接扫码登录 115 使用。
 
 ## 首次配置
 
@@ -244,6 +258,9 @@ Android 安装：`adb install -r MetaStream-Mobile-0.4.13-arm64-v8a.apk`，首�
 | TMDB 与代理 | TMDB API Key / Access Token、专属代理、语言、API 与图片地址，带连通性 Ping 测试 |
 | 播放与硬件加速 | 编码器（自动 / NVENC / QSV / AMF / 软件）、画质、缓存、字幕 Key、外部访问地址、一键硬件检测 |
 | 目录分类 | 115 挂载目录名（默认 `MetaStream`）、`MoviePilot 分类` / `平铺` 模式、一键整理存量 STRM |
+| BT 索引器 | 添加 / 测试 / 删除 Torznab 索引器（Prowlarr / Jackett / 独立实例），Key 保存后不回显 |
+| 内容筛选 | 启用开关、拦截 / 仅标记模式、电影与单集最小体积、广告时长阈值、自定义关键词 |
+| 通知推送 | Webhook / Telegram / Server酱 配置、启用开关、发送测试通知 |
 | 自动计划转存 | 周期、间隔、每轮上限、优先转存设置、规则增删改、立即执行 / 停止、历史与跳过缓存 |
 | 账号管理 | 新建 / 编辑账号与角色、逐账号 `canAdd` / `allowRelay` 开关、重置密码、禁用、删除 |
 | 访问安全 | 修改密码、个人默认播放方式（302 直连 / NAS 纯转发） |
@@ -255,7 +272,7 @@ Android 安装：`adb install -r MetaStream-Mobile-0.4.13-arm64-v8a.apk`，首�
 
 1. **发现 / 搜索**：在发现页按 TMDB 或豆瓣筛选，或直接搜索片名
 2. **查找资源**：详情页「查找 115 资源」→ 同时检索 Cue 网关与 PanSou，列出 115 / 磁力 / 电驴并按优先级排序
-3. **转存 / 云下载**：115 分享一键转存；磁力 / ed2k 推送 115 云下载 → 自动分类建目录 → 生成 STRM → 入库
+3. **转存 / 云下载**：115 分享一键转存；磁力 / ed2k 推送 115 云下载 → 内容筛选剔除广告 / 样片 → 自动分类建目录 → 生成 STRM → 入库
 4. **播放**：302 原画直连（非浏览器兼容音轨自动 remux）；需要转码时按硬件能力 NVENC / QSV / AMF → H.264 兜底；HDR 偏色可开 `libplacebo` 正色
 
 ## 自动构建与发布
@@ -267,6 +284,7 @@ Android 安装：`adb install -r MetaStream-Mobile-0.4.13-arm64-v8a.apk`，首�
 | Android | 运行 `core / mobile / tv` 单元测试；以 `-PallAbis=true` 构建手机端与 TV 端全部 ABI APK |
 | Server Test | `go vet ./...` 与全量 `go test ./...` |
 | Server Build | 交叉编译 6 个平台：`linux amd64 / arm64 / armv7`、`windows amd64`、`darwin amd64 / arm64` |
+| Docker | buildx 多架构构建并推送 `xxoo520zls/metastream:<版本>` / `:latest` / `:main`（amd64 + arm64） |
 | iOS | 复用 `ios-ipa.yml` 在 macOS runner 构建 ARM64 未签名 IPA |
 | Release | 仅 `v*` 标签触发：汇总 Android / Server / iOS 全部产物发布 GitHub Release |
 
@@ -277,8 +295,9 @@ Android 安装：`adb install -r MetaStream-Mobile-0.4.13-arm64-v8a.apk`，首�
 ```
 main.go                 入口（flag: -addr, -data）；内嵌前端与资源
 internal/store          SQLite 持久化：配置、影视库、播放进度、转存记录、日志（自动迁移旧 config.json）
-internal/server         HTTP 路由：认证/账号、设置、发现、资源检索与懒解析转存、云下载、字幕、播放/转码/ISO、多版本、自动计划、日志
+internal/server         HTTP 路由：认证/账号、设置、发现、资源检索与懒解析转存、云下载、字幕、播放/转码/ISO、多版本、自动计划、内容筛选(sieve)、求片/订阅、通知、日志
 internal/cuegateway     Cue 检索网关客户端（内置主备网关、资源优先级）
+internal/torznab        Torznab 客户端（兼容 Prowlarr / Jackett BT 索引器）
 internal/pansou         PanSou 盘搜客户端（115 分享 / 转存 / 集数匹配）
 internal/pan115         115 API：扫码登录、账号、目录、分享转存、云下载、直链下载
 internal/tmdb           TMDB 客户端（支持专属代理）

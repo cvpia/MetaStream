@@ -65,12 +65,28 @@ public final class Ui {
     }
 
     private static final android.util.LruCache<String, android.graphics.Bitmap> LOCAL_IMG_CACHE =
-            new android.util.LruCache<String, android.graphics.Bitmap>(12 * 1024 * 1024) {
+            new android.util.LruCache<String, android.graphics.Bitmap>(
+                    (int) Math.max(16L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8)) {
                 @Override
                 protected int sizeOf(String key, android.graphics.Bitmap value) {
                     return value == null ? 0 : value.getByteCount();
                 }
             };
+
+    // Tracks the URL each ImageView most recently requested so a slow, stale
+    // download cannot overwrite the reused view with the wrong poster.
+    private static final java.util.WeakHashMap<ImageView, String> PENDING_IMG = new java.util.WeakHashMap<>();
+
+    private static void markPending(ImageView iv, String key) {
+        synchronized (PENDING_IMG) { PENDING_IMG.put(iv, key); }
+    }
+
+    private static boolean isPending(ImageView iv, String key) {
+        synchronized (PENDING_IMG) {
+            String cur = PENDING_IMG.get(iv);
+            return cur == null || cur.equals(key);
+        }
+    }
 
     public static void loadImage(ImageView iv, String pathOrUrl) {
         loadImage(iv, pathOrUrl, 0, null);
@@ -121,6 +137,7 @@ public final class Ui {
                 final String u = queryParam(pathOrUrl, "u");
                 if (eng != null && !u.isEmpty()) {
                     final ImageView view = iv;
+                    markPending(view, u);
                     final android.graphics.Bitmap hit = LOCAL_IMG_CACHE.get(u);
                     if (hit != null && !hit.isRecycled()) {
                         view.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -129,20 +146,23 @@ public final class Ui {
                     }
                     final String fbU = fallbackUrl != null && fallbackUrl.startsWith("/api/img")
                             ? queryParam(fallbackUrl, "u") : "";
+                    final int reqW = Math.max(160, view.getWidth() > 0 ? view.getWidth() : 360);
+                    final int reqH = Math.max(220, view.getHeight() > 0 ? view.getHeight() : 540);
                     c.io(() -> {
-                        android.graphics.Bitmap bmp = fetchLocalBitmap(eng, u);
+                        android.graphics.Bitmap bmp = fetchLocalBitmap(eng, u, reqW, reqH);
                         if (bmp != null) {
                             LOCAL_IMG_CACHE.put(u, bmp);
                         } else {
                             try { eng.addLog("WARN", "image", "海报加载失败：" + u); } catch (RuntimeException ignored) {}
                             if (!fbU.isEmpty() && !fbU.equals(u)) {
-                                bmp = fetchLocalBitmap(eng, fbU);
+                                bmp = fetchLocalBitmap(eng, fbU, reqW, reqH);
                                 if (bmp != null) LOCAL_IMG_CACHE.put(fbU, bmp);
                             }
                         }
                         if (bmp == null) return;
                         final android.graphics.Bitmap out = bmp;
                         c.main(() -> {
+                            if (!isPending(view, u)) return;
                             try {
                                 view.setScaleType(ImageView.ScaleType.CENTER_CROP);
                                 view.setImageBitmap(out);
@@ -184,14 +204,27 @@ public final class Ui {
         }
     }
 
-    private static android.graphics.Bitmap fetchLocalBitmap(LocalEngine eng, String url) {
+    private static android.graphics.Bitmap fetchLocalBitmap(LocalEngine eng, String url, int reqW, int reqH) {
         try {
             byte[] data = eng.imageBytes(url);
             if (data == null || data.length == 0) return null;
-            return android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
-        } catch (RuntimeException e) {
+            android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+            opts.inSampleSize = imageSampleSize(bounds.outWidth, bounds.outHeight, reqW, reqH);
+            opts.inPreferredConfig = android.graphics.Bitmap.Config.RGB_565;
+            return android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, opts);
+        } catch (RuntimeException | OutOfMemoryError e) {
             return null;
         }
+    }
+
+    private static int imageSampleSize(int w, int h, int reqW, int reqH) {
+        if (w <= 0 || h <= 0 || reqW <= 0 || reqH <= 0) return 1;
+        int sample = 1;
+        while (w / (sample * 2) >= reqW && h / (sample * 2) >= reqH) sample *= 2;
+        return sample;
     }
 
     private static String queryParam(String path, String key) {

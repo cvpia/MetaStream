@@ -109,6 +109,11 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
+	// L1 of the content sieve: hide ad / trailer / tiny candidates before the
+	// resource list is shown, so they are never transferred by accident.
+	if n := s.filterFindResultBySieve(res, in.MediaType, s.cfg().Sieve); n > 0 {
+		res.SieveFiltered = n
+	}
 	nowMeta := time.Now()
 	pref := s.cfg().AutoPlan.Priority
 	for i := range res.Candidates {
@@ -203,6 +208,10 @@ func (s *Server) findBoth(ctx context.Context, title, altTitle string, year, tmd
 		s.log().Warn("pansou", "PanSou 搜索失败，仅使用 Cue 结果", map[string]any{"error": psOut.err.Error()})
 	} else if len(psOut.items) > 0 {
 		mergePanSouItems(res, psOut.items, title, altTitle, year, tmdbID, mediaType)
+	}
+	// BT indexers (Prowlarr / Jackett / Torznab) add magnet candidates.
+	if bt := s.searchIndexers(ctx, title, altTitle, mediaType); len(bt) > 0 {
+		mergeTorznabResources(res, bt, title, altTitle, year, tmdbID, mediaType)
 	}
 	renumberResources(res)
 	return res, psOut.items, nil
@@ -587,14 +596,35 @@ func (s *Server) transferCore(baseCtx context.Context, r *http.Request, in trans
 		return nil, fmt.Errorf("读取分享失败（链接失效或访问码错误）：%w", err)
 	}
 	fileIDs := []string{}
+	var sieveDropped []sieveDrop
 	for _, it := range snap.Items {
 		id := it.FID
 		if id == "" || id == "0" {
 			id = it.CID
 		}
-		if id != "" && id != "0" {
-			fileIDs = append(fileIDs, id)
+		if id == "" || id == "0" {
+			continue
 		}
+		// L2 (pre-transfer): a root-level video file that is obviously an ad /
+		// sample is skipped before ShareReceive, so it never enters the pan.
+		if !it.IsDir && it.IsVideo {
+			if reason := sieveBlockReason(it.Name, "", int64(it.Size), in.MediaType, cfg.Sieve); reason != "" {
+				sieveDropped = append(sieveDropped, sieveDrop{
+					FileEntry: pan115.FileEntry{FID: it.FID, CID: it.CID, Name: it.Name, Size: int64(it.Size)},
+					Reason:    reason,
+				})
+				continue
+			}
+		}
+		fileIDs = append(fileIDs, id)
+	}
+	if len(sieveDropped) > 0 {
+		s.log().Info("sieve", "内容筛选已跳过分享中的广告/小体积视频", map[string]any{
+			"share": snap.ShareTitle, "dropped": len(sieveDropped), "example": sieveDropped[0].Name, "reason": sieveDropped[0].Reason,
+		})
+	}
+	if len(fileIDs) == 0 && len(sieveDropped) > 0 {
+		return nil, &sieveBlockedError{Total: len(sieveDropped), Reason: summarizeSieveDrops(sieveDropped)}
 	}
 	if len(fileIDs) == 0 {
 		return nil, errors.New("分享内容为空或无权转存")
@@ -616,6 +646,7 @@ func (s *Server) transferCore(baseCtx context.Context, r *http.Request, in trans
 		rec.Status, rec.Message = "failed", err.Error()
 		_ = s.st.RecordTransfer(rec)
 		s.log().Error("transfer", "115 转存失败", err, map[string]any{"title": tf.Title, "shareCode": shareCode})
+		s.notify("transfer.failed", "转存失败：《"+tf.Title+"》", pan115.FriendlyShareErr(err).Error())
 		return nil, fmt.Errorf("115 转存失败：%w", pan115.FriendlyShareErr(err))
 	}
 
@@ -624,10 +655,12 @@ func (s *Server) transferCore(baseCtx context.Context, r *http.Request, in trans
 		rec.Status, rec.Message = "failed", err.Error()
 		_ = s.st.RecordTransfer(rec)
 		s.log().Error("transfer", "转存后入库失败", err, map[string]any{"title": tf.Title, "panPath": tf.PanPath})
+		s.notify("transfer.failed", "转存后入库失败：《"+tf.Title+"》", err.Error())
 		return nil, err
 	}
 	rec.Status, rec.ItemCount = "completed", len(items)
 	_ = s.st.RecordTransfer(rec)
+	s.notify("transfer.completed", "转存完成：《"+tf.Title+"》", fmt.Sprintf("已入库 %d 个文件 · 分类：%s · 目录：%s", len(items), tf.Category, tf.PanPath))
 	s.log().Info("transfer", "115 分享转存完成", map[string]any{
 		"title": tf.Title, "category": tf.Category, "panPath": tf.PanPath,
 		"items": len(items), "resourceId": in.ResourceID,
@@ -682,6 +715,20 @@ func (s *Server) importTargetFolder(ctx context.Context, client *pan115.Client, 
 	if mediaType != "tv" {
 		mediaType = "movie"
 	}
+	// L2 / L3 of the content sieve: reject ad / tiny videos from the listing
+	// and remove anything already received into the 115 folder.
+	kept, sieveDropped := sieveEntries(videos, mediaType, cfg.Sieve)
+	if len(sieveDropped) > 0 {
+		s.deleteSieveDropped(ctx, client, targetCID, sieveDropped)
+		s.log().Info("sieve", "内容筛选已剔除广告/小体积视频", map[string]any{
+			"title": title, "kept": len(kept), "dropped": len(sieveDropped),
+			"example": sieveDropped[0].Name, "reason": sieveDropped[0].Reason,
+		})
+	}
+	if len(kept) == 0 {
+		return nil, &sieveBlockedError{Total: len(sieveDropped), Reason: summarizeSieveDrops(sieveDropped)}
+	}
+	videos = kept
 	now := time.Now()
 	items := make([]store.LibItem, 0, len(videos))
 	for _, v := range videos {
@@ -954,6 +1001,7 @@ type libCard struct {
 	VersionCount int          `json:"versionCount,omitempty"`
 	VersionIDs   []string     `json:"versionIds,omitempty"`
 	Versions     []libVersion `json:"versions,omitempty"`
+	Favorite     bool         `json:"favorite,omitempty"`
 	fileNames    []string
 }
 
@@ -1154,7 +1202,6 @@ func buildLibraryCards(lib []store.LibItem) []libCard {
 }
 
 func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
-	snap := s.st.Snapshot()
 	q := r.URL.Query()
 	typ := q.Get("type")
 	search := strings.ToLower(strings.TrimSpace(q.Get("q")))
@@ -1166,7 +1213,7 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 	if pageSize < 1 || pageSize > 200 {
 		pageSize = 24
 	}
-	cards := buildLibraryCards(snap.Library)
+	cards := s.libraryCardsFor(s.userKey(r))
 	counts := map[string]int{"all": len(cards), "movie": 0, "tv": 0}
 	typed := make([]libCard, 0, len(cards))
 	metaPending := false
@@ -1223,7 +1270,7 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"items": items, "total": total, "page": page, "pageSize": pageSize,
-		"totalPages": totalPages, "counts": counts, "strmDir": snap.Config.Play.STRMDir,
+		"totalPages": totalPages, "counts": counts, "strmDir": s.cfg().Play.STRMDir,
 		"metaPending": metaPending,
 	})
 }
@@ -1363,19 +1410,19 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	err := s.st.UpdateItem(id, func(it *store.LibItem) {
-		it.LastPlayed = time.Now()
-		if in.Duration > 0 {
-			it.Duration = in.Duration
-		}
-		if in.Pos >= 0 {
-			it.PlayPos = in.Pos
-		}
-	})
+	userID := s.userKey(r)
+	now := time.Now()
+	pos := in.Pos
+	if pos < 0 {
+		pos = 0
+	}
+	// Per-account progress: one user's resume point never moves another's.
+	err := s.st.SetUserProgress(userID, id, pos, in.Duration, now)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.bumpUserProgress(userID)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

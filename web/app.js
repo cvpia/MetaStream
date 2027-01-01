@@ -100,7 +100,7 @@
     o.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
     if (o.body && typeof o.body !== 'string') o.body = JSON.stringify(o.body);
     let res;
-    try { res = await fetch(url, o); } catch (e) { throw new Error('无法连接服务：' + e.message); }
+    try { res = await fetch(url, o); } catch (e) { if (e && e.name === 'AbortError') throw e; throw new Error('无法连接服务：' + e.message); }
     let data = {};
     try { data = await res.json(); } catch (e) {}
     if (res.status === 401 && data && data.authRequired) {
@@ -1230,9 +1230,11 @@
       return;
     }
     view.innerHTML = `<div class="fade-in"><div class="results-head"><h2>搜索 “${esc(q)}”</h2><span class="spacer"></span></div>${skeletonCards(8)}</div>`;
+    const sctl = new AbortController();
+    onLeave(() => sctl.abort());
     let res;
-    try { res = await api('/api/search?q=' + encodeURIComponent(q)); }
-    catch (e) { view.innerHTML = emptyState(ICON.alert, '搜索失败', e.message); return; }
+    try { res = await api('/api/search?q=' + encodeURIComponent(q), { signal: sctl.signal }); }
+    catch (e) { if (e && e.name === 'AbortError') return; view.innerHTML = emptyState(ICON.alert, '搜索失败', e.message); return; }
     const tm = res.tmdb || {}, db = res.douban || {};
     const sec = (title, badgeCls, badgeText, data, err, hint) => {
       const items = data.items || [];
@@ -1410,17 +1412,25 @@
     onLeave(cancelFrameUpdates);
     document.addEventListener('visibilitychange', onPlayerVisibility);
     onLeave(() => document.removeEventListener('visibilitychange', onPlayerVisibility));
+    let lastSavedPos = -1;
     const saveProgress = (beacon) => {
       if (!video || !info) return;
       const pos = Math.floor(displayTime());
       const dur = Math.floor(knownDuration());
       if (pos < 1 && !info.position) return;
+      // Periodic saves only fire when progress actually moved; pause / page
+      // hide force a beacon so the last position is never lost.
+      if (!beacon && Math.abs(pos - lastSavedPos) < 2) return;
+      lastSavedPos = pos;
       const payload = JSON.stringify({ pos, duration: dur });
       if (beacon && navigator.sendBeacon) {
         try { navigator.sendBeacon(`/api/library/${encodeURIComponent(id)}/progress`, new Blob([payload], { type: 'application/json' })); return; } catch (e) {}
       }
       fetch(`/api/library/${encodeURIComponent(id)}/progress`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true }).catch(() => {});
     };
+    const onPlayerHidden = () => { if (document.hidden) { try { saveProgress(true); } catch (e) {} } };
+    document.addEventListener('visibilitychange', onPlayerHidden);
+    onLeave(() => document.removeEventListener('visibilitychange', onPlayerHidden));
     onLeave(() => {
       clearTimers();
       if (info && info.iso && info.isoDirect !== true) cancelIsoCache();
@@ -2370,8 +2380,89 @@
   /* ============================================================
      Library
      ============================================================ */
+  function openDialog(html) {
+    const wrap = document.createElement('div');
+    wrap.className = 'ms-modal';
+    wrap.innerHTML = `<div class="ms-modal-card"><button class="ms-modal-x" data-close title="关闭">×</button>${html}</div>`;
+    const close = () => { try { wrap.remove(); } catch (e) {} };
+    wrap.addEventListener('click', (e) => { if (e.target === wrap || e.target.closest('[data-close]')) close(); });
+    document.body.appendChild(wrap);
+    return { el: wrap, close };
+  }
+
+  // 求片 / 追更订阅 dialog shared by the library page.
+  async function openRequestDialog() {
+    const dlg = openDialog(`<h3 class="ms-modal-title">求片 / 追更订阅</h3>
+      <div class="field"><label>片名</label><input class="input" id="reqTitle" placeholder="输入电影或剧集名称" autocomplete="off"></div>
+      <div class="form-grid">
+        <div class="field"><label>类型</label><select class="select" id="reqType"><option value="movie">电影</option><option value="tv">电视剧</option></select></div>
+        <div class="field"><label>年份（可选）</label><input class="input" id="reqYear" type="number" min="1900" max="2100" placeholder="2026"></div>
+      </div>
+      <div class="form-actions">
+        <button class="btn primary" id="reqSubmit">${ICON.search} 提交求片</button>
+        <button class="btn" id="reqSub">${ICON.download} 追更订阅</button>
+        <span id="reqMsg" class="hint" style="flex-basis:100%"></span>
+      </div>
+      <hr class="hr">
+      <div class="fb-title" style="font-size:11.5px;letter-spacing:1px;color:var(--muted);margin-bottom:8px">我的求片与订阅</div>
+      <div id="reqList" class="hint" style="max-height:260px;overflow:auto">加载中…</div>`);
+    const q = (sel) => dlg.el.querySelector(sel);
+    const say = (t) => { const el = q('#reqMsg'); if (el) el.textContent = t || ''; };
+    const formBody = () => ({
+      title: q('#reqTitle').value.trim(),
+      mediaType: q('#reqType').value,
+      year: Number(q('#reqYear').value) || 0,
+    });
+    const badgeOf = (st) => st === 'done' ? '<span class="badge ok">完成</span>' : st === 'failed' ? '<span class="badge err">失败</span>' : st === 'active' ? '<span class="badge accent">追更中</span>' : st === 'running' ? '<span class="badge accent">处理中</span>' : '<span class="badge">排队中</span>';
+    const loadList = async () => {
+      const box = q('#reqList');
+      try {
+        const [rq, sb] = await Promise.all([api('/api/requests').catch(() => ({ requests: [] })), api('/api/subscriptions').catch(() => ({ subscriptions: [] }))]);
+        const rows = [];
+        (rq.requests || []).slice(0, 20).forEach((r) => rows.push(`<div class="kv-line" style="gap:8px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--border)">
+          <span class="badge">求片</span>${badgeOf(r.status)}<b>${esc(r.title)}</b><span class="hint">${r.mediaType === 'tv' ? '剧集' : '电影'}</span>
+          <span class="hint" style="flex:1">${esc(r.message || '')}</span>
+          <button class="btn sm" data-req-del="${r.id}" title="删除记录">×</button></div>`));
+        (sb.subscriptions || []).slice(0, 20).forEach((x) => rows.push(`<div class="kv-line" style="gap:8px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--border)">
+          <span class="badge accent">订阅</span>${badgeOf(x.status)}<b>${esc(x.title)}</b><span class="hint">${x.mediaType === 'tv' ? '剧集' : '电影'}</span>
+          <span class="hint" style="flex:1">${esc(x.message || '')}</span>
+          <button class="btn sm" data-sub-del="${x.id}" title="取消订阅">×</button></div>`));
+        box.innerHTML = rows.length ? rows.join('') : '还没有求片或订阅。输入片名后点「提交求片」由服务端自动检索转存，或点「追更订阅」持续关注后续更新。';
+      } catch (e) { box.innerHTML = esc(e.message); }
+    };
+    const submit = async (kind) => {
+      const body = formBody();
+      if (!body.title) { say('请先输入片名'); q('#reqTitle').focus(); return; }
+      try {
+        if (kind === 'sub') {
+          await api('/api/subscriptions', { method: 'POST', body });
+          toast(`已创建订阅：《${body.title}》，每 6 小时检查一次，有更新自动入库`, 'ok', 3600);
+        } else {
+          await api('/api/requests', { method: 'POST', body });
+          toast(`已提交求片：《${body.title}》，服务端正在检索`, 'ok', 3200);
+        }
+        q('#reqTitle').value = '';
+        say('');
+        await loadList();
+      } catch (e) { say(e.message); }
+    };
+    q('#reqSubmit').addEventListener('click', () => submit('req'));
+    q('#reqSub').addEventListener('click', () => submit('sub'));
+    q('#reqList').addEventListener('click', async (e) => {
+      const rq = e.target.closest('[data-req-del]');
+      const sb = e.target.closest('[data-sub-del]');
+      try {
+        if (rq) await api('/api/requests/' + encodeURIComponent(rq.getAttribute('data-req-del')), { method: 'DELETE' });
+        else if (sb) await api('/api/subscriptions/' + encodeURIComponent(sb.getAttribute('data-sub-del')), { method: 'DELETE' });
+        else return;
+        await loadList();
+      } catch (err) { toast(err.message, 'err'); }
+    });
+    await loadList();
+  }
+
   const DEFAULT_LIB = () => ({
-    type: 'all', cat: '', year: '', genre: '', region: '', rating: '', sort: 'added', q: '', page: 1, pageSize: 24,
+    type: 'all', cat: '', year: '', genre: '', region: '', rating: '', fav: '', sort: 'added', q: '', page: 1, pageSize: 24,
     total: 0, totalPages: 1, counts: { all: 0, movie: 0, tv: 0 },
     items: [], selected: new Set(), deletePan: true, strmDir: '', loading: false,
   });
@@ -2430,6 +2521,7 @@
         <span class="kv-line" style="margin:0">STRM 目录 <code id="libStrmDir"></code></span>
         <span style="flex:1"></span>
         ${isAdmin() ? `<button class="btn sm" id="libMergeVersions" title="合并存量电影多版本的元数据（播放页可选择版本）">合并多版本</button>` : ''}
+        <button class="btn sm" id="libRequestBtn" title="提交求片，或为电影 / 剧集创建追更订阅">${ICON.search} 求片 / 订阅</button>
         <button class="btn sm" id="libRefresh">${ICON.refresh} 刷新</button>
       </div>
       <div class="lib-layout">
@@ -2466,6 +2558,7 @@
           ${selHTML('libGenre', '类型', LIB_GENRES, L.genre)}
           ${selHTML('libRegion', '地区', LIB_REGIONS, L.region)}
           ${selHTML('libRating', '评分', LIB_RATINGS, L.rating)}
+          ${selHTML('libFav', '收藏', [['', '全部'], ['1', '仅收藏']], L.fav)}
           ${selHTML('libSort', '排序', LIB_SORTS, L.sort)}
           <button class="link-btn" id="libResetFilter">重置筛选</button>
         </div>`;
@@ -2523,6 +2616,7 @@
                 ${isSeries ? `<span class="lib-tag accent">共 ${it.episodeCount} 集</span>` : ep ? `<span class="lib-tag accent">${ep}</span>` : ''}
                 ${it.versionCount > 1 ? `<span class="lib-tag accent">${it.versionCount} 个版本</span>` : ''}
                 ${it.strmPath ? '<span class="lib-tag ok">STRM</span>' : '<span class="lib-tag warn">未生成</span>'}
+                <button class="lib-fav ${it.favorite ? 'on' : ''}" data-fav="${esc(it.id)}" title="${it.favorite ? '取消收藏' : '收藏'}">${it.favorite ? '★' : '☆'}</button>
               </div>
               ${isAdmin() ? `<label class="lib-select" data-select="${esc(it.id)}" title="选择此${isSeries ? '剧集' : '文件'}"><input type="checkbox" ${L.selected.has(it.id) ? 'checked' : ''}></label>` : ''}
               ${canPlay() ? `<div class="lib-play-orb">${ICON.play}</div>` : ''}
@@ -2551,14 +2645,20 @@
       paintSelection();
     }
 
+    let libSeq = 0;
+    let libCtl = null;
     async function load() {
       clearTimeout(metaTimer);
+      const seq = ++libSeq;
+      if (libCtl) { try { libCtl.abort(); } catch (e) {} }
+      libCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       L.loading = true;
       $('#libGridHost').innerHTML = `<div class="lib-grid">${Array.from({ length: Math.min(8, L.pageSize) }).map(() => `<div class="sk-card"><div class="skeleton sk-poster"></div><div class="skeleton sk-line"></div><div class="skeleton sk-line short"></div></div>`).join('')}</div>`;
       const qs = new URLSearchParams({ type: L.type, sort: L.sort, q: L.q, page: String(L.page), pageSize: String(L.pageSize) });
-      ['cat', 'year', 'genre', 'region', 'rating'].forEach((k) => { if (L[k]) qs.set(k, L[k]); });
+      ['cat', 'year', 'genre', 'region', 'rating', 'fav'].forEach((k) => { if (L[k]) qs.set(k, L[k]); });
       try {
-        const data = await api('/api/library?' + qs.toString());
+        const data = await api('/api/library?' + qs.toString(), libCtl ? { signal: libCtl.signal } : {});
+        if (seq !== libSeq) return;
         L.items = data.items || [];
         L.total = data.total || 0;
         L.page = data.page || 1;
@@ -2575,6 +2675,7 @@
           metaRetries = 0;
         }
       } catch (e) {
+        if (seq !== libSeq || (e && e.name === 'AbortError')) return;
         L.loading = false;
         $('#libGridHost').innerHTML = emptyState(ICON.alert, '加载影视库失败', e.message);
       }
@@ -2595,7 +2696,7 @@
     }
 
     const resetFilters = async () => {
-      Object.assign(L, { type: 'all', cat: '', year: '', genre: '', region: '', rating: '', sort: 'added', q: '', page: 1 });
+      Object.assign(L, { type: 'all', cat: '', year: '', genre: '', region: '', rating: '', fav: '', sort: 'added', q: '', page: 1 });
       L.selected.clear();
       const inp = $('#libSearch'); if (inp) inp.value = '';
       render(); await load();
@@ -2604,6 +2705,8 @@
     view.onclick = async (e) => {
       const rf = e.target.closest('#libRefresh');
       if (rf) { await load(); return; }
+      const rb = e.target.closest('#libRequestBtn');
+      if (rb) { openRequestDialog(); return; }
       const mv = e.target.closest('#libMergeVersions');
       if (mv) {
         mv.disabled = true;
@@ -2690,6 +2793,22 @@
         await deleteIDs(ids, label);
         return;
       }
+      const fv = e.target.closest('[data-fav]');
+      if (fv) {
+        e.stopPropagation();
+        const id = fv.dataset.fav;
+        const it = L.items.find((x) => x.id === id);
+        const next = !(it && it.favorite);
+        try {
+          await api('/api/library/' + encodeURIComponent(id) + '/favorite', { method: 'POST', body: { favorite: next } });
+          if (it) it.favorite = next;
+          fv.classList.toggle('on', next);
+          fv.textContent = next ? '★' : '☆';
+          fv.title = next ? '取消收藏' : '收藏';
+          if (next) toast('已加入收藏', 'ok', 1600);
+        } catch (err) { toast(err.message, 'err'); }
+        return;
+      }
       const pl = e.target.closest('[data-play]');
       if (pl) { go('play/' + pl.dataset.play); }
     };
@@ -2700,6 +2819,7 @@
       else if (id === 'libGenre') { L.genre = e.target.value; L.page = 1; L.selected.clear(); load(); }
       else if (id === 'libRegion') { L.region = e.target.value; L.page = 1; L.selected.clear(); load(); }
       else if (id === 'libRating') { L.rating = e.target.value; L.page = 1; L.selected.clear(); load(); }
+      else if (id === 'libFav') { L.fav = e.target.value; L.page = 1; L.selected.clear(); load(); }
       else if (id === 'libDeletePan') { L.deletePan = e.target.checked; }
       else if (id === 'libSelectAll') {
         if (e.target.checked) L.items.forEach((it) => L.selected.add(it.id));
@@ -2717,7 +2837,7 @@
         }, 320);
       }
     };
-    onLeave(() => { clearTimeout(searchTimer); clearTimeout(metaTimer); view.onclick = null; view.onchange = null; view.oninput = null; });
+    onLeave(() => { libSeq++; if (libCtl) { try { libCtl.abort(); } catch (e) {} } clearTimeout(searchTimer); clearTimeout(metaTimer); view.onclick = null; view.onchange = null; view.oninput = null; });
     await load();
   }
 
@@ -2887,6 +3007,9 @@
       ['tmdb', 'TMDB 与代理', ICON.film],
       ['play', '播放与硬件加速', ICON.chip],
       ['dirs', '目录与分类', ICON.folder],
+      ['indexers', 'BT 索引器', ICON.search],
+      ['sieve', '内容筛选', ICON.shield],
+      ['notify', '通知推送', ICON.alert],
       ['autoplan', '自动计划转存', ICON.download],
       ['accounts', '账号管理', ICON.shield],
       ['security', '访问安全', ICON.shield],
@@ -2895,7 +3018,7 @@
     ];
     const accData = await api('/api/accounts').catch(() => ({ users: [], selfId: '' }));
     const meta = S.meta || {};
-    const tm = b.tmdb || {}, cueCfg = b.cue || {}, psCfg = b.pansou || {}, pl = b.play || {};
+    const tm = b.tmdb || {}, cueCfg = b.cue || {}, psCfg = b.pansou || {}, pl = b.play || {}, sv = b.sieve || {}, nf = b.notify || {};
     const selOpt = (opts, val) => opts.map(([v, l]) => `<option value="${v}" ${v === val ? 'selected' : ''}>${esc(l)}</option>`).join('');
 
     view.innerHTML = `<div class="settings-layout fade-in">
@@ -2961,6 +3084,87 @@
         <section class="pane ${tab === 'pan115' ? '' : 'hidden'}" data-pane="pan115">
           <div class="pane-head"><div class="ico">${ICON.cloud}</div><div><h3>115 网盘</h3><p>扫码登录后自动保存 Cookie，用于 115 分享转存与 302 直链播放。账号信息仅展示头像、昵称、容量与到期时间，不展示手机号。</p></div></div>
           <div id="panBody">${panBodyHTML()}</div>
+        </section>
+
+        <!-- BT 索引器（Prowlarr / Jackett / Torznab） -->
+        <section class="pane ${tab === 'indexers' ? '' : 'hidden'}" data-pane="indexers">
+          <div class="pane-head"><div class="ico">${ICON.search}</div><div><h3>BT 索引器（Prowlarr / Jackett / Torznab）</h3><p>把你在用的 Torznab 索引器地址加进来：Prowlarr 填形如 <code>http://主机:9696/1/api</code> 的地址，Jackett 填 <code>http://主机:9117/api/v2.0/indexers/all/results/torznab/api</code>。检索时与 Cue / PanSou 并行查询，磁力结果走「115 云下载」入库，并自动经过内容筛选。只做检索聚合，不内置任何站点。</p></div></div>
+          <div class="form-grid">
+            <div class="field"><label>名称</label><input class="input" id="ixName" placeholder="例如 Prowlarr / Jackett"></div>
+            <div class="field"><label>Torznab 地址</label><input class="input" id="ixBase" placeholder="http://192.168.1.10:9696/1/api"></div>
+            <div class="field"><label>API Key</label><input class="input" id="ixKey" placeholder="留空 = 保持已保存的 Key" autocomplete="off"></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" id="btnIxAdd">${ICON.check} 保存索引器</button>
+            <button class="btn" id="btnIxTest">${ICON.refresh} 测试连接</button>
+            <span id="ixResult"></span>
+          </div>
+          <hr class="hr">
+          <div class="fb-title" style="font-size:12px;color:var(--muted);margin-bottom:8px">已添加的索引器</div>
+          <div id="ixList" class="hint">加载中…</div>
+        </section>
+
+        <!-- 通知推送 -->
+        <section class="pane ${tab === 'notify' ? '' : 'hidden'}" data-pane="notify">
+          <div class="pane-head"><div class="ico">${ICON.alert}</div><div><h3>通知推送</h3><p>把关键事件推送到手机或群聊：115 登录失效、转存完成 / 失败、求片与订阅结果、账号即将到期。支持通用 Webhook、Telegram Bot 与 Server酱。</p></div></div>
+          <div class="form-grid">
+            <div class="field" style="grid-column:1/-1">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:500"><input type="checkbox" id="setNfEnabled" ${nf.enabled ? 'checked' : ''} style="width:16px;height:16px"> 启用通知推送</label>
+            </div>
+            <div class="field" style="grid-column:1/-1"><label>通用 Webhook 地址（可选）</label>
+              <input class="input" id="setNfWebhook" value="${esc(nf.webhookUrl || '')}" placeholder="https://example.com/webhook（POST JSON：event / title / text）">
+              <div class="hint">适合对接企业微信 / 飞书 / Bark 中转等任意接受 JSON POST 的服务。</div>
+            </div>
+            <div class="field"><label>Telegram Bot Token</label>
+              <input class="input" id="setNfTgToken" type="password" value="" placeholder="${nf.hasTelegram ? '已保存，留空则不修改' : '可选'}" autocomplete="off"></div>
+            <div class="field"><label>Telegram Chat ID</label>
+              <input class="input" id="setNfTgChat" value="${esc(nf.telegramChat || '')}" placeholder="例如 123456789"></div>
+            <div class="field"><label>Server酱 SendKey</label>
+              <input class="input" id="setNfScKey" type="password" value="" placeholder="${nf.hasServerChan ? '已保存，留空则不修改' : '可选，sctapi.ftqq.com 的 SendKey'}" autocomplete="off"></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" id="btnNfSave">${ICON.check} 保存通知设置</button>
+            <button class="btn" id="btnNfTest">${ICON.alert} 发送测试通知</button>
+            <span id="nfResult"></span>
+          </div>
+        </section>
+
+        <!-- 内容筛选（广告 / 小体积视频拦截） -->
+        <section class="pane ${tab === 'sieve' ? '' : 'hidden'}" data-pane="sieve">
+          <div class="pane-head"><div class="ico">${ICON.shield}</div><div><h3>内容筛选</h3><p>自动拦截混在分享、种子里的广告片、预告片与几 MB 的短视频：候选列表先按名称和体积过滤，转存前后再逐个文件检查；整包都是广告时直接拒绝转存并把文件移入 115 回收站，不占用影视库。</p></div></div>
+          <div class="form-grid">
+            <div class="field" style="grid-column:1/-1">
+              <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:500"><input type="checkbox" id="setSieveEnabled" ${sv.enabled !== false ? 'checked' : ''} style="width:16px;height:16px"> 启用内容筛选（推荐）</label>
+              <div class="hint">关闭后所有资源与文件都不再经过筛选。</div>
+            </div>
+            <div class="field"><label>筛选模式</label>
+              <select class="select" id="setSieveMode">
+                <option value="block" ${sv.mode !== 'mark' ? 'selected' : ''}>拦截（推荐：不进入网盘与影视库）</option>
+                <option value="mark" ${sv.mode === 'mark' ? 'selected' : ''}>仅标记（只记录日志，不拦截）</option>
+              </select>
+              <div class="hint">先用「仅标记」观察几天，确认没有误伤后再切到「拦截」。</div>
+            </div>
+            <div class="field"><label>电影最小体积（MB）</label>
+              <input class="input" id="setSieveMovieMB" type="number" min="10" max="102400" value="${esc(String(sv.movieMinMB || 300))}">
+              <div class="hint">低于该体积的电影文件视为广告/样片，默认 300 MB。</div>
+            </div>
+            <div class="field"><label>单集最小体积（MB）</label>
+              <input class="input" id="setSieveEpisodeMB" type="number" min="5" max="102400" value="${esc(String(sv.episodeMinMB || 60))}">
+              <div class="hint">低于该体积的剧集文件视为广告/样片，默认 60 MB。</div>
+            </div>
+            <div class="field"><label>广告时长阈值（秒）</label>
+              <input class="input" id="setSieveDur" type="number" min="5" max="3600" value="${esc(String(sv.minDurationSec || 60))}">
+              <div class="hint">探测到的时长不超过该值、且体积低于阈值的条目，会在定时巡检时从影视库移除（不删 115 文件）。</div>
+            </div>
+            <div class="field" style="grid-column:1/-1"><label>自定义拦截关键词（每行或用逗号分隔）</label>
+              <textarea class="input" id="setSieveKw" rows="3" placeholder="例如：预告, 花絮, 广告, sample, trailer">${esc((sv.keywords || []).join('\n'))}</textarea>
+              <div class="hint">内置关键词已包含：预告 / 花絮 / 广告 / 彩蛋 / 混剪 / 抖音 / 快手 / 短视频 / 直播间 / sample / trailer / teaser / promo 等；英文关键词按整词匹配。</div>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" id="btnSieveSave">${ICON.check} 保存内容筛选</button>
+            <span id="sieveResult"></span>
+          </div>
         </section>
 
         <!-- Cue 检索网关 -->
@@ -3507,6 +3711,102 @@
         else toast(hw.message || '未检测到可用的 ffmpeg', 'err', 4200);
       } catch (err) { toast(err.message, 'err'); }
       btn.disabled = false; btn.innerHTML = old;
+    });
+
+    /* ----- BT indexers ----- */
+    const ixPane = $('[data-pane="indexers"]');
+    async function loadIndexers() {
+      if (!ixPane) return;
+      const box = ixPane.querySelector('#ixList');
+      try {
+        const res = await api('/api/indexers');
+        const list = res.indexers || [];
+        box.innerHTML = list.length ? list.map((ix) => `<div class="kv-line" style="gap:10px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--border)">
+          <span class="badge ${ix.enabled ? 'ok' : ''}">${ix.enabled ? '已启用' : '已停用'}</span>
+          <b>${esc(ix.name)}</b><code style="word-break:break-all">${esc(ix.baseUrl)}</code>
+          <span class="hint">${ix.hasKey ? '已保存 Key' : '无 Key'}</span>
+          <button class="btn sm danger" data-ix-del="${esc(ix.id)}">删除</button></div>`).join('') : '<div class="hint">尚未添加索引器，添加后 BT 磁力结果会出现在查找结果里。</div>';
+      } catch (e) { box.innerHTML = `<div class="hint">${esc(e.message)}</div>`; }
+    }
+    if (ixPane) {
+      loadIndexers();
+    }
+    const ixAddBtn = $('#btnIxAdd');
+    if (ixAddBtn) ixAddBtn.addEventListener('click', async () => {
+      const box = $('#ixResult');
+      try {
+        const res = await api('/api/indexers', { method: 'POST', body: { name: $('#ixName').value.trim(), baseUrl: $('#ixBase').value.trim(), apiKey: $('#ixKey').value.trim() } });
+        box.innerHTML = `<span class="test-result ok">已保存：${esc(res.indexer && res.indexer.name || '')}</span>`;
+        $('#ixName').value = ''; $('#ixBase').value = ''; $('#ixKey').value = '';
+        await loadIndexers();
+      } catch (e) { box.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; }
+    });
+    const ixTestBtn = $('#btnIxTest');
+    if (ixTestBtn) ixTestBtn.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const box = $('#ixResult');
+      btn.disabled = true;
+      box.innerHTML = '<span class="test-result">正在测试连接…</span>';
+      try {
+        const res = await api('/api/indexers/test', { method: 'POST', body: { baseUrl: $('#ixBase').value.trim(), apiKey: $('#ixKey').value.trim() } });
+        box.innerHTML = res.ok ? `<span class="test-result ok">${esc(res.message || '连接成功')}</span>` : `<span class="test-result err">${esc(res.error || '连接失败')}</span>`;
+      } catch (err) { box.innerHTML = `<span class="test-result err">${esc(err.message)}</span>`; }
+      btn.disabled = false;
+    });
+    if (ixPane) ixPane.addEventListener('click', async (e) => {
+      const del = e.target.closest('[data-ix-del]');
+      if (!del) return;
+      if (!confirm('确定删除这个索引器？')) return;
+      try { await api('/api/indexers/' + encodeURIComponent(del.getAttribute('data-ix-del')), { method: 'DELETE' }); await loadIndexers(); }
+      catch (err) { toast(err.message, 'err'); }
+    });
+
+    /* ----- notifications ----- */
+    const nfSaveBtn = $('#btnNfSave');
+    if (nfSaveBtn) nfSaveBtn.addEventListener('click', async () => {
+      const box = $('#nfResult');
+      try {
+        const res = await api('/api/settings/notify', { method: 'POST', body: {
+          enabled: $('#setNfEnabled').checked,
+          webhookUrl: $('#setNfWebhook').value.trim(),
+          telegramToken: $('#setNfTgToken').value.trim(),
+          telegramChat: $('#setNfTgChat').value.trim(),
+          serverChanKey: $('#setNfScKey').value.trim(),
+        } });
+        if (res.notify) S.boot.notify = res.notify;
+        $('#setNfTgToken').value = ''; $('#setNfScKey').value = '';
+        box.innerHTML = '<span class="test-result ok">已保存</span>';
+        toast('通知设置已保存', 'ok', 2400);
+      } catch (e) { box.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; }
+    });
+    const nfTestBtn = $('#btnNfTest');
+    if (nfTestBtn) nfTestBtn.addEventListener('click', async () => {
+      const box = $('#nfResult');
+      try {
+        const res = await api('/api/settings/notify/test', { method: 'POST', body: {} });
+        box.innerHTML = res.ok ? `<span class="test-result ok">${esc(res.message || '已发送')}</span>` : `<span class="test-result err">${esc(res.error || '发送失败')}</span>`;
+      } catch (e) { box.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; }
+    });
+
+    /* ----- content sieve ----- */
+    const sieveSaveBtn = $('#btnSieveSave');
+    if (sieveSaveBtn) sieveSaveBtn.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/settings/sieve', {
+          method: 'POST',
+          body: {
+            enabled: $('#setSieveEnabled').checked,
+            mode: $('#setSieveMode').value,
+            movieMinMB: Number($('#setSieveMovieMB').value) || 0,
+            episodeMinMB: Number($('#setSieveEpisodeMB').value) || 0,
+            minDurationSec: Number($('#setSieveDur').value) || 0,
+            keywords: $('#setSieveKw').value.split(/[\n,，]/).map((x) => x.trim()).filter(Boolean),
+          },
+        });
+        if (res.sieve) S.boot.sieve = res.sieve;
+        $('#sieveResult').innerHTML = '<span class="test-result ok">已保存</span>';
+        toast('内容筛选设置已保存', 'ok', 2600);
+      } catch (e) { toast(e.message, 'err', 4200); }
     });
 
     /* ----- dirs & about ----- */

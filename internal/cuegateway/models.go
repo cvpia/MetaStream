@@ -139,4 +139,6 @@ type FindResult struct {
 	First115   int          `json:"firstResourceId"`
 	Requests   RequestStats `json:"requests"`
 	Cached     bool         `json:"cached"`
+	// SieveFiltered counts ad / sample candidates hidden by the content sieve.
+	SieveFiltered int `json:"sieveFiltered,omitempty"`
 }

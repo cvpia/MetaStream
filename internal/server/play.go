@@ -49,14 +49,11 @@ type isoState struct {
 }
 
 func (s *Server) findItem(id string) (*store.LibItem, store.Config) {
-	snap := s.st.Snapshot()
-	for i := range snap.Library {
-		if snap.Library[i].ID == id {
-			cp := snap.Library[i]
-			return &cp, snap.Config
-		}
+	cfg := s.cfg()
+	if it, ok := s.st.GetLibItem(id); ok {
+		return &it, cfg
 	}
-	return nil, snap.Config
+	return nil, cfg
 }
 
 // downURL resolves (and caches) a 115 CDN URL for server-side use (ffprobe /
@@ -281,7 +278,7 @@ type seriesEpisode struct {
 }
 
 // seriesFor groups library episodes of the same TV show and returns prev/next.
-func (s *Server) seriesFor(item *store.LibItem) (episodes []seriesEpisode, prevID, nextID string, index int) {
+func (s *Server) seriesFor(item *store.LibItem, states map[string]store.UserMediaState) (episodes []seriesEpisode, prevID, nextID string, index int) {
 	index = -1
 	if item == nil || item.MediaType != "tv" {
 		return nil, "", "", -1
@@ -289,10 +286,21 @@ func (s *Server) seriesFor(item *store.LibItem) (episodes []seriesEpisode, prevI
 	snap := s.st.Snapshot()
 	for _, it := range snap.Library {
 		if it.MediaType == "tv" && it.Title == item.Title {
+			// Progress shown in the episode list belongs to the asking account.
+			pos, dur := it.PlayPos, it.Duration
+			if states != nil {
+				pos = 0
+				if st, ok := states[it.ID]; ok {
+					pos = st.PlayPos
+					if st.Duration > 0 {
+						dur = st.Duration
+					}
+				}
+			}
 			ep := seriesEpisode{
 				ID: it.ID, Season: it.Season, Episode: it.Episode,
 				FileName: it.FileName, Title: it.Title, Size: it.Size,
-				Duration: it.Duration, PlayPos: it.PlayPos,
+				Duration: dur, PlayPos: pos,
 				Label: fmt.Sprintf("S%02dE%02d", it.Season, it.Episode),
 			}
 			episodes = append(episodes, ep)
@@ -331,6 +339,9 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "影视库中不存在该文件")
 		return
 	}
+	userID := s.userKey(r)
+	states := s.statesForUser(userID)
+	s.applyUserState(item, userID)
 	enc := media.ResolveEncoder(cfg.Play.HWCache, cfg.Play.Encoder)
 	iso := media.IsISO(item.FileName)
 	idn := s.currentIdentity(r)
@@ -367,11 +378,12 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if item.MediaType != "tv" {
 		if versions := s.versionsFor(item); len(versions) > 0 {
+			applyStateToVersions(versions, states)
 			resp["versions"] = versions
 			resp["versionCount"] = len(versions)
 		}
 	}
-	if eps, prevID, nextID, idx := s.seriesFor(item); len(eps) > 0 {
+	if eps, prevID, nextID, idx := s.seriesFor(item, states); len(eps) > 0 {
 		resp["episodes"] = eps
 		resp["prevId"] = prevID
 		resp["nextId"] = nextID
@@ -1027,6 +1039,15 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 		// Probe cache was missing or stale (e.g. unknown audio codec from an
 		// older ffprobe): refresh it in the background for subsequent plays.
 		s.startBackgroundProbe(item, cfg)
+	}
+	// Bound concurrent ffmpeg processes: two simultaneous 4K transcodes are
+	// enough to starve a low-power NAS.
+	select {
+	case s.streamSem <- struct{}{}:
+		defer func() { <-s.streamSem }()
+	default:
+		writeErr(w, http.StatusTooManyRequests, "当前转码任务已满，请稍后再试；条件允许时请使用 302 直连播放")
+		return
 	}
 	attempts := attemptsForAudio(aidx)
 	switchedAudio := false

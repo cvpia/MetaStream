@@ -94,6 +94,7 @@ type Options struct {
 // Logger is safe for concurrent use.
 type Logger struct {
 	mu         sync.Mutex
+	wmu        *sync.Mutex // serializes file writes separately from ring/state
 	level      Level
 	console    bool
 	file       bool
@@ -227,6 +228,7 @@ func New(opt Options) *Logger {
 		opt.MaxFiles = 30
 	}
 	l := &Logger{
+		wmu:        &sync.Mutex{},
 		level:      opt.Level,
 		console:    opt.Console,
 		file:       opt.File && opt.Dir != "",
@@ -282,6 +284,7 @@ func (l *Logger) With(fields map[string]any) *Logger {
 	}
 	l.mu.Unlock()
 	return &Logger{
+		wmu:        l.wmu,
 		level:      l.level,
 		console:    l.console,
 		file:       l.file,
@@ -323,6 +326,9 @@ func (l *Logger) Log(level Level, category, message string, fields ...map[string
 		}
 	}
 	e.Fields = redactFields(e.Fields)
+	// Serialize outside the state lock so ring readers / other goroutines are
+	// not stalled by JSON encoding.
+	b, _ := json.Marshal(e)
 
 	l.mu.Lock()
 	if level < l.level {
@@ -333,14 +339,23 @@ func (l *Logger) Log(level Level, category, message string, fields ...map[string
 	if len(l.ring) > l.ringSize {
 		l.ring = append([]Entry(nil), l.ring[len(l.ring)-l.ringSize:]...)
 	}
-	b, _ := json.Marshal(e)
-	if l.file && l.rot != nil {
-		_ = l.rot.Write(append(b, '\n'))
-	}
+	rot := l.rot
+	writeFile := l.file && rot != nil
 	console := l.console
 	hooks := append([]Hook(nil), l.hooks...)
 	l.mu.Unlock()
 
+	if writeFile {
+		// File I/O runs outside l.mu; a shared write mutex keeps JSONL lines
+		// from interleaving across goroutines.
+		if l.wmu != nil {
+			l.wmu.Lock()
+		}
+		_ = rot.Write(append(b, '\n'))
+		if l.wmu != nil {
+			l.wmu.Unlock()
+		}
+	}
 	if console {
 		fmt.Print(formatConsole(e))
 	}
@@ -399,6 +414,10 @@ func (l *Logger) Rotate() error {
 	l.mu.Unlock()
 	if rot == nil {
 		return nil
+	}
+	if l.wmu != nil {
+		l.wmu.Lock()
+		defer l.wmu.Unlock()
 	}
 	return rot.Rotate()
 }

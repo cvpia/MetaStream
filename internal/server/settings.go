@@ -48,6 +48,8 @@ type bootstrapResp struct {
 	HW           *store.HWCache `json:"hw"`
 	LibraryCount int            `json:"libraryCount"`
 	AutoPlan     store.AutoPlan `json:"autoPlan"`
+	Sieve        store.Sieve    `json:"sieve"`
+	Notify       notifyView     `json:"notify"`
 }
 
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +58,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	resp := bootstrapResp{
 		Version: Version, UI: cfg.UI, TMDB: cfg.TMDB, Play: cfg.Play, HW: cfg.Play.HWCache,
 		Mount: cfg.Mount, CategoryMode: cfg.CategoryMode,
-		LibraryCount: len(snap.Library), AutoPlan: cfg.AutoPlan,
+		LibraryCount: len(snap.Library), AutoPlan: cfg.AutoPlan, Sieve: cfg.Sieve,
+		Notify: notifyViewOf(cfg.Notify),
 	}
 	resp.Cue.BaseURL = cfg.Cue.BaseURL
 	resp.Cue.HasToken = cfg.Cue.Token != ""
@@ -85,6 +88,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		resp.Pan115.Account = nil
 		resp.Pan115.Cookie = ""
 		resp.AutoPlan = store.AutoPlan{}
+		resp.Sieve = store.Sieve{}
+		resp.Notify = notifyView{}
 		resp.Play.SubKey = ""
 	}
 	writeJSON(w, 200, resp)
@@ -632,4 +637,69 @@ func (s *Server) tmdbClient() (*tmdb.Client, error) {
 		return nil, errors.New("尚未配置 TMDB API Key 或访问令牌")
 	}
 	return tmdb.New(cfg.APIBase, cfg.ImageBase, cfg.APIKey, cfg.AccessToken, cfg.Language, cfg.Proxy)
+}
+
+// handleSaveSieve stores the content-sieve configuration (ads / tiny video
+// filtering thresholds and custom keywords).
+func (s *Server) handleSaveSieve(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Enabled        bool     `json:"enabled"`
+		Mode           string   `json:"mode"`
+		MovieMinMB     int      `json:"movieMinMB"`
+		EpisodeMinMB   int      `json:"episodeMinMB"`
+		MinDurationSec int      `json:"minDurationSec"`
+		Keywords       []string `json:"keywords"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	if mode != "mark" && mode != "block" {
+		mode = "block"
+	}
+	clamp := func(v, lo, hi int) int {
+		if v < lo {
+			return lo
+		}
+		if v > hi {
+			return hi
+		}
+		return v
+	}
+	movieMB := clamp(in.MovieMinMB, 10, 100*1024)
+	epMB := clamp(in.EpisodeMinMB, 5, 100*1024)
+	durSec := clamp(in.MinDurationSec, 5, 3600)
+	seen := map[string]bool{}
+	keywords := make([]string, 0, len(in.Keywords))
+	for _, kw := range in.Keywords {
+		kw = strings.TrimSpace(kw)
+		if kw == "" || len([]rune(kw)) > 40 {
+			continue
+		}
+		key := strings.ToLower(kw)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if len(keywords) >= 100 {
+			break
+		}
+		keywords = append(keywords, kw)
+	}
+	_ = s.st.Update(func(d *store.Data) {
+		d.Config.Sieve = store.Sieve{
+			Configured:     true,
+			Enabled:        in.Enabled,
+			Mode:           mode,
+			MovieMinMB:     movieMB,
+			EpisodeMinMB:   epMB,
+			MinDurationSec: durSec,
+			Keywords:       keywords,
+		}
+	})
+	s.log().Info("sieve", "内容筛选设置已更新", map[string]any{
+		"enabled": in.Enabled, "mode": mode, "movieMinMB": movieMB, "episodeMinMB": epMB, "minDurationSec": durSec, "keywords": len(keywords),
+	})
+	writeJSON(w, 200, map[string]any{"ok": true, "sieve": s.cfg().Sieve})
 }

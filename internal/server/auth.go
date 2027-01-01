@@ -8,7 +8,9 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -26,8 +28,9 @@ const (
 )
 
 type loginFail struct {
-	count int
-	until time.Time
+	count     int
+	until     time.Time // blocked until
+	windowEnd time.Time // failure counting window
 }
 
 var (
@@ -321,13 +324,69 @@ func (s *Server) currentIdentity(r *http.Request) *authIdentity {
 	return &authIdentity{System: true}
 }
 
-func clientIP(r *http.Request) string {
-	if v := r.Header.Get("X-Forwarded-For"); v != "" {
-		return strings.TrimSpace(strings.Split(v, ",")[0])
+var (
+	trustedProxyOnce sync.Once
+	trustedProxyNets []*net.IPNet
+)
+
+// isTrustedProxyIP reports whether an address may supply X-Forwarded-For.
+// Loopback is always trusted; extra proxies can be configured with
+// MS_TRUSTED_PROXIES (comma-separated IPs or CIDRs).
+func isTrustedProxyIP(s string) bool {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	if ip == nil {
+		return false
 	}
-	host, _, ok := strings.Cut(r.RemoteAddr, ":")
-	if !ok {
-		return r.RemoteAddr
+	if ip.IsLoopback() {
+		return true
+	}
+	trustedProxyOnce.Do(func() {
+		for _, part := range strings.Split(os.Getenv("MS_TRUSTED_PROXIES"), ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if !strings.Contains(part, "/") {
+				if p := net.ParseIP(part); p != nil {
+					bits := 128
+					if p.To4() != nil {
+						bits = 32
+					}
+					part = fmt.Sprintf("%s/%d", part, bits)
+				}
+			}
+			if _, n, err := net.ParseCIDR(part); err == nil {
+				trustedProxyNets = append(trustedProxyNets, n)
+			}
+		}
+	})
+	for _, n := range trustedProxyNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func clientIP(r *http.Request) string {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		host = h
+	}
+	// Only honour X-Forwarded-For when the direct peer is a trusted proxy;
+	// otherwise any LAN client could spoof a fresh IP per request and bypass
+	// the login limiter. Walk right-to-left to skip proxy hops.
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" && isTrustedProxyIP(host) {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			ip := strings.TrimSpace(parts[i])
+			if ip == "" {
+				continue
+			}
+			if i == 0 || !isTrustedProxyIP(ip) {
+				return ip
+			}
+		}
 	}
 	return host
 }
@@ -336,11 +395,7 @@ func loginBlocked(ip string) int {
 	loginMu.Lock()
 	defer loginMu.Unlock()
 	f := loginFails[ip]
-	if f == nil {
-		return 0
-	}
-	if time.Now().After(f.until) {
-		delete(loginFails, ip)
+	if f == nil || !time.Now().Before(f.until) {
 		return 0
 	}
 	secs := int(time.Until(f.until).Seconds())
@@ -353,14 +408,15 @@ func loginBlocked(ip string) int {
 func recordLoginFail(ip string) {
 	loginMu.Lock()
 	defer loginMu.Unlock()
+	now := time.Now()
 	f := loginFails[ip]
-	if f == nil || time.Now().After(f.until) {
-		f = &loginFail{}
+	if f == nil || (!f.until.IsZero() && now.After(f.until)) || now.After(f.windowEnd) {
+		f = &loginFail{windowEnd: now.Add(10 * time.Minute)}
 		loginFails[ip] = f
 	}
 	f.count++
 	if f.count >= 5 {
-		f.until = time.Now().Add(30 * time.Second)
+		f.until = now.Add(30 * time.Second)
 		f.count = 0
 	}
 }
@@ -369,6 +425,18 @@ func clearLoginFails(ip string) {
 	loginMu.Lock()
 	delete(loginFails, ip)
 	loginMu.Unlock()
+}
+
+// pruneLoginFails drops stale rate-limit entries so the map cannot grow without
+// bound over long uptimes.
+func pruneLoginFails(now time.Time) {
+	loginMu.Lock()
+	defer loginMu.Unlock()
+	for ip, f := range loginFails {
+		if now.After(f.until) && now.After(f.windowEnd) {
+			delete(loginFails, ip)
+		}
+	}
 }
 
 func isPublicPath(p string) bool {
@@ -402,7 +470,8 @@ func authorizeAPI(r *http.Request, id *authIdentity) (bool, string) {
 	if m == http.MethodGet {
 		switch p {
 		case "/api/bootstrap", "/api/meta", "/api/img", "/api/discover", "/api/detail", "/api/search",
-			"/api/library", "/api/library/status", "/api/ui/background", "/api/about":
+			"/api/library", "/api/library/status", "/api/library/continue", "/api/ui/background", "/api/about",
+			"/api/requests", "/api/subscriptions":
 			return true, ""
 		}
 		if len(seg) == 4 && seg[0] == "api" && seg[1] == "library" && seg[3] == "versions" {
@@ -448,6 +517,16 @@ func authorizeAPI(r *http.Request, id *authIdentity) (bool, string) {
 		return false, "当前账号无权执行该操作"
 	}
 	if m == http.MethodPost && len(seg) == 4 && seg[0] == "api" && seg[1] == "library" && seg[3] == "progress" {
+		return true, ""
+	}
+	// Personal favorites / watchlist are a browsing-level action: allow every
+	// signed-in account, guests included.
+	if m == http.MethodPost && len(seg) == 4 && seg[0] == "api" && seg[1] == "library" && seg[3] == "favorite" {
+		return true, ""
+	}
+	// 求片 and 追更订阅: members (permission checked in the handler); deletion
+	// only of one's own rows.
+	if (m == http.MethodPost || m == http.MethodDelete) && len(seg) >= 2 && seg[0] == "api" && (seg[1] == "requests" || seg[1] == "subscriptions") {
 		return true, ""
 	}
 	if m == http.MethodPost && (p == "/api/subtitles/download" || p == "/api/subtitles/fetch-url") {
@@ -687,6 +766,15 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	fields := map[string]any{"ip": clientIP(r), "requestId": requestIDFrom(r)}
 	if id := s.sessionIdentity(r); id != nil && id.User != nil {
 		fields["username"] = id.User.Username
+		// Revoke this user's sessions server-side: otherwise a copied cookie
+		// stays valid until its 30-day expiry even after logout.
+		u := id.User
+		u.TokenVersion++
+		if err := s.st.UpdateUser(u); err != nil {
+			fields["revokeError"] = err.Error()
+		} else {
+			fields["sessionsRevoked"] = true
+		}
 	}
 	clearSessionCookie(w)
 	s.log().Info("audit", "用户退出登录", fields)

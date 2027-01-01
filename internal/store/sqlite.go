@@ -12,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const sqliteSchemaVersion = 4
+const sqliteSchemaVersion = 6
 
 // TransferRecord records a 115 share transfer or magnet offline download.
 type TransferRecord struct {
@@ -121,6 +121,50 @@ CREATE TABLE IF NOT EXISTS users (
   created_at INTEGER NOT NULL,
   last_login_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS user_media (
+  user_id TEXT NOT NULL,
+  lib_id TEXT NOT NULL,
+  play_pos REAL NOT NULL DEFAULT 0,
+  duration REAL NOT NULL DEFAULT 0,
+  last_played INTEGER NOT NULL DEFAULT 0,
+  favorite INTEGER NOT NULL DEFAULT 0,
+  watchlist INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, lib_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_media_lib ON user_media(lib_id);
+CREATE TABLE IF NOT EXISTS media_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  media_type TEXT NOT NULL DEFAULT 'movie',
+  year INTEGER NOT NULL DEFAULT 0,
+  tmdb_id INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  message TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_requests_status ON media_requests(status, id);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  original_title TEXT NOT NULL DEFAULT '',
+  media_type TEXT NOT NULL DEFAULT 'movie',
+  year INTEGER NOT NULL DEFAULT 0,
+  tmdb_id INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  message TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_check_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subs_status ON subscriptions(status, last_check_at);
 CREATE TABLE IF NOT EXISTS autoplan_seen (
   key TEXT PRIMARY KEY,
   title TEXT NOT NULL DEFAULT '',
@@ -207,8 +251,9 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("打开 SQLite 失败: %w", err)
 	}
-	// Single connection serializes writers cleanly; Store mutex guards reads of s.data.
-	db.SetMaxOpenConns(1)
+	// WAL allows concurrent readers; Store.mu already serializes in-process
+	// writers, so a few connections avoid queueing every read behind one conn.
+	db.SetMaxOpenConns(4)
 	for _, stmt := range strings.Split(sqliteSchema, ";") {
 		if strings.TrimSpace(stmt) == "" {
 			continue

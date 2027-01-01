@@ -226,6 +226,116 @@ func (s *Server) ensureLibraryMeta() {
 		}
 		snap := s.st.Snapshot()
 		seen := map[string]bool{}
+		type metaOK struct {
+			title, mediaType string
+			tmdbID           int
+			m                *libMeta
+			poster, backdrop string
+			now              time.Time
+		}
+		type metaFail struct {
+			title, mediaType string
+			now              time.Time
+		}
+		var okPatches []metaOK
+		var failPatches []metaFail
+		// flushMeta applies all collected patches in one SQLite write instead of
+		// one Update (which re-scans and re-persists the whole library) per item.
+		flushMeta := func(force bool) {
+			if len(okPatches) == 0 && len(failPatches) == 0 {
+				return
+			}
+			if !force && len(okPatches)+len(failPatches) < 8 {
+				return
+			}
+			oks, fails := okPatches, failPatches
+			okPatches, failPatches = nil, nil
+			_ = s.st.Update(func(d *store.Data) {
+				for _, p := range fails {
+					want := strings.ToLower(strings.TrimSpace(p.title))
+					for i := range d.Library {
+						x := &d.Library[i]
+						if x.MediaType != p.mediaType || !strings.EqualFold(strings.TrimSpace(x.Title), want) {
+							continue
+						}
+						if x.Category == "" {
+							x.Category = itemCategory(*x)
+						}
+						// Remember the failed attempt (~1 day) so we don't hammer the
+						// metadata sources on every library load. Items missing artwork
+						// retry after 24h; others fall back to the 7-day cooldown.
+						if x.Poster == "" || x.Backdrop == "" {
+							if x.MetaAt.IsZero() || p.now.Sub(x.MetaAt) >= 24*time.Hour {
+								x.MetaAt = p.now
+							}
+						} else if x.MetaAt.IsZero() {
+							x.MetaAt = p.now.Add(-6 * 24 * time.Hour)
+						}
+					}
+				}
+				for _, p := range oks {
+					want := strings.ToLower(strings.TrimSpace(p.title))
+					m := p.m
+					for i := range d.Library {
+						x := &d.Library[i]
+						same := x.MediaType == p.mediaType && strings.EqualFold(strings.TrimSpace(x.Title), want)
+						if !same && (p.tmdbID == 0 || x.TMDBID != p.tmdbID) {
+							continue
+						}
+						if x.TMDBID == 0 {
+							x.TMDBID = m.TMDBID
+						}
+						if x.OriginalTitle == "" {
+							x.OriginalTitle = m.Original
+						}
+						if x.Overview == "" {
+							x.Overview = m.Overview
+						}
+						if x.ReleaseDate == "" {
+							x.ReleaseDate = m.Date
+						}
+						if x.Year == 0 {
+							x.Year = m.Year
+						}
+						if x.Runtime == 0 {
+							x.Runtime = m.Runtime
+						}
+						if len(x.Genres) == 0 {
+							x.Genres = m.Genres
+						}
+						if len(x.Countries) == 0 {
+							x.Countries = m.Countries
+						}
+						if len(x.GenreIDs) == 0 {
+							x.GenreIDs = m.GenreIDs
+						}
+						if x.OriginalLanguage == "" {
+							x.OriginalLanguage = m.OriginalLanguage
+						}
+						if len(x.OriginCountry) == 0 {
+							x.OriginCountry = m.OriginCountry
+						}
+						x.Category = itemCategory(*x)
+						if x.Vote == 0 {
+							x.Vote = m.Vote
+						}
+						if x.VoteCount == 0 {
+							x.VoteCount = m.VoteCount
+						}
+						if x.Popularity == 0 {
+							x.Popularity = m.Popularity
+						}
+						if x.Poster == "" && p.poster != "" {
+							x.Poster = p.poster
+						}
+						if x.Backdrop == "" && p.backdrop != "" {
+							x.Backdrop = p.backdrop
+						}
+						x.MetaAt = p.now
+					}
+				}
+			})
+		}
 		for _, it := range snap.Library {
 			if !metaNeeded(it) {
 				continue
@@ -241,33 +351,8 @@ func (s *Server) ensureLibraryMeta() {
 			cancel()
 			now := time.Now()
 			if m == nil {
-				// Compute category offline from whatever fields already exist.
-				_ = s.st.Update(func(d *store.Data) {
-					for i := range d.Library {
-						x := &d.Library[i]
-						if strings.EqualFold(strings.TrimSpace(x.Title), title) && x.MediaType == it.MediaType && x.Category == "" {
-							x.Category = itemCategory(*x)
-						}
-					}
-				})
-				// Remember the failed attempt (~1 day) so we don't hammer the
-				// metadata sources on every library load. Items missing artwork
-				// retry after 24h; others fall back to the 7-day cooldown.
-				retryAt := now.Add(-6 * 24 * time.Hour)
-				_ = s.st.Update(func(d *store.Data) {
-					for i := range d.Library {
-						x := &d.Library[i]
-						if strings.EqualFold(strings.TrimSpace(x.Title), title) && x.MediaType == it.MediaType {
-							if x.Poster == "" || x.Backdrop == "" {
-								if x.MetaAt.IsZero() || time.Since(x.MetaAt) >= 24*time.Hour {
-									x.MetaAt = now
-								}
-							} else if x.MetaAt.IsZero() {
-								x.MetaAt = retryAt
-							}
-						}
-					}
-				})
+				failPatches = append(failPatches, metaFail{title: title, mediaType: it.MediaType, now: now})
+				flushMeta(false)
 				continue
 			}
 			poster, backdrop := "", ""
@@ -277,66 +362,10 @@ func (s *Server) ensureLibraryMeta() {
 			if m.Backdrop != "" {
 				backdrop = s.proxyImg(m.Backdrop)
 			}
-			_ = s.st.Update(func(d *store.Data) {
-				for i := range d.Library {
-					x := &d.Library[i]
-					same := strings.EqualFold(strings.TrimSpace(x.Title), title) && x.MediaType == it.MediaType
-					if !same && (it.TMDBID == 0 || x.TMDBID != it.TMDBID) {
-						continue
-					}
-					if x.TMDBID == 0 {
-						x.TMDBID = m.TMDBID
-					}
-					if x.OriginalTitle == "" {
-						x.OriginalTitle = m.Original
-					}
-					if x.Overview == "" {
-						x.Overview = m.Overview
-					}
-					if x.ReleaseDate == "" {
-						x.ReleaseDate = m.Date
-					}
-					if x.Year == 0 {
-						x.Year = m.Year
-					}
-					if x.Runtime == 0 {
-						x.Runtime = m.Runtime
-					}
-					if len(x.Genres) == 0 {
-						x.Genres = m.Genres
-					}
-					if len(x.Countries) == 0 {
-						x.Countries = m.Countries
-					}
-					if len(x.GenreIDs) == 0 {
-						x.GenreIDs = m.GenreIDs
-					}
-					if x.OriginalLanguage == "" {
-						x.OriginalLanguage = m.OriginalLanguage
-					}
-					if len(x.OriginCountry) == 0 {
-						x.OriginCountry = m.OriginCountry
-					}
-					x.Category = itemCategory(*x)
-					if x.Vote == 0 {
-						x.Vote = m.Vote
-					}
-					if x.VoteCount == 0 {
-						x.VoteCount = m.VoteCount
-					}
-					if x.Popularity == 0 {
-						x.Popularity = m.Popularity
-					}
-					if x.Poster == "" && poster != "" {
-						x.Poster = poster
-					}
-					if x.Backdrop == "" && backdrop != "" {
-						x.Backdrop = backdrop
-					}
-					x.MetaAt = now
-				}
-			})
+			okPatches = append(okPatches, metaOK{title: title, mediaType: it.MediaType, tmdbID: it.TMDBID, m: m, poster: poster, backdrop: backdrop, now: now})
+			flushMeta(false)
 		}
+		flushMeta(true)
 		log.Printf("library metadata enrichment finished")
 	}()
 }
@@ -486,6 +515,7 @@ func filterLibraryCards(cards []libCard, q url.Values) []libCard {
 	ratingStr := strings.TrimSpace(q.Get("rating"))
 	minVote, _ := strconv.ParseFloat(ratingStr, 64)
 	sortKey := q.Get("sort")
+	onlyFav := q.Get("fav") == "1"
 
 	// category presets
 	switch cat {
@@ -501,6 +531,9 @@ func filterLibraryCards(cards []libCard, q url.Values) []libCard {
 
 	out := make([]libCard, 0, len(cards))
 	for _, c := range cards {
+		if onlyFav && !c.Favorite {
+			continue
+		}
 		if !cardMatchesYear(c, year) {
 			continue
 		}

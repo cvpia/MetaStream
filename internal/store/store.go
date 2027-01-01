@@ -210,6 +210,41 @@ type Config struct {
 	// CategoryMode: "moviepilot" (default, <Mount>/<一级>/<二级>/<片名>) or "flat".
 	CategoryMode string   `json:"categoryMode,omitempty"`
 	AutoPlan     AutoPlan `json:"autoPlan,omitempty"`
+	Sieve        Sieve    `json:"sieve,omitempty"`
+	Indexers     []Indexer `json:"indexers,omitempty"`
+	Notify       Notify    `json:"notify,omitempty"`
+}
+
+// Indexer is a Torznab endpoint (Prowlarr / Jackett / standalone) used as a
+// public BT resource source.
+type Indexer struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	BaseURL string `json:"baseUrl"`
+	APIKey  string `json:"apiKey,omitempty"`
+	Enabled bool   `json:"enabled"`
+}
+
+// Notify pushes events (115 login expiry, transfer results, auto-plan runs,
+// account expiry) to a generic Webhook, Telegram or Server酱.
+type Notify struct {
+	Enabled       bool   `json:"enabled"`
+	WebhookURL    string `json:"webhookUrl,omitempty"`
+	TelegramToken string `json:"telegramToken,omitempty"`
+	TelegramChat  string `json:"telegramChat,omitempty"`
+	ServerChanKey string `json:"serverChanKey,omitempty"`
+}
+
+// Sieve configures the content filter that keeps ads / trailers / tiny sample
+// videos out of the 115 pan and the library.
+type Sieve struct {
+	Configured     bool     `json:"configured,omitempty"` // set once saved explicitly
+	Enabled        bool     `json:"enabled"`
+	Mode           string   `json:"mode,omitempty"`           // block (default) | mark (observe only)
+	MovieMinMB     int      `json:"movieMinMB,omitempty"`     // movies below this size count as ads
+	EpisodeMinMB   int      `json:"episodeMinMB,omitempty"`   // single episodes below this size count as ads
+	MinDurationSec int      `json:"minDurationSec,omitempty"` // probed duration at/below this is ad-length
+	Keywords       []string `json:"keywords,omitempty"`       // extra user block keywords
 }
 
 // LibItem is a transferred video file available for playback.
@@ -282,6 +317,9 @@ func defaultConfig() Config {
 		},
 		Mount:        "MetaStream",
 		CategoryMode: "moviepilot",
+		Sieve: Sieve{
+			Enabled: true, Mode: "block", MovieMinMB: 300, EpisodeMinMB: 60, MinDurationSec: 60,
+		},
 		AutoPlan: AutoPlan{
 			IntervalSec: 60, ScanIntervalSec: 600, MaxPerRun: 3, OnlyMissing: true,
 			Priority: AutoPriority{
@@ -304,6 +342,10 @@ type Store struct {
 	// dirty restricts rows that must be re-serialized on the next saveLocked;
 	// nil means full verification (used by the generic Update path).
 	dirty map[string]struct{}
+	// revision increments on every library / config mutation so read-heavy
+	// callers (library card cache, play lookup) can avoid deep-copying the
+	// whole Data on every request.
+	revision uint64
 }
 
 func (s *Store) fillDefaults() {
@@ -363,6 +405,23 @@ func (s *Store) fillDefaults() {
 	if c.AutoPlan.Rules == nil {
 		c.AutoPlan.Rules = []AutoPlanRule{}
 	}
+	if !c.Sieve.Configured {
+		// Legacy configs saved before the sieve existed start protected.
+		c.Sieve.Enabled, c.Sieve.Mode = true, "block"
+		c.Sieve.MovieMinMB, c.Sieve.EpisodeMinMB, c.Sieve.MinDurationSec = 300, 60, 60
+	}
+	if c.Sieve.Mode != "mark" && c.Sieve.Mode != "block" {
+		c.Sieve.Mode = "block"
+	}
+	if c.Sieve.MovieMinMB <= 0 {
+		c.Sieve.MovieMinMB = 300
+	}
+	if c.Sieve.EpisodeMinMB <= 0 {
+		c.Sieve.EpisodeMinMB = 60
+	}
+	if c.Sieve.MinDurationSec <= 0 {
+		c.Sieve.MinDurationSec = 60
+	}
 	if c.AutoPlan.Priority == (AutoPriority{}) && d.AutoPlan.Priority != (AutoPriority{}) {
 		c.AutoPlan.Priority = d.AutoPlan.Priority
 	}
@@ -395,11 +454,62 @@ func (s *Store) ConfigSnapshot() Config {
 	return out
 }
 
+// Revision returns a monotonically increasing counter that changes whenever
+// persisted data is mutated.
+// LibraryShallow returns a shallow copy of the library slice. Callers may
+// overwrite scalar fields on the copies; do not mutate nested slices.
+func (s *Store) LibraryShallow() []LibItem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]LibItem, len(s.data.Library))
+	copy(out, s.data.Library)
+	return out
+}
+
+func (s *Store) Revision() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.revision
+}
+
+// GetLibItem returns a copy of one library item without deep-copying the whole
+// library. The second result is false when the item does not exist.
+func (s *Store) GetLibItem(id string) (LibItem, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.data.Library {
+		if s.data.Library[i].ID == id {
+			return cloneLibItem(s.data.Library[i]), true
+		}
+	}
+	return LibItem{}, false
+}
+
+func cloneLibItem(it LibItem) LibItem {
+	if len(it.SeriesCovered) > 0 {
+		it.SeriesCovered = append([]int(nil), it.SeriesCovered...)
+	}
+	if len(it.GenreIDs) > 0 {
+		it.GenreIDs = append([]int(nil), it.GenreIDs...)
+	}
+	if len(it.OriginCountry) > 0 {
+		it.OriginCountry = append([]string(nil), it.OriginCountry...)
+	}
+	if len(it.Genres) > 0 {
+		it.Genres = append([]string(nil), it.Genres...)
+	}
+	if len(it.Countries) > 0 {
+		it.Countries = append([]string(nil), it.Countries...)
+	}
+	return it
+}
+
 // Update mutates data under a write lock and persists it.
 func (s *Store) Update(fn func(d *Data)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn(&s.data)
+	s.revision++
 	s.fillDefaultsLocked()
 	s.dirty = nil
 	return s.saveLocked()
@@ -453,6 +563,7 @@ func (s *Store) UpsertLibrary(items ...LibItem) error {
 		}
 		s.data.Library = append(added, s.data.Library...)
 	}
+	s.revision++
 	s.fillDefaultsLocked()
 	s.dirty = dirty
 	return s.saveLocked()
@@ -468,6 +579,7 @@ func (s *Store) UpdateItem(id string, fn func(*LibItem)) error {
 			break
 		}
 	}
+	s.revision++
 	s.fillDefaultsLocked()
 	s.dirty = map[string]struct{}{id: {}}
 	return s.saveLocked()
@@ -484,9 +596,15 @@ func (s *Store) RemoveItem(id string) error {
 		}
 	}
 	s.data.Library = out
+	s.revision++
 	s.fillDefaultsLocked()
 	s.dirty = map[string]struct{}{id: {}}
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		return err
+	}
+	// Drop per-user playback/favorite rows of the removed item.
+	_, _ = s.db.Exec(`DELETE FROM user_media WHERE lib_id = ?`, id)
+	return nil
 }
 
 // Save persists current data.
