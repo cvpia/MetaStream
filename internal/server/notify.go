@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -27,30 +26,102 @@ func notifyChannelConfigured(n store.Notify) bool {
 		strings.TrimSpace(n.ServerChanKey) != ""
 }
 
-// notify dispatches an event to the configured push channels: a generic JSON
-// Webhook (all events), a Telegram bot and Server酱. Delivery is best-effort
-// and asynchronous so it never blocks playback or transfers.
-func (s *Server) notify(event, title, text string) {
+// NotifyEventDesc describes one pushable event for the settings UI.
+type NotifyEventDesc struct {
+	Event string `json:"event"`
+	Label string `json:"label"`
+	Vars  string `json:"vars"` // human-readable variable list for the hint line
+}
+
+// notifyEventDescs is the ordered event catalogue shown in settings.
+var notifyEventDescs = []NotifyEventDesc{
+	{"transfer.completed", "入库完成（转存 / 云下载成功）", "title count category path"},
+	{"transfer.failed", "转存 / 云下载失败", "title error"},
+	{"pan115.expired", "115 登录失效", "（无变量）"},
+	{"request.done", "求片完成", "title message"},
+	{"request.failed", "求片失败", "title message"},
+	{"subscription.done", "订阅已入库", "title message"},
+	{"account.expiring", "账号即将到期", "username expireAt"},
+	{"test", "测试通知", "（无变量）"},
+}
+
+// notifyTemplateDefaults are the built-in MoviePilot-style templates. The
+// first line is the push title, the remainder is the body (Server酱 desp /
+// Telegram text / webhook "text").
+var notifyTemplateDefaults = map[string]string{
+	"transfer.completed": "✅ 入库完成：《{{title}}》\n📦 已入库 {{count}} 个文件\n📁 目录：{{path}}",
+	"transfer.failed":    "❌ 转存失败：《{{title}}》\n💬 原因：{{error}}",
+	"pan115.expired":     "⚠️ 115 网盘登录已失效\n请管理员到「系统设置 → 115 网盘」重新扫码登录，否则入库 / 播放会持续失败。",
+	"request.done":       "✅ 求片已完成：《{{title}}》\n{{message}}",
+	"request.failed":     "❌ 求片失败：《{{title}}》\n{{message}}",
+	"subscription.done":  "📮 订阅已入库：《{{title}}》\n{{message}}",
+	"account.expiring":   "⏰ 账号「{{username}}」即将到期\n到期时间：{{expireAt}}，请及时在「账号管理」续期。",
+	"test":               "MetaStream 测试通知\n如果你收到这条消息，说明推送配置成功。覆盖事件：入库 / 转存失败 / 115 失效 / 求片 / 订阅 / 账号到期。",
+}
+
+// renderNotifyTemplate fills a template for one event: the first line becomes
+// the push title, the rest the body. Unknown vars render as empty strings.
+func renderNotifyTemplate(event string, custom map[string]string, vars map[string]string) (string, string) {
+	tpl := strings.TrimSpace(custom[event])
+	if tpl == "" {
+		tpl = strings.TrimSpace(notifyTemplateDefaults[event])
+	}
+	if tpl == "" {
+		return "", ""
+	}
+	lines := strings.SplitN(tpl, "\n", 2)
+	title := strings.TrimSpace(lines[0])
+	body := ""
+	if len(lines) == 2 {
+		body = strings.TrimSpace(lines[1])
+	}
+	pairs := make([]string, 0, len(vars)*2)
+	for k, v := range vars {
+		pairs = append(pairs, "{{"+k+"}}", v)
+	}
+	repl := strings.NewReplacer(pairs...)
+	return repl.Replace(title), repl.Replace(body)
+}
+
+// notifyEvent renders the configured (or default) template for the event and
+// dispatches it to every configured push channel. Delivery is best-effort and
+// asynchronous so it never blocks playback or transfers.
+func (s *Server) notifyEvent(event string, vars map[string]string) {
 	cfg := s.cfg().Notify
 	if !cfg.Enabled {
+		return
+	}
+	if !notifyChannelConfigured(cfg) {
+		return
+	}
+	title, desp := renderNotifyTemplate(event, cfg.Templates, vars)
+	if title == "" {
+		return
+	}
+	s.notifyRaw(event, title, desp)
+}
+
+// notifyRaw dispatches an already-rendered message to every configured push
+// channel: a generic JSON Webhook, a Telegram bot and Server酱. Best-effort
+// and asynchronous so it never blocks playback or transfers.
+func (s *Server) notifyRaw(event, title, desp string) {
+	cfg := s.cfg().Notify
+	if !cfg.Enabled || !notifyChannelConfigured(cfg) {
 		return
 	}
 	webhook := strings.TrimSpace(cfg.WebhookURL)
 	tgToken, tgChat := strings.TrimSpace(cfg.TelegramToken), strings.TrimSpace(cfg.TelegramChat)
 	scKey := strings.TrimSpace(cfg.ServerChanKey)
-	if webhook == "" && (tgToken == "" || tgChat == "") && scKey == "" {
-		return
-	}
 	msg := title
-	if text != "" {
-		msg += "\n" + text
+	if desp != "" {
+		msg += "\n" + desp
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if webhook != "" {
 			payload, _ := json.Marshal(map[string]any{
-				"event": event, "title": title, "text": text, "message": msg,
+				"event": event, "title": title, "text": desp, "message": msg,
 				"source": "MetaStream", "version": Version, "time": time.Now().Format(time.RFC3339),
 			})
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhook, bytes.NewReader(payload))
@@ -86,7 +157,7 @@ func (s *Server) notify(event, title, text string) {
 			}
 		}
 		if scKey != "" {
-			form := url.Values{"title": {title}, "desp": {text}}
+			form := url.Values{"title": {title}, "desp": {desp}}
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://sctapi.ftqq.com/"+scKey+".send", strings.NewReader(form.Encode()))
 			if err == nil {
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -113,14 +184,31 @@ type notifyView struct {
 	TelegramToken string `json:"telegramToken,omitempty"` // kept off the wire: only presence is sent
 	TelegramChat  string `json:"telegramChat"`
 	HasServerChan bool   `json:"hasServerChan"`
+	// Templates is the effective (configured or default) template per event;
+	// TemplateDefaults exposes the built-ins for the "恢复默认" button.
+	Templates        map[string]string `json:"templates"`
+	TemplateDefaults map[string]string `json:"templateDefaults"`
+	Events           []NotifyEventDesc `json:"events"`
 }
 
 func notifyViewOf(n store.Notify) notifyView {
+	effective := map[string]string{}
+	for _, d := range notifyEventDescs {
+		effective[d.Event] = notifyTemplateDefaults[d.Event]
+	}
+	for k, v := range n.Templates {
+		if strings.TrimSpace(v) != "" {
+			effective[k] = v
+		}
+	}
 	return notifyView{
 		Enabled: n.Enabled, WebhookURL: n.WebhookURL,
 		HasTelegram: strings.TrimSpace(n.TelegramToken) != "" && strings.TrimSpace(n.TelegramChat) != "",
 		TelegramChat: n.TelegramChat,
 		HasServerChan: strings.TrimSpace(n.ServerChanKey) != "",
+		Templates:        effective,
+		TemplateDefaults: notifyTemplateDefaults,
+		Events:           notifyEventDescs,
 	}
 }
 
@@ -129,13 +217,14 @@ func (s *Server) handleSaveNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Enabled       bool   `json:"enabled"`
-		WebhookURL    string `json:"webhookUrl"`
-		TelegramToken string `json:"telegramToken"`
-		TelegramChat  string `json:"telegramChat"`
-		ServerChanKey string `json:"serverChanKey"`
-		ClearTelegram bool   `json:"clearTelegram"`
-		ClearServerCh bool   `json:"clearServerChan"`
+		Enabled       bool              `json:"enabled"`
+		WebhookURL    string            `json:"webhookUrl"`
+		TelegramToken string            `json:"telegramToken"`
+		TelegramChat  string            `json:"telegramChat"`
+		ServerChanKey string            `json:"serverChanKey"`
+		ClearTelegram bool              `json:"clearTelegram"`
+		ClearServerCh bool              `json:"clearServerChan"`
+		Templates     map[string]string `json:"templates"`
 	}
 	if err := decodeBody(r, &in); err != nil {
 		writeErr(w, 400, "请求格式错误")
@@ -161,8 +250,28 @@ func (s *Server) handleSaveNotify(w http.ResponseWriter, r *http.Request) {
 		} else if k := strings.TrimSpace(in.ServerChanKey); k != "" {
 			n.ServerChanKey = k
 		}
+		// Templates: non-empty values are stored, empty values (or values that
+		// equal the default) fall back to the built-in default.
+		merged := map[string]string{}
+		for k, v := range n.Templates {
+			if strings.TrimSpace(v) != "" {
+				merged[k] = v
+			}
+		}
+		for k, v := range in.Templates {
+			v = strings.TrimSpace(v)
+			if v == "" || v == notifyTemplateDefaults[k] {
+				delete(merged, k)
+			} else {
+				merged[k] = v
+			}
+		}
+		if len(merged) == 0 {
+			merged = nil
+		}
+		n.Templates = merged
 	})
-	s.log().Info("notify", "通知设置已更新", map[string]any{"enabled": in.Enabled})
+	s.log().Info("notify", "通知设置已更新", map[string]any{"enabled": in.Enabled, "templates": len(s.cfg().Notify.Templates)})
 	writeJSON(w, 200, map[string]any{"ok": true, "notify": notifyViewOf(s.cfg().Notify)})
 }
 
@@ -175,7 +284,7 @@ func (s *Server) handleNotifyTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "尚未配置任何推送渠道"})
 		return
 	}
-	s.notify("test", "MetaStream 测试通知", "如果你收到这条消息，说明推送配置成功。事件类型：115 登录失效、转存完成/失败、自动计划、求片与订阅、账号即将到期。")
+	s.notifyEvent("test", nil)
 	writeJSON(w, 200, map[string]any{"ok": true, "message": "测试通知已发送，请查看手机/群聊是否收到"})
 }
 
@@ -207,7 +316,10 @@ func (s *Server) notifyExpiringAccounts() {
 		if last == today {
 			continue
 		}
-		s.notify("account.expiring", fmt.Sprintf("账号「%s」即将到期", u.Username),
-			fmt.Sprintf("到期时间：%s，请及时在「系统设置 → 账号管理」续期。", u.ExpireAt.Format("2006-01-02 15:04")))
+		s.notifyEvent("account.expiring", map[string]string{
+			"username": u.Username,
+			"expireAt": u.ExpireAt.Format("2006-01-02 15:04"),
+		})
 	}
 }
+

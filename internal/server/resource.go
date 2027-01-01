@@ -109,6 +109,20 @@ func (s *Server) handleFindResources(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
+	// TMDB relevance calibration: the backends search by plain text, so drop
+	// unrelated hits and sink year-mismatched ones before anything is shown.
+	for ci := range res.Candidates {
+		if !res.Candidates[ci].Checked {
+			continue
+		}
+		kept, dropped := calibrateResources(res.Candidates[ci].Resources, in.Title, in.OriginalTitle, in.Year)
+		if dropped > 0 {
+			s.log().Info("cue", "相关性校准：剔除与 TMDB 元数据不符的结果", map[string]any{
+				"title": in.Title, "dropped": dropped, "kept": len(kept), "requestId": requestIDFrom(r),
+			})
+		}
+		res.Candidates[ci].Resources = kept
+	}
 	// L1 of the content sieve: hide ad / trailer / tiny candidates before the
 	// resource list is shown, so they are never transferred by accident.
 	if n := s.filterFindResultBySieve(res, in.MediaType, s.cfg().Sieve); n > 0 {
@@ -261,6 +275,7 @@ func mergePanSouItems(res *cuegateway.FindResult, items []pansou.Item, title, al
 			LinkExposed:      true,
 			AccessMode:       "pansou",
 			AddedBy:          "PanSou",
+			Source:           "pansou",
 			Priority:         cuegateway.DetectPriority(note),
 		})
 	}
@@ -646,7 +661,7 @@ func (s *Server) transferCore(baseCtx context.Context, r *http.Request, in trans
 		rec.Status, rec.Message = "failed", err.Error()
 		_ = s.st.RecordTransfer(rec)
 		s.log().Error("transfer", "115 转存失败", err, map[string]any{"title": tf.Title, "shareCode": shareCode})
-		s.notify("transfer.failed", "转存失败：《"+tf.Title+"》", pan115.FriendlyShareErr(err).Error())
+		s.notifyEvent("transfer.failed", map[string]string{"title": tf.Title, "error": pan115.FriendlyShareErr(err).Error()})
 		return nil, fmt.Errorf("115 转存失败：%w", pan115.FriendlyShareErr(err))
 	}
 
@@ -655,12 +670,14 @@ func (s *Server) transferCore(baseCtx context.Context, r *http.Request, in trans
 		rec.Status, rec.Message = "failed", err.Error()
 		_ = s.st.RecordTransfer(rec)
 		s.log().Error("transfer", "转存后入库失败", err, map[string]any{"title": tf.Title, "panPath": tf.PanPath})
-		s.notify("transfer.failed", "转存后入库失败：《"+tf.Title+"》", err.Error())
+		s.notifyEvent("transfer.failed", map[string]string{"title": tf.Title, "error": err.Error()})
 		return nil, err
 	}
 	rec.Status, rec.ItemCount = "completed", len(items)
 	_ = s.st.RecordTransfer(rec)
-	s.notify("transfer.completed", "转存完成：《"+tf.Title+"》", fmt.Sprintf("已入库 %d 个文件 · 分类：%s · 目录：%s", len(items), tf.Category, tf.PanPath))
+	s.notifyEvent("transfer.completed", map[string]string{
+		"title": tf.Title, "count": strconv.Itoa(len(items)), "category": tf.Category, "path": tf.PanPath,
+	})
 	s.log().Info("transfer", "115 分享转存完成", map[string]any{
 		"title": tf.Title, "category": tf.Category, "panPath": tf.PanPath,
 		"items": len(items), "resourceId": in.ResourceID,

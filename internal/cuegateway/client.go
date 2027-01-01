@@ -315,6 +315,8 @@ func (c *Client) Find115(ctx context.Context, title, altTitle string, year, tmdb
 			AccessTicket:     ref,
 			AccessMode:       "gateway",
 			AddedBy:          "Cue",
+			Source:           "cue",
+			Year:             it.Year,
 		})
 	}
 	cand := Candidate{

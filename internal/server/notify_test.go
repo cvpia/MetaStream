@@ -43,7 +43,7 @@ func TestNotifyWebhookDelivery(t *testing.T) {
 		d.Config.Notify = store.Notify{Enabled: true, WebhookURL: srv.URL}
 	})
 	s := &Server{st: st}
-	s.notify("test.event", "标题", "正文")
+	s.notifyRaw("test.event", "标题", "正文")
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
@@ -63,7 +63,7 @@ func TestNotifyWebhookDelivery(t *testing.T) {
 
 	// Disabled config delivers nothing.
 	_ = st.Update(func(d *store.Data) { d.Config.Notify.Enabled = false })
-	s.notify("test.disabled", "x", "y")
+	s.notifyRaw("test.disabled", "x", "y")
 	time.Sleep(150 * time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
@@ -207,4 +207,50 @@ func TestTorznabSieveIntegrationComplement(t *testing.T) {
 		t.Fatal("tiny BT candidate should be blocked")
 	}
 	_ = torznab.Item{}
+}
+
+func TestRenderNotifyTemplate(t *testing.T) {
+	title, desp := renderNotifyTemplate("transfer.completed", nil, map[string]string{
+		"title": "沙丘", "count": "3", "path": "/media/沙丘",
+	})
+	if title != "✅ 入库完成：《沙丘》" {
+		t.Fatalf("title = %q", title)
+	}
+	if !strings.Contains(desp, "已入库 3 个文件") || !strings.Contains(desp, "/media/沙丘") {
+		t.Fatalf("desp = %q", desp)
+	}
+	// Custom override wins; unknown vars render empty.
+	custom := map[string]string{"transfer.completed": "自定义 {{title}} {{missing}}"}
+	title2, _ := renderNotifyTemplate("transfer.completed", custom, map[string]string{"title": "沙丘"})
+	if title2 != "自定义 沙丘 " {
+		t.Fatalf("custom title = %q", title2)
+	}
+}
+
+func TestCalibrateResources(t *testing.T) {
+	mk := func(desc string, year int) cuegateway.Resource {
+		return cuegateway.Resource{Description: desc, ResourceDesc: desc, Year: year}
+	}
+	rs := []cuegateway.Resource{
+		mk("Dune.Part.Two.2024.2160p.BluRay", 2024),
+		mk("沙丘2 2024 4K HDR", 0),
+		mk("Totally.Unrelated.Movie.2019.BluRay", 2019),
+		mk("Dune.1984.Theatrical.Cut", 1984), // 同系列老片：年份不符 → 沉底
+		mk("Another.Random.Release", 0),      // 无关键词无年份 → 沉底保留
+	}
+	out, dropped := calibrateResources(rs, "沙丘2", "Dune: Part Two", 2024)
+	if dropped != 1 {
+		t.Fatalf("dropped = %d, want 1", dropped)
+	}
+	if len(out) != 4 {
+		t.Fatalf("kept = %d, want 4", len(out))
+	}
+	if !strings.Contains(out[0].Description, "Part.Two") && !strings.Contains(out[0].Description, "沙丘2") {
+		t.Fatalf("top result = %s", out[0].Description)
+	}
+	// Mismatched-year and keywordless entries must be at the bottom.
+	last := out[len(out)-1]
+	if !strings.Contains(last.Description, "1984") && !strings.Contains(last.Description, "Random") {
+		t.Fatalf("bottom result = %s", last.Description)
+	}
 }

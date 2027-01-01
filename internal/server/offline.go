@@ -223,7 +223,9 @@ func (s *Server) offlinePushCore(baseCtx context.Context, r *http.Request, in tr
 				rec.Status, rec.ItemCount, rec.Message = "completed", len(items), ""
 				_ = s.st.RecordTransfer(rec)
 				s.log().Info("offline", "115 云下载秒下入库完成", map[string]any{"title": title, "items": len(items), "panPath": tf.PanPath})
-				s.notify("transfer.completed", "转存完成：《"+title+"》", fmt.Sprintf("115 云下载秒下，已入库 %d 个文件 · 目录：%s", len(items), tf.PanPath))
+				s.notifyEvent("transfer.completed", map[string]string{
+					"title": title, "count": strconv.Itoa(len(items)), "path": tf.PanPath,
+				})
 				return map[string]any{
 					"ok": true, "completed": true, "folder": tf.RelDir, "panPath": tf.PanPath, "category": tf.Category,
 					"mount": mountDirName(cfg.Mount), "targetCid": targetCID, "items": items, "count": len(items),
@@ -333,7 +335,7 @@ func (s *Server) reconcileOneOffline(ctx context.Context, client *pan115.Client,
 		_ = s.st.RecordTransfer(rec)
 		s.clearOfflineTrackers(rec.ID)
 		log.Printf("[offline] task failed for %s: %s", rec.Title, t.FailReason())
-		s.notify("transfer.failed", "云下载失败：《"+rec.Title+"》", rec.Message)
+		s.notifyEvent("transfer.failed", map[string]string{"title": rec.Title, "error": rec.Message})
 		return
 	}
 
@@ -427,7 +429,9 @@ func (s *Server) reconcileOneOffline(ctx context.Context, client *pan115.Client,
 	_ = s.st.RecordTransfer(rec)
 	s.clearOfflineTrackers(rec.ID)
 	log.Printf("[offline] imported %d videos from cloud download into library: %s", len(items), rec.Title)
-	s.notify("transfer.completed", "云下载完成：《"+rec.Title+"》", fmt.Sprintf("已入库 %d 个文件 · 目录：%s", len(items), rec.PanPath))
+	s.notifyEvent("transfer.completed", map[string]string{
+		"title": rec.Title, "count": strconv.Itoa(len(items)), "path": rec.PanPath,
+	})
 }
 
 func (s *Server) resetOfflineStable(recID int64) {

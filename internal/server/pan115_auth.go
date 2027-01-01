@@ -33,7 +33,7 @@ func (s *Server) markPan115AuthError(err error) {
 		return
 	}
 	s.log().Warn("pan115", "115 网盘登录已失效", map[string]any{"error": err.Error()})
-	s.notify("pan115.expired", "115 网盘登录已失效", pan115LoginRequiredMsg)
+	s.notifyEvent("pan115.expired", nil)
 	s.authMu.Lock()
 	s.pan115AuthNotifiedAt = time.Now()
 	s.authMu.Unlock()

@@ -235,9 +235,9 @@ func (s *Server) processPendingRequests() {
 	}
 	s.log().Info("request", "求片处理完成", map[string]any{"id": next.ID, "title": next.Title, "status": next.Status, "message": next.Message})
 	if next.Status == "done" {
-		s.notify("request.done", "求片已完成：《"+next.Title+"》", next.Message)
+		s.notifyEvent("request.done", map[string]string{"title": next.Title, "message": next.Message})
 	} else {
-		s.notify("request.failed", "求片失败：《"+next.Title+"》", next.Message)
+		s.notifyEvent("request.failed", map[string]string{"title": next.Title, "message": next.Message})
 	}
 }
 
@@ -423,6 +423,6 @@ func (s *Server) processOneSubscription() {
 	}
 	s.log().Info("subscription", "电影订阅检查", map[string]any{"title": next.Title, "status": next.Status, "message": next.Message})
 	if next.Status == "done" {
-		s.notify("subscription.done", "订阅已入库：《"+next.Title+"》", next.Message)
+		s.notifyEvent("subscription.done", map[string]string{"title": next.Title, "message": next.Message})
 	}
 }

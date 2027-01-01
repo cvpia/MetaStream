@@ -914,6 +914,15 @@
     return `<span class="badge blue" title="自动检测画质与音轨">${ICON.chip} ${esc(bits.concat((p.tags || []).slice(0, 2)).join(' · '))}</span>`;
   }
 
+  const SRC_LABELS = { cue: 'Cue 网关', pansou: 'PanSou', bt: 'BT 索引器' };
+  function srcOfResource(r) {
+    if (r.source) return r.source;
+    const ab = String(r.added_by || '');
+    if (ab.startsWith('BT')) return 'bt';
+    if (ab === 'PanSou') return 'pansou';
+    return 'cue';
+  }
+
   function resourceItemHTML(r, c) {
     const kind = resKindOf(r);
     const cloud = kind !== '115';
@@ -926,8 +935,10 @@
     if (r.added_by) metaBits.push(`<span>by ${esc(r.added_by)}</span>`);
     if (r.extraction_code) metaBits.push(`<span>提取码 ${esc(r.extraction_code)}</span>`);
     const kindLabel = kind === 'magnet' ? '磁力链接' : kind === 'ed2k' ? '电驴链接' : '115 网盘';
-    return `<div class="res-item${inlib ? ' in-library' : ''}" data-kind="${kind}">
+    const src = srcOfResource(r);
+    return `<div class="res-item${inlib ? ' in-library' : ''}" data-kind="${kind}" data-src="${esc(src)}">
       <div class="rt">
+        <span class="badge blue" title="来源：${esc(SRC_LABELS[src] || src)}">${ICON.search} ${esc(SRC_LABELS[src] || src)}</span>
         <span class="badge ${cloud ? 'warn' : 'accent'}">${cloud ? ICON.link : ICON.cloud} ${kindLabel}</span>
         ${priorityBadgesHTML(r)}
         ${r.resource_type_display ? `<span class="badge">${esc(r.resource_type_display)}</span>` : ''}
@@ -948,15 +959,26 @@
     </div>`;
   }
 
-  function applyResFilter(layers, kind) {
+  function applyResFilter(layers, kind, src) {
+    kind = kind || layers.dataset.resKind || 'all';
+    src = src || layers.dataset.resSrc || 'all';
+    layers.dataset.resKind = kind;
+    layers.dataset.resSrc = src;
     layers.querySelectorAll('.res-item[data-kind]').forEach((el) => {
       const k = el.dataset.kind;
-      const ok = kind === 'all' || k === kind || (kind === 'cloud' && (k === 'magnet' || k === 'ed2k'));
-      el.style.display = ok ? '' : 'none';
+      const okK = kind === 'all' || k === kind || (kind === 'cloud' && (k === 'magnet' || k === 'ed2k'));
+      const okS = src === 'all' || (el.dataset.src || 'cue') === src;
+      el.style.display = okK && okS ? '' : 'none';
     });
     layers.querySelectorAll('[data-res-filter]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.resFilter === kind);
-      b.classList.toggle('primary', b.dataset.resFilter === kind);
+      const on = b.dataset.resFilter === kind;
+      b.classList.toggle('active', on);
+      b.classList.toggle('primary', on);
+    });
+    layers.querySelectorAll('[data-res-src]').forEach((b) => {
+      const on = b.dataset.resSrc === src;
+      b.classList.toggle('active', on);
+      b.classList.toggle('primary', on);
     });
     layers.querySelectorAll('.cand').forEach((card) => {
       const items = card.querySelectorAll('.res-item[data-kind]');
@@ -993,7 +1015,7 @@
       <aside class="drawer" role="dialog" aria-label="115 与磁力资源">
         <div class="drawer-head">
           <div style="flex:1;min-width:0"><h3 style="margin:0">115 与磁力资源 · ${esc(d.title)}</h3>
-          <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(d.year || '')} · Cue 云端检索网关列出 4K / 杜比视界 / 原盘等磁力资源；仅点击复制 / 115云下载 时才解析真实磁力</div></div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(d.year || '')} · 聚合检索：Cue 网关 / PanSou / BT 索引器，已按 TMDB 元数据校准相关度；仅点击复制 / 115云下载 时才解析真实磁力</div></div>
           <button class="icon-btn" data-close="1" title="关闭">${ICON.x}</button>
         </div>
         <div class="drawer-body" id="drawerBody">
@@ -1002,8 +1024,10 @@
       </aside>`;
     layers.onclick = async (e) => {
       if (e.target.closest('[data-close]')) { closeLayers(); return; }
+      const sl = e.target.closest('[data-res-src]');
+      if (sl) { applyResFilter(layers, layers.dataset.resKind || 'all', sl.dataset.resSrc); return; }
       const fl = e.target.closest('[data-res-filter]');
-      if (fl) { applyResFilter(layers, fl.dataset.resFilter); return; }
+      if (fl) { applyResFilter(layers, fl.dataset.resFilter, layers.dataset.resSrc || 'all'); return; }
       const cp = e.target.closest('[data-res-copy]');
       if (cp && !cp.disabled) {
         cp.disabled = true; const old = cp.innerHTML; cp.innerHTML = '获取中…';
@@ -1068,8 +1092,22 @@
         <button class="btn sm" data-res-filter="ed2k">仅电驴 (${sumEd2k})</button>
         <button class="btn sm" data-res-filter="cloud">云下载 (${sumMag + sumEd2k})</button>
         <span style="font-size:11.5px;color:var(--muted);margin-left:auto">搜索词：<code>${esc(res.query || d.title)}</code></span>
-      </div>
-      <div style="font-size:12px;color:var(--muted);margin:-6px 0 12px">${esc(quotaText)}</div>`;
+      </div>`;
+      // 来源分组：Cue / PanSou / BT 索引器（只显示有结果的来源）
+      const srcCounts = { cue: 0, pansou: 0, bt: 0 };
+      let srcTotal = 0;
+      res.candidates.forEach((c) => (c.resources || []).forEach((r) => {
+        const s = srcOfResource(r);
+        if (srcCounts[s] !== undefined) { srcCounts[s]++; srcTotal++; }
+      }));
+      if (srcTotal > 0) {
+        const srcBtns = [['all', `全部来源 (${srcTotal})`], ...Object.keys(srcCounts).filter((k) => srcCounts[k] > 0).map((k) => [k, `${SRC_LABELS[k]} (${srcCounts[k]})`])];
+        html += `<div class="kv-line" style="flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px">
+          <span style="font-size:11.5px;color:var(--muted)">按来源：</span>
+          ${srcBtns.map(([k, label], i) => `<button class="btn sm ${i === 0 ? 'primary' : ''}" data-res-src="${k}">${esc(label)}</button>`).join('')}
+        </div>`;
+      }
+      html += `<div style="font-size:12px;color:var(--muted);margin:-6px 0 12px">${esc(quotaText)}</div>`;
       html += res.candidates.map((c) => {
         const m = c.movie;
         let resHtml;
@@ -3129,6 +3167,20 @@
             <button class="btn" id="btnNfTest">${ICON.alert} 发送测试通知</button>
             <span id="nfResult"></span>
           </div>
+          <hr class="hr">
+          <div class="fb-title" style="font-size:12px;color:var(--muted);margin-bottom:8px">通知模板（参考 MoviePilot · 首行 = 推送标题，其余 = 正文，变量写 <code>{{变量名}}</code>）</div>
+          <div class="form-grid">
+            ${(nf.events || []).map((ev) => `
+            <div class="field" style="grid-column:1/-1">
+              <label style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${esc(ev.label)}
+                <span class="hint" style="margin:0">可用变量：${esc(ev.vars)}</span>
+                ${(nf.templates && nf.templates[ev.event] !== (nf.templateDefaults && nf.templateDefaults[ev.event])) ? '<span class="badge accent">已自定义</span>' : `<span class="badge">默认模板</span>`}
+                <a href="javascript:void 0" data-nf-reset="${esc(ev.event)}" style="margin-left:auto;font-size:11.5px">恢复默认</a>
+              </label>
+              <textarea class="input" id="nfTpl-${esc(ev.event)}" rows="3" style="font-family:inherit;resize:vertical">${esc((nf.templates && nf.templates[ev.event]) || '')}</textarea>
+            </div>`).join('')}
+          </div>
+          <div class="hint">变量不存在的位置会替换为空；改完记得点上方「保存通知设置」。</div>
         </section>
 
         <!-- 内容筛选（广告 / 小体积视频拦截） -->
@@ -3799,12 +3851,18 @@
     if (nfSaveBtn) nfSaveBtn.addEventListener('click', async () => {
       const box = $('#nfResult');
       try {
+        const templates = {};
+        (nf.events || []).forEach((ev) => {
+          const ta = $(`#nfTpl-${ev.event}`);
+          if (ta) templates[ev.event] = ta.value;
+        });
         const res = await api('/api/settings/notify', { method: 'POST', body: {
           enabled: $('#setNfEnabled').checked,
           webhookUrl: $('#setNfWebhook').value.trim(),
           telegramToken: $('#setNfTgToken').value.trim(),
           telegramChat: $('#setNfTgChat').value.trim(),
           serverChanKey: $('#setNfScKey').value.trim(),
+          templates,
         } });
         if (res.notify) S.boot.notify = res.notify;
         $('#setNfTgToken').value = ''; $('#setNfScKey').value = '';
@@ -3819,6 +3877,17 @@
         const res = await api('/api/settings/notify/test', { method: 'POST', body: {} });
         box.innerHTML = res.ok ? `<span class="test-result ok">${esc(res.message || '已发送')}</span>` : `<span class="test-result err">${esc(res.error || '发送失败')}</span>`;
       } catch (e) { box.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; }
+    });
+    const nfPane = $('[data-pane="notify"]');
+    if (nfPane) nfPane.addEventListener('click', (e) => {
+      const rst = e.target.closest('[data-nf-reset]');
+      if (!rst) return;
+      const ev = rst.getAttribute('data-nf-reset');
+      const ta = $(`#nfTpl-${ev}`);
+      if (ta && nf.templateDefaults && nf.templateDefaults[ev] != null) {
+        ta.value = nf.templateDefaults[ev];
+        toast('已恢复默认模板，记得保存', 'ok', 2400);
+      }
     });
 
     /* ----- content sieve ----- */

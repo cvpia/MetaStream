@@ -105,6 +105,7 @@ func (s *Server) searchIndexers(ctx context.Context, title, altTitle, mediaType 
 					FileSize:  humanBytes(it.Size),
 					LinkExposed: true, AccessMode: "torznab",
 					AddedBy:  "BT·" + o.ix.Name,
+					Source:   "bt",
 					Priority: cuegateway.DetectPriority(it.Title),
 				},
 				seeders: it.Seeders,

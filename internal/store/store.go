@@ -233,6 +233,10 @@ type Notify struct {
 	TelegramToken string `json:"telegramToken,omitempty"`
 	TelegramChat  string `json:"telegramChat,omitempty"`
 	ServerChanKey string `json:"serverChanKey,omitempty"`
+	// Templates maps event → custom message template (first line = title,
+	// remainder = body, {{var}} placeholders). Events without an entry use the
+	// built-in defaults.
+	Templates map[string]string `json:"templates,omitempty"`
 }
 
 // Sieve configures the content filter that keeps ads / trailers / tiny sample

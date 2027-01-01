@@ -71,6 +71,12 @@ type Resource struct {
 	AccessEndpoint   string        `json:"access_endpoint,omitempty"`
 	AddedBy          string        `json:"added_by"`
 	AddedAt          string        `json:"added_at"`
+	// Source marks which search backend produced this resource so the UI can
+	// group them: "cue" (Cue 网关), "pansou", "bt" (BT 索引器).
+	Source           string        `json:"source,omitempty"`
+	// Year is the release year reported by the backend (0 = unknown); used by
+	// the TMDB-based relevance calibration.
+	Year             int           `json:"year,omitempty"`
 	InLibrary        bool          `json:"in_library,omitempty"`
 	InLibraryExact   bool          `json:"in_library_exact,omitempty"`
 	InLibraryNote    string        `json:"in_library_note,omitempty"`
