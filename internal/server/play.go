@@ -836,7 +836,7 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	enc := media.ResolveEncoder(cfg.Play.HWCache, cfg.Play.Encoder)
-	if v := q.Get("enc"); v == "auto" || v == "nvenc" || v == "qsv" || v == "amf" || v == "videotoolbox" || v == "software" {
+	if v := q.Get("enc"); v == "auto" || v == "nvenc" || v == "qsv" || v == "vaapi" || v == "amf" || v == "videotoolbox" || v == "software" {
 		enc = media.ResolveEncoder(cfg.Play.HWCache, v)
 	}
 
@@ -915,6 +915,7 @@ func (s *Server) handlePlayStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.Play.HWCache != nil {
 		base.QSVDevice = cfg.Play.HWCache.QSVDevice
+		base.VAAPIDevice = cfg.Play.HWCache.VAAPIDevice
 	}
 	// attemptsForAudio builds an ordered fallback list for one audio track:
 	// lossless remux first, then libplacebo GPU tone-map transcode, then CPU

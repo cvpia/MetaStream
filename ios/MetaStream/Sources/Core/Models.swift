@@ -1060,6 +1060,28 @@ struct SubSearchResponse: Codable {
     var message: String?
 }
 
+struct SubTrack: Codable, Identifiable {
+    var index: Int = 0
+    var codec: String?
+    var lang: String?
+    var title: String?
+    var usable: Bool = true
+    var id: Int { index }
+
+    var display: String {
+        var bits: [String] = []
+        if let l = lang, !l.isEmpty { bits.append(l) }
+        if let t = title, !t.isEmpty { bits.append(t) }
+        if bits.isEmpty, let c = codec, !c.isEmpty { bits.append(c) }
+        return bits.isEmpty ? "字幕轨 \(index + 1)" : bits.joined(separator: " · ")
+    }
+}
+
+struct SubTrackList: Codable {
+    var tracks: [SubTrack] = []
+    var probing: Bool = false
+}
+
 struct SubResult: Codable, Identifiable {
     var fileId: Int64 = 0
     var fileName: String = ""

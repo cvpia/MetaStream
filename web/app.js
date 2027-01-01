@@ -66,7 +66,7 @@
 
   const MODE_LABEL = { direct: '直接播放 · 302', remux: '转封装 · 无损', transcode: '硬件转码' };
   const QLABEL = { original: '原画', '1080': '1080P', '720': '720P', '480': '480P' };
-  const ENC_LABEL = { nvenc: 'NVIDIA NVENC', qsv: 'Intel QSV', amf: 'AMD AMF', videotoolbox: 'VideoToolbox', software: '软件编码 x264' };
+  const ENC_LABEL = { nvenc: 'NVIDIA NVENC', qsv: 'Intel QSV', vaapi: 'VAAPI', amf: 'AMD AMF', videotoolbox: 'VideoToolbox', software: '软件编码 x264' };
 
   const fmtSize = (b) => {
     b = Number(b) || 0;
@@ -2890,7 +2890,7 @@
       return `<div class="empty-state" style="padding:28px 16px">${ICON.chip}<div class="t">${esc(hw.message || '未找到 ffmpeg')}</div>
         <div class="d">已内置 ffmpeg，出现此提示说明解压或执行失败。请检查数据目录的 bin 子目录是否可写，或查看服务端日志。</div></div>`;
     }
-    const encKeys = [['nvenc', 'NVIDIA NVENC（独显）'], ['qsv', 'Intel Quick Sync（核显/Arc）'], ['amf', 'AMD AMF（独显/核显）'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 libx264']];
+    const encKeys = [['nvenc', 'NVIDIA NVENC（独显）'], ['qsv', 'Intel Quick Sync（核显/Arc）'], ['vaapi', 'VAAPI（Intel/AMD 核显）'], ['amf', 'AMD AMF（独显/核显）'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 libx264']];
     const encs = hw.encoders || {};
     const gpus = hw.gpus || [];
     const driNodes = hw.driNodes || [];
@@ -3300,7 +3300,7 @@
               <div class="hint" style="margin-bottom:10px">已内置 ffmpeg / ffprobe（启动时自动解压到数据目录 bin，无需填写路径）。自动模式优先独显 NVENC，其次核显 QSV / AMF，不可用时自动回退。</div>
               <div class="form-grid">
                 <div class="field"><label>硬件编码器</label><select class="select" id="setPlEncoder">
-                  ${selOpt([['auto', '自动选择（推荐）'], ['nvenc', 'NVIDIA NVENC'], ['qsv', 'Intel Quick Sync (QSV)'], ['amf', 'AMD AMF'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 x264（兼容优先）']], pl.encoder || 'auto')}
+                  ${selOpt([['auto', '自动选择（推荐）'], ['nvenc', 'NVIDIA NVENC'], ['qsv', 'Intel Quick Sync (QSV)'], ['vaapi', 'VAAPI (Intel/AMD 核显)'], ['amf', 'AMD AMF'], ['videotoolbox', 'Apple VideoToolbox'], ['software', '软件编码 x264（兼容优先）']], pl.encoder || 'auto')}
                 </select></div>
                 <div class="field"><label>转码画质上限</label><select class="select" id="setPlQuality">
                   ${selOpt([['original', '原画（不缩放）'], ['1080', '1080P'], ['720', '720P'], ['480', '480P']], pl.quality || '1080')}

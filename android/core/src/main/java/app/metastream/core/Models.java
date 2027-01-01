@@ -700,6 +700,19 @@ public final class Models {
         public boolean cached;
     }
 
+    public static class SubTrackList {
+        public List<SubTrack> tracks = new ArrayList<>();
+        public boolean probing;
+    }
+
+    public static class SubTrack {
+        public int index;
+        public String codec = "";
+        public String lang = "";
+        public String title = "";
+        public boolean usable = true;
+    }
+
     public static class AutoPlanHistoryItem {
         public String title = "";
         public String ruleName = "";

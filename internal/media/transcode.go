@@ -18,6 +18,8 @@ func EncoderName(key string) string {
 		return "h264_qsv"
 	case "amf":
 		return "h264_amf"
+	case "vaapi":
+		return "h264_vaapi"
 	case "videotoolbox":
 		return "h264_videotoolbox"
 	default:
@@ -34,6 +36,8 @@ func EncoderLabel(key string) string {
 		return "Intel Quick Sync (QSV)"
 	case "amf":
 		return "AMD AMF"
+	case "vaapi":
+		return "VAAPI (Intel/AMD 核显)"
 	case "videotoolbox":
 		return "Apple VideoToolbox"
 	default:
@@ -77,6 +81,7 @@ type StreamOptions struct {
 	AudioIndex int      // selected audio stream index (0-based)
 	PreInput   []string // extra input options placed right before -i (e.g. -f dvdvideo)
 	QSVDevice  string   // Linux render node (e.g. /dev/dri/renderD128) for explicit VAAPI->QSV hwupload pipeline
+	VAAPIDevice string  // Linux render node for the pure VAAPI pipeline (CPU decode -> hwupload -> h264_vaapi)
 	// ToneMapEngine selects the HDR→SDR filter chain: "" / "libplacebo" uses
 	// GPU Vulkan tone mapping (handles Dolby Vision incl. Profile 5, fast),
 	// "zscale" keeps the legacy CPU zscale+tonemap chain as a fallback.
@@ -114,6 +119,10 @@ func videoEncodeArgs(encoder string) []string {
 	case "amf":
 		return []string{"-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "22", "-qp_p", "24",
 			"-profile:v", "high", "-pix_fmt", "yuv420p"}
+	case "vaapi":
+		// h264_vaapi only accepts hardware frames (hwupload feeds them), uses
+		// QP rate control like QSV's verified -q:v path.
+		return []string{"-c:v", "h264_vaapi", "-qp", "23", "-profile:v", "high"}
 	case "videotoolbox":
 		return []string{"-c:v", "h264_videotoolbox", "-b:v", "8000k", "-maxrate", "10000k", "-pix_fmt", "yuv420p"}
 	default:
@@ -133,6 +142,18 @@ func BuildStreamArgs(o StreamOptions) []string {
 	// (and falls back to zscale on failure, which lands here).
 	linuxQSVUpload := o.Mode == ModeTranscode && o.Encoder == "qsv" &&
 		strings.HasPrefix(o.QSVDevice, "/dev/dri/") && !usePlacebo
+	// vaapiUpload is the pure VAAPI pipeline: CPU decode -> software filters
+	// (scale / zscale / libplacebo) -> hwupload -> h264_vaapi. Unlike QSV it
+	// also tolerates libplacebo on top (placebo emits software frames which
+	// hwupload accepts), so no special-casing of the tone-map engine is needed.
+	vaapiUpload := o.Mode == ModeTranscode && o.Encoder == "vaapi" &&
+		strings.HasPrefix(o.VAAPIDevice, "/dev/dri/")
+	if vaapiUpload {
+		args = append(args,
+			"-init_hw_device", "vaapi=va:"+o.VAAPIDevice,
+			"-filter_hw_device", "va",
+		)
+	}
 	if linuxQSVUpload {
 		args = append(args,
 			"-init_hw_device", "vaapi=qsvva:"+o.QSVDevice,
@@ -264,6 +285,9 @@ func BuildStreamArgs(o StreamOptions) []string {
 			}
 		}
 		if linuxQSVUpload {
+			vf = append(vf, "format=nv12", "hwupload")
+		}
+		if vaapiUpload {
 			vf = append(vf, "format=nv12", "hwupload")
 		}
 		if len(vf) > 0 {

@@ -361,6 +361,43 @@ public class MetaApi {
         return api.post("/api/subtitles/download", b, Models.SubtitleData.class);
     }
 
+    public Models.SubTrackList subTracks(String id) throws ApiException {
+        return api.get("/api/play/" + enc(id) + "/subtitles", null, Models.SubTrackList.class);
+    }
+
+    // subExtractVtt polls the extraction endpoint until the WebVTT is ready
+    // (202 running → wait → retry), reporting progress through the callback.
+    public String subExtractVtt(String id, int idx, java.util.function.Consumer<String> progress) throws ApiException {
+        String path = "/api/play/" + enc(id) + "/subtitles/" + idx + "/vtt";
+        while (true) {
+            String body = api.call("GET", path, null, null);
+            String trimmed = body == null ? "" : body.trim();
+            if (trimmed.startsWith("{")) {
+                com.google.gson.JsonObject o;
+                try {
+                    o = api.gson.fromJson(trimmed, com.google.gson.JsonObject.class);
+                } catch (RuntimeException je) {
+                    return body; // not status JSON — serve as text
+                }
+                if (o != null && o.has("status") && "running".equals(o.get("status").getAsString())) {
+                    if (progress != null) {
+                        progress.accept(o.has("message") && !o.get("message").isJsonNull()
+                                ? o.get("message").getAsString() : "字幕提取中…");
+                    }
+                    try {
+                        Thread.sleep(3000);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new ApiException("字幕提取已取消", 499, false, false, false);
+                    }
+                    continue;
+                }
+                return body;
+            }
+            return body;
+        }
+    }
+
     public Models.SubtitleData subFetchUrl(String url) throws ApiException {
         Map<String, Object> b = new LinkedHashMap<>();
         b.put("url", url);

@@ -165,6 +165,10 @@ public class PlayerActivity extends AppCompatActivity {
     // subtitles sheet state
     private Boolean subKeyConfigured = null;
     private List<Models.SubResult> subResults = null;
+    // server-extracted embedded subtitle tracks: null = not started, FALSE = loading, TRUE = loaded
+    private Boolean srvSubTracksLoaded = null;
+    private List<Models.SubTrack> srvSubTracks = null;
+    private int srvExtractingIdx = -1;
     private String subMessage = "";
     private boolean subSearching = false;
     private String subQuery = "";
@@ -375,6 +379,9 @@ public class PlayerActivity extends AppCompatActivity {
         nextIcon.setVisibility(View.GONE);
         subKeyConfigured = null;
         subResults = null;
+        srvSubTracksLoaded = null;
+        srvSubTracks = null;
+        srvExtractingIdx = -1;
         subMessage = "";
         subSearching = false;
         subQuery = "";
@@ -2450,6 +2457,36 @@ public class PlayerActivity extends AppCompatActivity {
             sheetBody.addView(tf);
         }
 
+        // server-extracted embedded subtitle tracks
+        pSection("内封字幕轨（服务器提取）");
+        if (Boolean.TRUE.equals(srvSubTracksLoaded) && srvSubTracks != null && !srvSubTracks.isEmpty()) {
+            Widgets.Flow sf = pFlow();
+            SubtitleCtl subs2 = controller.subs;
+            for (final Models.SubTrack t : srvSubTracks) {
+                final String lbl = srvTrackLabel(t);
+                boolean on = SubtitleCtl.MODE_FILE.equals(subs2.mode) && lbl.equals(subs2.label);
+                sf.addView(pChip(t.usable ? lbl : lbl + " · 图形", on, v -> {
+                    if (!t.usable) {
+                        showToast("图形字幕（PGS/VOB）无法提取为文本字幕");
+                        return;
+                    }
+                    extractServerSub(t, lbl);
+                }));
+            }
+            sheetBody.addView(sf);
+            if (srvExtractingIdx >= 0) {
+                pNote("正在提取字幕轨（首次需读取整个文件，视文件大小可能需要几分钟），完成后自动加载…");
+            } else {
+                pNote("点击轨道即提取并加载；结果永久缓存，之后秒开。");
+            }
+        } else if (Boolean.TRUE.equals(srvSubTracksLoaded)) {
+            pNote("该影片没有可提取的内封文本字幕轨。");
+        } else if (Boolean.FALSE.equals(srvSubTracksLoaded)) {
+            pNote("正在读取内封字幕轨列表…");
+        } else {
+            loadSrvSubTracks();
+        }
+
         // online search
         pSection("在线搜索字幕（OpenSubtitles）");
         if (Boolean.FALSE.equals(subKeyConfigured)) {
@@ -2566,8 +2603,61 @@ public class PlayerActivity extends AppCompatActivity {
         pNote("支持 SRT / ASS / SSA / VTT 文本字幕与 ZIP 压缩包；RAR 请解压后导入。自动识别 UTF-8 / UTF-16 / GB18030 编码。");
     }
 
-    private void saveSubKey(String key) {
-        if (key == null || key.trim().isEmpty()) {
+    private String srvTrackLabel(Models.SubTrack t) {
+        List<String> bits = new ArrayList<>();
+        if (!isEmpty(t.lang)) bits.add(t.lang);
+        if (!isEmpty(t.title)) bits.add(t.title);
+        if (bits.isEmpty() && !isEmpty(t.codec)) bits.add(t.codec);
+        String j = Fmt.joinNonEmpty(" · ", bits);
+        return j.isEmpty() ? ("字幕轨 " + (t.index + 1)) : j;
+    }
+
+    private void loadSrvSubTracks() {
+        srvSubTracksLoaded = Boolean.FALSE; // loading
+        core.async(() -> controller.subs.serverTracks(), new Core.Cb<Models.SubTrackList>() {
+            @Override
+            public void ok(Models.SubTrackList v) {
+                srvSubTracksLoaded = Boolean.TRUE;
+                srvSubTracks = v == null ? null : v.tracks;
+                if ("subs".equals(sheetType)) rebuildSheet();
+            }
+
+            @Override
+            public void fail(ApiException e) {
+                srvSubTracksLoaded = Boolean.TRUE;
+                srvSubTracks = null;
+            }
+        });
+    }
+
+    private void extractServerSub(Models.SubTrack t, String label) {
+        if (srvExtractingIdx >= 0) {
+            showToast("已有字幕轨在提取中，请稍候");
+            return;
+        }
+        srvExtractingIdx = t.index;
+        rebuildSheet();
+        core.async(() -> {
+            controller.subs.useServerTrack(t.index, label, null);
+            return true;
+        }, new Core.Cb<Boolean>() {
+            @Override
+            public void ok(Boolean v) {
+                srvExtractingIdx = -1;
+                showToast("内封字幕已加载：" + label);
+                rebuildSheet();
+            }
+
+            @Override
+            public void fail(ApiException e) {
+                srvExtractingIdx = -1;
+                showToast("字幕提取失败：" + Ui.errText(e));
+                rebuildSheet();
+            }
+        });
+    }
+
+    private void saveSubKey(String key) {        if (key == null || key.trim().isEmpty()) {
             showToast("请输入 OpenSubtitles API Key");
             return;
         }

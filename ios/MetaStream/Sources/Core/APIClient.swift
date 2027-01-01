@@ -451,6 +451,32 @@ final class MetaAPI {
         try await api.post("/api/subtitles/fetch-url", SubtitleData.self, body: ["url": url])
     }
 
+    func subTracks(id: String) async throws -> SubTrackList {
+        try await api.get("/api/play/\(MetaAPI.enc(id))/subtitles", SubTrackList.self)
+    }
+
+    // subExtractVtt polls the extraction endpoint until the WebVTT is ready
+    // (202 running → wait → retry), reporting progress through the callback.
+    func subExtractVtt(id: String, idx: Int, progress: ((String) -> Void)? = nil) async throws -> String {
+        let path = "/api/play/\(MetaAPI.enc(id))/subtitles/\(idx)/vtt"
+        while true {
+            let data = try await api.getData(pathOrUrl: path)
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw ApiError(message: "字幕数据无效", code: 500)
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("{"),
+               let jd = trimmed.data(using: .utf8),
+               let o = try? JSONSerialization.jsonObject(with: jd) as? [String: Any],
+               (o["status"] as? String) == "running" {
+                progress?(o["message"] as? String ?? "字幕提取中…")
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+                continue
+            }
+            return text
+        }
+    }
+
     // Library
     func library(_ query: [String: String]) async throws -> LibraryResponse { try await api.get("/api/library", query: query, LibraryResponse.self) }
     func libraryStatus() async throws -> LibStatus { try await api.get("/api/library/status", LibStatus.self) }

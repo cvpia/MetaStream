@@ -530,6 +530,10 @@ struct PlayerScreen: View {
     @State private var subSearchMsg = ""
     @State private var subUrlInput = ""
     @State private var subSearchMode = "auto"
+    @State private var srvSubTracks: [SubTrack]? = nil
+    @State private var srvTracksLoaded = false
+    @State private var srvExtracting: Int? = nil
+    @State private var srvMsg = ""
 
     private var subtitlesSheet: some View {
         let sub = controller.subs!
@@ -561,6 +565,37 @@ struct PlayerScreen: View {
                             }
                         }
                     }
+                }
+            }
+
+            Section("内封字幕轨（服务器提取）") {
+                if srvSubTracks != nil && !(srvSubTracks ?? []).isEmpty {
+                    ForEach(srvSubTracks ?? []) { t in
+                        Button {
+                            if t.usable { extractSrvTrack(t) }
+                            else { srvMsg = "图形字幕（PGS/VOB）无法提取为文本字幕" }
+                        } label: {
+                            HStack {
+                                Text(t.usable ? t.display : t.display + " · 图形")
+                                    .foregroundColor(t.usable ? .white : Color.gray)
+                                Spacer()
+                                if srvExtracting == t.index {
+                                    ProgressView().controlSize(.small)
+                                } else if sub.mode == SubtitleController.modeFile && sub.label == t.display {
+                                    Image(systemName: "checkmark").foregroundColor(Color(hex: "#00C8A0"))
+                                }
+                            }
+                        }
+                    }
+                    Text(srvMsg.isEmpty ? "点击轨道即提取并加载；结果缓存后秒开。" : srvMsg)
+                        .font(.caption).foregroundColor(Color.gray)
+                } else if srvTracksLoaded {
+                    Text("该影片没有可提取的内封文本字幕轨。").font(.caption).foregroundColor(Color.gray)
+                } else if srvExtracting != nil {
+                    Text(srvMsg.isEmpty ? "正在提取…" : srvMsg).font(.caption).foregroundColor(Color.gray)
+                } else {
+                    Text("正在读取内封字幕轨列表…").font(.caption).foregroundColor(Color.gray)
+                        .onAppear { loadSrvTracks() }
                 }
             }
 
@@ -790,6 +825,43 @@ struct PlayerScreen: View {
                 showBanner("截图失败，请稍后再试")
             }
             try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    private func loadSrvTracks() {
+        guard !srvTracksLoaded else { return }
+        srvTracksLoaded = true
+        Task {
+            do {
+                let res = try await state.meta.subTracks(id: controller.id)
+                srvSubTracks = res.tracks
+            } catch {
+                srvSubTracks = nil
+            }
+        }
+    }
+
+    private func extractSrvTrack(_ t: SubTrack) {
+        guard srvExtracting == nil, let sub = controller.subs else { return }
+        srvExtracting = t.index
+        srvMsg = "正在提取，首次需读取整个文件（视大小可能需要几分钟）…"
+        let label = t.display
+        Task {
+            do {
+                let vtt = try await state.meta.subExtractVtt(id: controller.id, idx: t.index) { msg in
+                    DispatchQueue.main.async { if srvExtracting == t.index { srvMsg = msg } }
+                }
+                try sub.applyRawText(vtt, name: label, labelText: label)
+                await MainActor.run {
+                    srvExtracting = nil
+                    srvMsg = "内封字幕已加载并自动记忆"
+                    controller.objectWillChange.send()
+                }
+            } catch let e as ApiError {
+                await MainActor.run { srvExtracting = nil; srvMsg = e.message }
+            } catch {
+                await MainActor.run { srvExtracting = nil; srvMsg = "字幕提取失败" }
+            }
         }
     }
 

@@ -134,6 +134,7 @@ type HWCache struct {
 	Platform      string          `json:"platform,omitempty"`
 	DRINodes      []string        `json:"driNodes,omitempty"`  // Linux /dev/dri/renderD* render nodes visible to the process
 	QSVDevice     string          `json:"qsvDevice,omitempty"` // render node when QSV requires explicit VAAPI->QSV upload pipeline
+	VAAPIDevice   string          `json:"vaapiDevice,omitempty"` // render node when the pure VAAPI encoder (h264_vaapi) is available
 }
 
 // Play holds playback / transcoding configuration.

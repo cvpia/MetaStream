@@ -152,7 +152,7 @@
     let cues = [], rawText = '', fileName = '', label = '', offset = 0;
     let mode = ''; // '' (off) | 'file' (custom track) | 'embedded' (native track)
     let embIndex = -1;
-    let trackEl = null, blobUrl = '', syncTimer = null;
+    let trackEl = null, blobUrl = '', syncTimer = null, serverGen = 0;
 
     function loadSaved() {
       try { return JSON.parse(localStorage.getItem(storeKey) || 'null'); } catch (e) { return null; }
@@ -307,6 +307,34 @@
         mode = 'embedded'; embIndex = Number(idx) || 0;
         refresh();
       },
+      async serverTracks() {
+        const res = await api('/api/play/' + encodeURIComponent(opts.itemId) + '/subtitles');
+        return (res && res.tracks) || [];
+      },
+      // useServerTrack fetches the server-extracted WebVTT (polling while the
+      // background extraction runs) and loads it through the same pipeline as
+      // a local file, so time-shift / offset handling applies unchanged.
+      async useServerTrack(idx, labelText, onProgress) {
+        const base = '/api/play/' + encodeURIComponent(opts.itemId) + '/subtitles/' + Number(idx) + '/vtt';
+        const gen = ++serverGen;
+        for (;;) {
+          const res = await fetch(base, { credentials: 'same-origin' });
+          if (gen !== serverGen) return;
+          if (res.status === 202) {
+            const j = await res.json().catch(() => ({}));
+            if (onProgress) onProgress(j.message || '字幕提取中…');
+            await new Promise((r2) => setTimeout(r2, 3000));
+            continue;
+          }
+          if (!res.ok) {
+            const j = await res.json().catch(() => null);
+            throw new Error((j && j.error) || ('字幕提取失败 (' + res.status + ')'));
+          }
+          const text = await res.text();
+          applyRaw(text, labelText || ('内封字幕轨 ' + (Number(idx) + 1)), labelText);
+          return;
+        }
+      },
       setOffset(v) {
         offset = Math.round((Number(v) || 0) * 10) / 10;
         refresh();
@@ -324,6 +352,7 @@
       },
       destroy() {
         clearTimeout(syncTimer);
+        serverGen++; // cancel any pending server-track polling
         if (trackEl && trackEl.parentNode) trackEl.parentNode.removeChild(trackEl);
         if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (e) {} blobUrl = ''; }
       },
@@ -350,9 +379,26 @@
     const tv = !!cfg.tv;
     const apiFn = cfg.api || (window.MS && window.MS.shared && window.MS.shared.api);
     const tf = tv ? 'data-tv-focus tabindex="-1"' : '';
-    const st = cfg.state || { q: '', lang: 'zh-CN,zh-TW,en', mode: 'auto', results: [], total: 0, keyConfigured: null, message: '' };
+    const st = cfg.state || { q: '', lang: 'zh-CN,zh-TW,en', mode: 'auto', results: [], total: 0, keyConfigured: null, message: '', serverTracks: null };
     cfg.state = st;
-    let searching = false, applyingFid = 0, mounted = true;
+    let searching = false, applyingFid = 0, mounted = true, extractingIdx = -1;
+
+    function srvTrackLabel(t) {
+      const bits = [];
+      if (t.lang) bits.push(t.lang);
+      if (t.title) bits.push(t.title);
+      if (!bits.length && t.codec) bits.push(t.codec);
+      return bits.join(' · ') || ('字幕轨 ' + (Number(t.index) + 1));
+    }
+
+    // Fetch the embedded-track listing once per panel session.
+    if (st.serverTracks === undefined || st.serverTracks === null) {
+      st.serverTracks = null;
+      ctl.serverTracks().then((t) => {
+        st.serverTracks = t || [];
+        if (mounted && (st.serverTracks || []).length) render();
+      }).catch(() => { st.serverTracks = []; });
+    }
 
     function render() {
       if (!mounted) return;
@@ -374,6 +420,9 @@
           ${cs.active ? `<div class="msub-actions"><button class="msub-btn sm ghost" ${tf} data-msub="off">关闭字幕</button></div>` : ''}
           ${emb.length ? `<div class="msub-sec">内嵌字幕轨</div><div class="msub-chips">
             ${emb.map((t) => `<button class="msub-btn sm ${cs.mode === 'embedded' ? '' : 'ghost'}" ${tf} data-msub="emb" data-idx="${t.index}">${esc(t.label)}</button>`).join('')}
+          </div>` : ''}
+          ${(st.serverTracks && st.serverTracks.length) ? `<div class="msub-sec">内封字幕轨（服务器自动提取）</div><div class="msub-chips">
+            ${st.serverTracks.map((t) => `<button class="msub-btn sm ${extractingIdx === t.index ? 'loading' : 'ghost'}" ${tf} data-msub="srvsub" data-idx="${t.index}" data-label="${esc(srvTrackLabel(t))}" ${!t.usable ? 'disabled title="图形字幕（PGS/VOB），无法提取为文本"' : ''}>${esc(srvTrackLabel(t))}${t.usable ? '' : ' · 图形'}</button>`).join('')}
           </div>` : ''}
         </div>
 
@@ -495,6 +544,26 @@
       const act = b.dataset.msub;
       if (act === 'off') { ctl.disable(); render(); toast('已关闭字幕', 'info', 1500); return; }
       if (act === 'emb') { ctl.useEmbedded(Number(b.dataset.idx) || 0); render(); toast('已切换内嵌字幕', 'ok', 1500); return; }
+      if (act === 'srvsub') {
+        const idx = Number(b.dataset.idx) || 0;
+        const label = b.dataset.label || '';
+        extractingIdx = idx;
+        setMsg('正在提取内封字幕，首次需要读取整个文件，请保持本页打开…', '');
+        render();
+        ctl.useServerTrack(idx, label, (m) => setMsg(m || '字幕提取中…', '')).then(() => {
+          if (!mounted) return;
+          extractingIdx = -1;
+          setMsg('内封字幕已加载并自动记忆', 'ok');
+          render();
+          if (cfg.onApplied) { try { cfg.onApplied(ctl.state()); } catch (err) {} }
+        }).catch((err) => {
+          if (!mounted) return;
+          extractingIdx = -1;
+          setMsg(err.message || '内封字幕提取失败', 'err');
+          render();
+        });
+        return;
+      }
       if (act === 'step') {
         const d = Number(b.dataset.d) || 0;
         ctl.setOffset(d === 0 ? 0 : ctl.state().offset + d);

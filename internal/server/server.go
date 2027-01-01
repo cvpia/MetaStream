@@ -344,6 +344,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/offline/push", s.handleOfflinePush)
 
 	s.mux.HandleFunc("GET /api/play/{id}/subtitles/search", s.handleSubSearch)
+	s.mux.HandleFunc("GET /api/play/{id}/subtitles", s.handleSubTracks)
+	s.mux.HandleFunc("GET /api/play/{id}/subtitles/{sidx}/vtt", s.handleSubExtract)
 	s.mux.HandleFunc("POST /api/subtitles/download", s.handleSubDownload)
 	s.mux.HandleFunc("POST /api/subtitles/fetch-url", s.handleSubFetchURL)
 	s.mux.HandleFunc("POST /api/subtitle/config", s.handleSaveSubConfig)

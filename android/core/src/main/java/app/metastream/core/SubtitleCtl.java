@@ -195,6 +195,19 @@ public class SubtitleCtl {
         notifyChanged();
     }
 
+    /** Progress callback while the server extracts an embedded subtitle track. */
+    public interface TrackProgress { void onProgress(String msg); }
+
+    public Models.SubTrackList serverTracks() throws ApiException {
+        return core.meta.subTracks(itemId);
+    }
+
+    public void useServerTrack(int idx, String labelText, TrackProgress progress) throws ApiException {
+        String vtt = core.meta.subExtractVtt(itemId, idx, progress == null ? null : progress::onProgress);
+        String name = labelText == null || labelText.isEmpty() ? ("内封字幕轨 " + (idx + 1)) : labelText;
+        applyRaw(vtt, name, labelText);
+    }
+
     public void setEmbeddedListSize(int count) {
         if (MODE_EMBEDDED.equals(mode) && (embeddedIndex < 0 || embeddedIndex >= count)) {
             embeddedIndex = 0;

@@ -310,7 +310,7 @@ func (s *Server) handleSavePlay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch in.Encoder {
-	case "auto", "nvenc", "qsv", "amf", "videotoolbox", "software":
+	case "auto", "nvenc", "qsv", "vaapi", "amf", "videotoolbox", "software":
 	default:
 		writeErr(w, 400, "不支持的编码器选项")
 		return

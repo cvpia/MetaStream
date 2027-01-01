@@ -225,15 +225,44 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 		args = append(args, "-f", "null", "-")
 		return runBounded(6*time.Second, ffmpegPath, args...)
 	}
+	// testVAAPIUpload verifies the pure VAAPI pipeline: CPU decode -> format=nv12
+	// -> hwupload -> h264_vaapi on an explicit render node. This is the fallback
+	// for Intel iGPUs whose oneVPL/QSV session cannot init (common on fnOS and
+	// other NAS distros shipping ffmpeg without working QSV).
+	testVAAPIUpload := func(node string) bool {
+		args := []string{
+			"-hide_banner", "-loglevel", "error", "-nostdin",
+			"-init_hw_device", "vaapi=va:" + node,
+			"-filter_hw_device", "va",
+			"-f", "lavfi", "-i", "testsrc=size=256x144:rate=5",
+			"-t", "0.3", "-vf", "format=nv12,hwupload",
+		}
+		args = append(args, videoEncodeArgs("vaapi")...)
+		args = append(args, "-f", "null", "-")
+		return runBounded(6*time.Second, ffmpegPath, args...)
+	}
 	type cand struct{ key, enc, hevc string }
 	cands := []cand{
 		{"nvenc", "h264_nvenc", "hevc_nvenc"},
 		{"qsv", "h264_qsv", "hevc_qsv"},
+		{"vaapi", "h264_vaapi", "hevc_vaapi"},
 		{"amf", "h264_amf", "hevc_amf"},
 		{"videotoolbox", "h264_videotoolbox", "hevc_videotoolbox"},
 	}
 	for _, c := range cands {
 		if !hasEnc(c.enc) {
+			continue
+		}
+		if c.key == "vaapi" {
+			// Pure VAAPI always needs an explicit render node; test each one.
+			for _, node := range hw.DRINodes {
+				if testVAAPIUpload(node) {
+					hw.Encoders["vaapi"] = true
+					hw.EncodersHEVC["vaapi"] = hasEnc(c.hevc)
+					hw.VAAPIDevice = node
+					break
+				}
+			}
 			continue
 		}
 		if test(c.key) {
@@ -271,6 +300,9 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 		hw.Recommended = "nvenc"
 	case hw.Encoders["qsv"] && vendorHas("intel"):
 		hw.Recommended = "qsv"
+	case hw.Encoders["vaapi"] && vendorHas("intel"):
+		// QSV failed / unavailable but the VAAPI encoder works on the same iGPU.
+		hw.Recommended = "vaapi"
 	case hw.Encoders["amf"] && vendorHas("amd"):
 		hw.Recommended = "amf"
 	case hw.Encoders["videotoolbox"]:
@@ -279,6 +311,8 @@ func Detect(ctx context.Context, ffmpegPath string) *store.HWCache {
 		hw.Recommended = "nvenc"
 	case hw.Encoders["qsv"]:
 		hw.Recommended = "qsv"
+	case hw.Encoders["vaapi"]:
+		hw.Recommended = "vaapi"
 	case hw.Encoders["amf"]:
 		hw.Recommended = "amf"
 	case hw.Encoders["software"]:
