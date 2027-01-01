@@ -235,11 +235,17 @@ jobs:
     needs: [android, server, docker, ios]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
+      # download-artifact@v4 cannot see artifacts uploaded inside a reusable
+      # workflow (ios-ipa.yml), so download everything via the REST API
+      # (gh CLI), which lists all artifacts of the run regardless of source.
+      - name: Download all artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download ${{ github.run_id }} --dir artifacts
       - name: List artifacts
-        run: find artifacts -type f | sort
+        run: |
+          rm -rf artifacts/*.dockerbuild
+          find artifacts -type f | sort
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
