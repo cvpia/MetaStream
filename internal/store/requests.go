@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strings"
 	"time"
 )
 
@@ -166,4 +167,50 @@ func (s *Store) DeleteSubscription(id int64) error {
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`DELETE FROM subscriptions WHERE id=?`, id)
 	return err
+}
+
+// ReplaceSubscriptions wipes the subscription table and re-inserts the given
+// rows. Used by backup import; ids are reassigned so old AUTOINCREMENT gaps do
+// not matter.
+func (s *Store) ReplaceSubscriptions(list []Subscription) error {
+	if s.db == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM subscriptions`); err != nil {
+		return err
+	}
+	now := time.Now().UnixNano()
+	for _, x := range list {
+		if strings.TrimSpace(x.Title) == "" {
+			continue
+		}
+		status := x.Status
+		if status == "" {
+			status = "active"
+		}
+		lc := int64(0)
+		if !x.LastCheckAt.IsZero() {
+			lc = x.LastCheckAt.UnixNano()
+		}
+		ca, ua := x.CreatedAt.UnixNano(), x.UpdatedAt.UnixNano()
+		if ca <= 0 {
+			ca = now
+		}
+		if ua <= 0 {
+			ua = ca
+		}
+		if _, err := tx.Exec(`INSERT INTO subscriptions(user_id, username, title, original_title, media_type, year, tmdb_id, status, message, attempts, last_check_at, created_at, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			x.UserID, x.Username, x.Title, x.OriginalTitle, x.MediaType, x.Year, x.TMDBID, status, x.Message, x.Attempts, lc, ca, ua); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

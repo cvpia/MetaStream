@@ -27,7 +27,8 @@ func notifyChannelConfigured(n store.Notify) bool {
 	}
 	return strings.TrimSpace(n.WebhookURL) != "" ||
 		(strings.TrimSpace(n.TelegramToken) != "" && strings.TrimSpace(n.TelegramChat) != "") ||
-		strings.TrimSpace(n.ServerChanKey) != ""
+		strings.TrimSpace(n.ServerChanKey) != "" ||
+		strings.TrimSpace(n.BarkKey) != ""
 }
 
 // NotifyEventDesc describes one pushable event for the settings UI.
@@ -121,6 +122,11 @@ func (s *Server) notifyRaw(event, title, desp string) {
 	webhook := strings.TrimSpace(cfg.WebhookURL)
 	tgToken, tgChat := strings.TrimSpace(cfg.TelegramToken), strings.TrimSpace(cfg.TelegramChat)
 	scKey := strings.TrimSpace(cfg.ServerChanKey)
+	barkKey := strings.TrimSpace(cfg.BarkKey)
+	barkServer := strings.TrimSpace(cfg.BarkServer)
+	if barkServer == "" {
+		barkServer = "https://api.day.app"
+	}
 	msg := title
 	if desp != "" {
 		msg += "\n" + desp
@@ -183,6 +189,28 @@ func (s *Server) notifyRaw(event, title, desp string) {
 				}
 			}
 		}
+		if barkKey != "" {
+			// Bark: POST {server}/push with device_key (default server api.day.app).
+			payload, _ := json.Marshal(map[string]any{
+				"device_key": barkKey, "title": title, "body": desp, "group": "MetaStream",
+			})
+			endpoint := strings.TrimRight(barkServer, "/") + "/push"
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+			if err == nil {
+				req.Header.Set("Content-Type", "application/json; charset=utf-8")
+				if resp, derr := notifyHTTP.Do(req); derr != nil {
+					s.log().Warn("notify", "Bark 推送失败", map[string]any{"event": event, "error": derr.Error()})
+				} else {
+					body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+					resp.Body.Close()
+					if resp.StatusCode >= 300 {
+						s.log().Warn("notify", "Bark 返回非 2xx", map[string]any{"event": event, "status": resp.StatusCode, "body": string(body)})
+					} else {
+						s.log().Info("notify", "Bark 已推送", map[string]any{"event": event, "status": resp.StatusCode})
+					}
+				}
+			}
+		}
 	}()
 }
 
@@ -193,6 +221,8 @@ type notifyView struct {
 	TelegramToken string `json:"telegramToken,omitempty"` // kept off the wire: only presence is sent
 	TelegramChat  string `json:"telegramChat"`
 	HasServerChan bool   `json:"hasServerChan"`
+	HasBark       bool   `json:"hasBark"`
+	BarkServer    string `json:"barkServer"`
 	// Templates is the effective (configured or default) template per event;
 	// TemplateDefaults exposes the built-ins for the "恢复默认" button.
 	Templates        map[string]string `json:"templates"`
@@ -215,6 +245,8 @@ func notifyViewOf(n store.Notify) notifyView {
 		HasTelegram: strings.TrimSpace(n.TelegramToken) != "" && strings.TrimSpace(n.TelegramChat) != "",
 		TelegramChat: n.TelegramChat,
 		HasServerChan: strings.TrimSpace(n.ServerChanKey) != "",
+		HasBark:       strings.TrimSpace(n.BarkKey) != "",
+		BarkServer:    n.BarkServer,
 		Templates:        effective,
 		TemplateDefaults: notifyTemplateDefaults,
 		Events:           notifyEventDescs,
@@ -231,8 +263,11 @@ func (s *Server) handleSaveNotify(w http.ResponseWriter, r *http.Request) {
 		TelegramToken string            `json:"telegramToken"`
 		TelegramChat  string            `json:"telegramChat"`
 		ServerChanKey string            `json:"serverChanKey"`
+		BarkKey       string            `json:"barkKey"`
+		BarkServer    string            `json:"barkServer"`
 		ClearTelegram bool              `json:"clearTelegram"`
 		ClearServerCh bool              `json:"clearServerChan"`
+		ClearBark     bool              `json:"clearBark"`
 		Templates     map[string]string `json:"templates"`
 	}
 	if err := decodeBody(r, &in); err != nil {
@@ -242,6 +277,11 @@ func (s *Server) handleSaveNotify(w http.ResponseWriter, r *http.Request) {
 	webhook := strings.TrimSpace(in.WebhookURL)
 	if webhook != "" && !strings.HasPrefix(strings.ToLower(webhook), "http://") && !strings.HasPrefix(strings.ToLower(webhook), "https://") {
 		writeErr(w, 400, "Webhook 地址需以 http:// 或 https:// 开头")
+		return
+	}
+	barkSrv := strings.TrimRight(strings.TrimSpace(in.BarkServer), "/")
+	if barkSrv != "" && !strings.HasPrefix(strings.ToLower(barkSrv), "http://") && !strings.HasPrefix(strings.ToLower(barkSrv), "https://") {
+		writeErr(w, 400, "Bark 服务器地址需以 http:// 或 https:// 开头")
 		return
 	}
 	_ = s.st.Update(func(d *store.Data) {
@@ -259,6 +299,12 @@ func (s *Server) handleSaveNotify(w http.ResponseWriter, r *http.Request) {
 		} else if k := strings.TrimSpace(in.ServerChanKey); k != "" {
 			n.ServerChanKey = k
 		}
+		if in.ClearBark {
+			n.BarkKey = ""
+		} else if k := strings.TrimSpace(in.BarkKey); k != "" {
+			n.BarkKey = k
+		}
+		n.BarkServer = barkSrv
 		// Templates: non-empty values are stored, empty values (or values that
 		// equal the default) fall back to the built-in default.
 		merged := map[string]string{}

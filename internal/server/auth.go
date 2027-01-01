@@ -29,6 +29,7 @@ const (
 
 type loginFail struct {
 	count     int
+	level     int       // number of lockouts already served in this window
 	until     time.Time // blocked until
 	windowEnd time.Time // failure counting window
 }
@@ -411,13 +412,27 @@ func recordLoginFail(ip string) {
 	now := time.Now()
 	f := loginFails[ip]
 	if f == nil || (!f.until.IsZero() && now.After(f.until)) || now.After(f.windowEnd) {
-		f = &loginFail{windowEnd: now.Add(10 * time.Minute)}
+		level := 0
+		if f != nil && now.Before(f.windowEnd) {
+			// within the same window: keep the escalation level
+			level = f.level
+		}
+		f = &loginFail{level: level, windowEnd: now.Add(10 * time.Minute)}
 		loginFails[ip] = f
 	}
 	f.count++
 	if f.count >= 5 {
-		f.until = now.Add(30 * time.Second)
+		// Escalating lockout: 30s → 2min → 10min → 30min, capping at 30min.
+		locks := []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute, 30 * time.Minute}
+		idx := f.level
+		if idx >= len(locks) {
+			idx = len(locks) - 1
+		}
+		f.until = now.Add(locks[idx])
+		f.level++
 		f.count = 0
+		// Keep the escalation window alive while repeated lockouts happen.
+		f.windowEnd = now.Add(10 * time.Minute)
 	}
 }
 
@@ -471,7 +486,7 @@ func authorizeAPI(r *http.Request, id *authIdentity) (bool, string) {
 		switch p {
 		case "/api/bootstrap", "/api/meta", "/api/img", "/api/discover", "/api/detail", "/api/search",
 			"/api/library", "/api/library/status", "/api/library/continue", "/api/ui/background", "/api/about",
-			"/api/requests", "/api/subscriptions":
+			"/api/requests", "/api/subscriptions", "/api/history", "/api/stats":
 			return true, ""
 		}
 		if len(seg) == 4 && seg[0] == "api" && seg[1] == "library" && seg[3] == "versions" {
@@ -530,6 +545,10 @@ func authorizeAPI(r *http.Request, id *authIdentity) (bool, string) {
 		return true, ""
 	}
 	if m == http.MethodPost && (p == "/api/subtitles/download" || p == "/api/subtitles/fetch-url") {
+		return true, ""
+	}
+	// Watch history: every signed-in account manages only its own rows.
+	if m == http.MethodDelete && len(seg) >= 2 && seg[0] == "api" && seg[1] == "history" {
 		return true, ""
 	}
 	if m == http.MethodPost {

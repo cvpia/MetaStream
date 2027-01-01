@@ -1434,12 +1434,17 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 		pos = 0
 	}
 	// Per-account progress: one user's resume point never moves another's.
+	prev := 0.0
+	if st0, ok0 := s.st.GetUserMediaState(userID, id); ok0 {
+		prev = st0.PlayPos
+	}
 	err := s.st.SetUserProgress(userID, id, pos, in.Duration, now)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	s.bumpUserProgress(userID)
+	s.recordWatch(userID, id, pos, prev, in.Duration)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

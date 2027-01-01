@@ -243,13 +243,121 @@ func (s *Server) processPendingRequests() {
 
 /* --------------------------- 追更订阅 subscriptions -------------------------- */
 
+// subCheckInterval is how often each active subscription is re-checked.
+func (s *Server) subCheckInterval() time.Duration {
+	m := s.cfg().SubCheckMinutes
+	if m <= 0 {
+		m = 360
+	}
+	if m < 15 {
+		m = 15
+	}
+	if m > 10080 {
+		m = 10080
+	}
+	return time.Duration(m) * time.Minute
+}
+
+// subView decorates a subscription with its next scheduled patrol time so the
+// UI can visualize the patrol queue.
+type subView struct {
+	store.Subscription
+	NextCheckAt time.Time `json:"nextCheckAt,omitempty"`
+}
+
 func (s *Server) handleSubscriptionsList(w http.ResponseWriter, r *http.Request) {
 	list, err := s.st.ListSubscriptions()
 	if err != nil {
 		writeErr(w, 500, "读取订阅失败："+err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"subscriptions": list, "isAdmin": s.currentIdentity(r).IsAdmin()})
+	interval := s.subCheckInterval()
+	out := make([]subView, 0, len(list))
+	for _, x := range list {
+		v := subView{Subscription: x}
+		if x.Status == "active" {
+			base := x.LastCheckAt
+			if base.IsZero() {
+				base = x.CreatedAt
+			}
+			if !base.IsZero() {
+				v.NextCheckAt = base.Add(interval)
+			}
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, 200, map[string]any{
+		"subscriptions": out, "intervalMinutes": int(interval.Minutes()), "isAdmin": s.currentIdentity(r).IsAdmin(),
+	})
+}
+
+// handleSubscriptionCheck triggers an immediate patrol: one subscription when
+// id is given (must be owned by the caller or caller is admin), or every
+// active subscription for admins when id is 0.
+func (s *Server) handleSubscriptionCheck(w http.ResponseWriter, r *http.Request) {
+	id := s.currentIdentity(r)
+	if id == nil || id.User == nil {
+		writeErr(w, 403, "无权操作")
+		return
+	}
+	var in struct {
+		ID int64 `json:"id"`
+	}
+	_ = decodeBody(r, &in)
+	list, _ := s.st.ListSubscriptions()
+	if in.ID > 0 {
+		var target *store.Subscription
+		for i := range list {
+			if list[i].ID == in.ID {
+				target = &list[i]
+				break
+			}
+		}
+		if target == nil {
+			writeErr(w, 404, "订阅不存在")
+			return
+		}
+		if !id.IsAdmin() && target.UserID != id.User.ID {
+			writeErr(w, 403, "只能检查自己的订阅")
+			return
+		}
+		go s.processSubscription(target.ID)
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "已开始巡检，稍后刷新查看结果"})
+		return
+	}
+	if !id.IsAdmin() {
+		writeErr(w, 403, "只有管理员可以一键巡检全部订阅")
+		return
+	}
+	go func() {
+		for _, x := range list {
+			if x.Status == "active" {
+				s.processSubscription(x.ID)
+			}
+		}
+	}()
+	writeJSON(w, 200, map[string]any{"ok": true, "message": "已开始巡检全部订阅"})
+}
+
+// handleSubscriptionInterval saves how often the patrol re-checks each
+// subscription.
+func (s *Server) handleSubscriptionInterval(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdmin(w, r) == nil {
+		return
+	}
+	var in struct {
+		IntervalMinutes int `json:"intervalMinutes"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	if in.IntervalMinutes < 15 || in.IntervalMinutes > 10080 {
+		writeErr(w, 400, "巡检间隔需在 15 分钟到 7 天之间")
+		return
+	}
+	_ = s.st.Update(func(d *store.Data) { d.Config.SubCheckMinutes = in.IntervalMinutes })
+	writeJSON(w, 200, map[string]any{"ok": true, "intervalMinutes": in.IntervalMinutes})
 }
 
 func (s *Server) handleSubscriptionCreate(w http.ResponseWriter, r *http.Request) {
@@ -331,25 +439,41 @@ func (s *Server) subscriptionLoop() {
 	timer := time.NewTimer(45 * time.Second)
 	defer timer.Stop()
 	<-timer.C
-	ticker := time.NewTicker(3 * time.Minute)
+	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for range ticker.C {
 		s.processOneSubscription()
 	}
 }
 
-// processOneSubscription checks the least recently checked active subscription.
+// processOneSubscription checks the least recently checked active subscription
+// whose patrol interval has elapsed.
 func (s *Server) processOneSubscription() {
+	s.processSubscription(0)
+}
+
+// processSubscription runs one patrol pass: forceID > 0 ignores the interval
+// and checks exactly that subscription; otherwise the first due active
+// subscription is picked.
+func (s *Server) processSubscription(forceID int64) {
 	list, err := s.st.ListSubscriptions()
 	if err != nil {
 		return
 	}
+	interval := s.subCheckInterval()
 	var next *store.Subscription
 	for i := range list {
+		if forceID > 0 {
+			if list[i].ID == forceID {
+				next = &list[i]
+				break
+			}
+			continue
+		}
 		if list[i].Status != "active" {
 			continue
 		}
-		if !list[i].LastCheckAt.IsZero() && time.Since(list[i].LastCheckAt) < 6*time.Hour {
+		if !list[i].LastCheckAt.IsZero() && time.Since(list[i].LastCheckAt) < interval {
 			continue
 		}
 		next = &list[i]

@@ -62,6 +62,8 @@
     quality: S('<rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/><path d="M7 13V8l3 3 3-3v5M16 8h2a2.5 2.5 0 0 1 0 5h-2z"/>'),
     speed: S('<path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 13.5l4.2-4.2"/><circle cx="12" cy="13.5" r="1.3" fill="currentColor" stroke="none"/>'),
     layers: S('<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>'),
+    clock: S('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>'),
+    chart: S('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
   };
 
   const MODE_LABEL = { direct: '直接播放 · 302', remux: '转封装 · 无损', transcode: '硬件转码' };
@@ -393,6 +395,7 @@
           <nav class="nav" id="nav">
             <button class="nav-item" data-nav="discover">${ICON.compass}<span>发现</span></button>
             <button class="nav-item" data-nav="library">${ICON.library}<span>影视库</span></button>
+            <button class="nav-item" data-nav="history">${ICON.clock}<span>观看记录</span></button>
             <button class="nav-item" data-nav="settings">${ICON.settings}<span>${isAdmin() ? '系统设置' : '个人设置'}</span></button>
             ${isAdmin() ? `<button class="nav-item" data-goto="settings?tab=about">${ICON.info}<span>关于</span></button>` : ''}
           </nav>
@@ -465,7 +468,7 @@
 
   function setActiveNav(key) {
     $$('#nav .nav-item').forEach((b) => b.classList.toggle('active', b.dataset.nav === key));
-    const titles = { discover: '发现', library: '影视库', settings: '系统设置', detail: '详情', play: '播放', search: '搜索' };
+    const titles = { discover: '发现', library: '影视库', history: '观看记录', settings: '系统设置', detail: '详情', play: '播放', search: '搜索' };
     $('#topTitle').textContent = titles[key] || 'MetaStream';
     updateThemeIcon();
   }
@@ -523,6 +526,7 @@
       else if (r.head === 'search') await viewSearch(view, r);
       else if (r.head === 'play') await viewPlayer(view, r);
       else if (r.head === 'library') await viewLibrary(view, r);
+      else if (r.head === 'history') await viewHistory(view, r);
       else if (r.head === 'settings') await viewSettings(view, r);
       else go('discover');
     } catch (e) {
@@ -2443,6 +2447,7 @@
       </div>
       <hr class="hr">
       <div class="fb-title" style="font-size:11.5px;letter-spacing:1px;color:var(--muted);margin-bottom:8px">我的求片与订阅</div>
+      <div id="reqPatrol" class="hint" style="margin-bottom:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>
       <div id="reqList" class="hint" style="max-height:260px;overflow:auto">加载中…</div>`);
     const q = (sel) => dlg.el.querySelector(sel);
     const say = (t) => { const el = q('#reqMsg'); if (el) el.textContent = t || ''; };
@@ -2452,8 +2457,18 @@
       year: Number(q('#reqYear').value) || 0,
     });
     const badgeOf = (st) => st === 'done' ? '<span class="badge ok">完成</span>' : st === 'failed' ? '<span class="badge err">失败</span>' : st === 'active' ? '<span class="badge accent">追更中</span>' : st === 'running' ? '<span class="badge accent">处理中</span>' : '<span class="badge">排队中</span>';
+    const nextTxt = (x) => {
+      if (x.status !== 'active' || !x.nextCheckAt) return '';
+      const t = new Date(x.nextCheckAt).getTime();
+      if (isNaN(t)) return '';
+      const diff = t - Date.now();
+      if (diff <= 0) return '待巡检';
+      const m = Math.round(diff / 60000);
+      return m >= 60 ? `${Math.round(m / 60)} 小时后` : `${Math.max(1, m)} 分钟后`;
+    };
     const loadList = async () => {
       const box = q('#reqList');
+      const patrol = q('#reqPatrol');
       try {
         const [rq, sb] = await Promise.all([api('/api/requests').catch(() => ({ requests: [] })), api('/api/subscriptions').catch(() => ({ subscriptions: [] }))]);
         const rows = [];
@@ -2463,9 +2478,26 @@
           <button class="btn sm" data-req-del="${r.id}" title="删除记录">×</button></div>`));
         (sb.subscriptions || []).slice(0, 20).forEach((x) => rows.push(`<div class="kv-line" style="gap:8px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--border)">
           <span class="badge accent">订阅</span>${badgeOf(x.status)}<b>${esc(x.title)}</b><span class="hint">${x.mediaType === 'tv' ? '剧集' : '电影'}</span>
+          ${nextTxt(x) ? `<span class="badge" title="按巡检频率自动检查更新">${esc(nextTxt(x))}巡检</span>` : ''}
           <span class="hint" style="flex:1">${esc(x.message || '')}</span>
+          ${x.status === 'active' ? `<button class="btn sm" data-sub-check="${x.id}" title="立即巡检该订阅">立即巡检</button>` : ''}
           <button class="btn sm" data-sub-del="${x.id}" title="取消订阅">×</button></div>`));
         box.innerHTML = rows.length ? rows.join('') : '还没有求片或订阅。输入片名后点「提交求片」由服务端自动检索转存，或点「追更订阅」持续关注后续更新。';
+        if (patrol) {
+          const mins = Number(sb.intervalMinutes) || 360;
+          const opts = [[15, '15 分钟'], [60, '1 小时'], [180, '3 小时'], [360, '6 小时'], [720, '12 小时'], [1440, '24 小时']];
+          patrol.innerHTML = `<span>订阅巡检频率</span><select class="select" id="subInterval" style="display:inline-block;width:auto;padding:2px 8px;font-size:12px">${opts.map(([v, l]) => `<option value="${v}" ${mins === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+            ${sb.isAdmin ? '<button class="btn sm" data-sub-check="0">立即巡检全部</button>' : ''}
+            <span class="hint" style="margin:0">巡检会重新检索未完结的订阅，有更新自动转存入库</span>`;
+          const iv = q('#subInterval');
+          if (iv) iv.addEventListener('change', async () => {
+            try {
+              await api('/api/settings/subscription', { method: 'POST', body: { intervalMinutes: Number(iv.value) } });
+              toast('巡检频率已保存', 'ok', 2000);
+              await loadList();
+            } catch (err) { toast(err.message, 'err'); }
+          });
+        }
       } catch (e) { box.innerHTML = esc(e.message); }
     };
     const submit = async (kind) => {
@@ -2474,7 +2506,7 @@
       try {
         if (kind === 'sub') {
           await api('/api/subscriptions', { method: 'POST', body });
-          toast(`已创建订阅：《${body.title}》，每 6 小时检查一次，有更新自动入库`, 'ok', 3600);
+          toast(`已创建订阅：《${body.title}》，将按巡检频率自动检查更新`, 'ok', 3600);
         } else {
           await api('/api/requests', { method: 'POST', body });
           toast(`已提交求片：《${body.title}》，服务端正在检索`, 'ok', 3200);
@@ -2495,6 +2527,18 @@
         else return;
         await loadList();
       } catch (err) { toast(err.message, 'err'); }
+    });
+    dlg.el.addEventListener('click', async (e) => {
+      const chk = e.target.closest('[data-sub-check]');
+      if (!chk) return;
+      const id = Number(chk.getAttribute('data-sub-check')) || 0;
+      chk.disabled = true;
+      try {
+        const r = await api('/api/subscriptions/check', { method: 'POST', body: { id } });
+        toast(r.message || '已开始巡检', 'ok', 2400);
+        setTimeout(loadList, 3000);
+      } catch (err) { toast(err.message, 'err'); }
+      chk.disabled = false;
     });
     await loadList();
   }
@@ -2545,6 +2589,124 @@
       last = p;
     }
     return out;
+  }
+
+  /* ============================================================
+     观看记录 + 统计
+     ============================================================ */
+  async function viewHistory(view, r) {
+    const fmtDur = (sec) => {
+      sec = Math.max(0, Math.round(sec || 0));
+      const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+      if (h > 0) return `${h} 小时 ${m} 分`;
+      if (m > 0) return `${m} 分钟`;
+      return `${sec} 秒`;
+    };
+    const fmtWhen = (v) => {
+      if (!v) return '';
+      const d = new Date(v);
+      if (isNaN(d.getTime())) return '';
+      const now = new Date();
+      const sameDay = d.toDateString() === now.toDateString();
+      const pad = (n) => String(n).padStart(2, '0');
+      return sameDay ? `今天 ${pad(d.getHours())}:${pad(d.getMinutes())}` : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    };
+    view.innerHTML = `<div class="fade-in" id="histRoot">
+      <div class="lib-head">
+        <h2>观看记录</h2>
+        <span class="badge accent" id="histCount">加载中…</span>
+        <span style="flex:1"></span>
+        <button class="btn sm danger" id="histClear">${ICON.trash} 清空记录</button>
+      </div>
+      <div id="histBody"><div class="skeleton" style="height:220px;border-radius:16px;margin-bottom:18px"></div>${skeletonCards(6)}</div>
+    </div>`;
+    let histItems = [];
+    let offset = 0;
+    const PAGE = 40;
+
+    async function load(append = false) {
+      const body = $('#histBody');
+      try {
+        const [st, hi] = await Promise.all([
+          api('/api/stats'),
+          api(`/api/history?limit=${PAGE}&offset=${offset}`),
+        ]);
+        const items = hi.items || [];
+        histItems = append ? histItems.concat(items) : items;
+        const total = hi.total || 0;
+        const cards = [
+          ['累计观看', fmtDur(st.totalSeconds || 0), ICON.clock],
+          ['观看次数', `${st.totalPlays || 0} 次`, ICON.play],
+          ['看过影片', `${st.itemCount || 0} 部（电影 ${st.movieCount || 0} · 剧集 ${st.tvCount || 0}）`, ICON.film],
+          ['近 7 天', fmtDur(st.weekSeconds || 0), ICON.chart],
+        ];
+        const days = st.days || [];
+        const maxDay = Math.max(1, ...days.map((d) => d.seconds || 0));
+        const bars = days.map((d) => {
+          const h = Math.max(2, Math.round(((d.seconds || 0) / maxDay) * 86));
+          const dt = d.day ? d.day.slice(5) : '';
+          return `<div class="hist-bar" title="${esc(d.day)} · ${esc(fmtDur(d.seconds))}"><i style="height:${h}%"></i><span>${esc(dt)}</span></div>`;
+        }).join('');
+        const top = (st.top || []).filter((t) => t.seconds > 0).slice(0, 8);
+        const topHTML = top.length ? top.map((t, i) => `<div class="hist-top-row">
+            <span class="hist-rank">${i + 1}</span>
+            ${t.poster ? `<img class="hist-mini" src="${esc(imgProxy(t.poster))}" loading="lazy" alt="">` : `<span class="hist-mini ph">${ICON.film}</span>`}
+            <span class="hist-top-title" title="${esc(t.title)}">${esc(t.title || '未知影片')}</span>
+            <span class="hint">${esc(fmtDur(t.seconds))} · ${t.plays || 0} 次</span>
+          </div>`).join('') : '<div class="hint">还没有观看数据，看过的内容会按实际播放时长统计在这里。</div>';
+        const rows = histItems.map((it) => `<div class="hist-row" data-lib="${esc(it.libId)}">
+            ${it.poster ? `<img class="hist-thumb" src="${esc(imgProxy(it.poster))}" loading="lazy" alt="">` : `<span class="hist-thumb ph">${ICON.film}</span>`}
+            <div class="hist-info">
+              <div class="hist-title" title="${esc(it.title)}">${esc(it.title || '未知影片')}</div>
+              <div class="hist-sub">${esc(fmtWhen(it.at))} · 累计观看 ${esc(fmtDur(it.seconds))} · ${it.plays || 1} 次${it.mediaType === 'tv' ? ' · 剧集' : ''}</div>
+            </div>
+            <div class="hist-actions">
+              ${canPlay() ? `<button class="btn sm primary" data-hist-play="${esc(it.libId)}">${ICON.play} 继续播放</button>` : ''}
+              <button class="btn sm" data-hist-del="${esc(it.libId)}" title="从观看记录移除">移除</button>
+            </div>
+          </div>`).join('');
+        body.innerHTML = `
+          <div class="hist-stats">${cards.map(([k, v, ico]) => `<div class="hist-stat"><div class="hs-ico">${ico}</div><div><div class="hs-val">${esc(v)}</div><div class="hs-key">${esc(k)}</div></div></div>`).join('')}</div>
+          <div class="hist-panels">
+            <section class="hist-panel">
+              <h3 class="section-title">近 30 天观看时长</h3>
+              <div class="hist-bars">${bars}</div>
+            </section>
+            <section class="hist-panel">
+              <h3 class="section-title">最常观看</h3>
+              <div class="hist-top">${topHTML}</div>
+            </section>
+          </div>
+          <section>
+            <h3 class="section-title">观看明细 <span class="hint" style="font-weight:400">共 ${total} 部</span></h3>
+            <div class="hist-list">${rows || `<div class="hint" style="padding:24px 0">暂无观看记录。开始播放影片后，这里会记录实际观看时长与续播进度。</div>`}</div>
+            ${histItems.length < total ? `<div style="text-align:center;margin-top:14px"><button class="btn sm" id="histMore">加载更多</button></div>` : ''}
+          </section>`;
+        $('#histCount').textContent = `${total} 部`;
+        const more = $('#histMore');
+        if (more) more.addEventListener('click', () => { offset += PAGE; more.disabled = true; more.textContent = '加载中…'; load(true); });
+      } catch (e) {
+        body.innerHTML = emptyState(ICON.alert, '加载观看记录失败', e.message);
+      }
+    }
+
+    $('#histClear').addEventListener('click', async () => {
+      if (!confirm('确定清空全部观看记录与统计吗？续播进度不受影响。')) return;
+      try { await api('/api/history', { method: 'DELETE' }); offset = 0; toast('观看记录已清空', 'ok', 2000); await load(); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+    $('#histBody').addEventListener('click', async (e) => {
+      const play = e.target.closest('[data-hist-play]');
+      if (play) { go('play/' + encodeURIComponent(play.getAttribute('data-hist-play'))); return; }
+      const del = e.target.closest('[data-hist-del]');
+      if (!del) return;
+      try {
+        await api('/api/history/' + encodeURIComponent(del.getAttribute('data-hist-del')), { method: 'DELETE' });
+        offset = 0;
+        await load();
+      } catch (err) { toast(err.message, 'err'); }
+    });
+    await load();
   }
 
   async function viewLibrary(view) {
@@ -3048,6 +3210,7 @@
       ['indexers', 'BT 索引器', ICON.search],
       ['sieve', '内容筛选', ICON.shield],
       ['notify', '通知推送', ICON.alert],
+      ['sync', '备份与同步', ICON.layers],
       ['autoplan', '自动计划转存', ICON.download],
       ['accounts', '账号管理', ICON.shield],
       ['security', '访问安全', ICON.shield],
@@ -3144,7 +3307,7 @@
 
         <!-- 通知推送 -->
         <section class="pane ${tab === 'notify' ? '' : 'hidden'}" data-pane="notify">
-          <div class="pane-head"><div class="ico">${ICON.alert}</div><div><h3>通知推送</h3><p>把关键事件推送到手机或群聊：115 登录失效、转存完成 / 失败、求片与订阅结果、账号即将到期。支持通用 Webhook、Telegram Bot 与 Server酱。</p></div></div>
+          <div class="pane-head"><div class="ico">${ICON.alert}</div><div><h3>通知推送</h3><p>把关键事件推送到手机或群聊：115 登录失效、转存完成 / 失败、求片与订阅结果、账号即将到期。支持通用 Webhook、Telegram Bot、Server酱 与 Bark。</p></div></div>
           <div class="form-grid">
             <div class="field" style="grid-column:1/-1">
               <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:500"><input type="checkbox" id="setNfEnabled" ${nf.enabled ? 'checked' : ''} style="width:16px;height:16px"> 启用通知推送</label>
@@ -3160,6 +3323,13 @@
             <div class="field"><label>Server酱 SendKey</label>
               <input class="input" id="setNfScKey" type="password" value="" placeholder="${nf.hasServerChan ? '已保存，留空则不修改' : '可选，sctapi.ftqq.com 的 SendKey'}" autocomplete="off">
               <div class="hint">会推送的事件：115 登录失效（每天最多提醒一次，直到重新扫码）、转存 / 云下载入库成功与失败、求片与订阅结果、账号即将到期。保存后点下方「发送测试通知」验证是否收到。</div>
+            </div>
+            <div class="field"><label>Bark 设备 Key（iOS 推送）</label>
+              <input class="input" id="setNfBarkKey" type="password" value="" placeholder="${nf.hasBark ? '已保存，留空则不修改' : '可选，Bark App 中的设备 Key'}" autocomplete="off">
+              <div class="hint">在 iOS 的 Bark App 首页复制设备 Key（形如 aBcDeFg12345），无需自建服务，直接走官方推送通道。</div>
+            </div>
+            <div class="field"><label>Bark 服务器地址（可选）</label>
+              <input class="input" id="setNfBarkServer" value="${esc(nf.barkServer || '')}" placeholder="默认 https://api.day.app（自建 Bark 时填写你的地址）">
             </div>
           </div>
           <div class="form-actions">
@@ -3387,6 +3557,34 @@
         </section>
 
         <!-- 自动计划转存 -->
+        <section class="pane ${tab === 'sync' ? '' : 'hidden'}" data-pane="sync">
+          <div class="pane-head"><div class="ico">${ICON.layers}</div><div><h3>备份与同步</h3><p>把系统配置、影视库与追更订阅打包导出，换机器 / 重装后一键恢复；也可以连接 Trakt.tv，把看完的影片同步到 Trakt 观看记录。</p></div></div>
+          <div class="fb-title" style="font-size:12px;color:var(--muted);margin-bottom:8px">一键备份 / 恢复</div>
+          <div class="form-actions" style="margin-bottom:6px">
+            <a class="btn primary" href="/api/backup/export" id="btnBackupExport">${ICON.download} 导出备份</a>
+            <label class="btn" style="cursor:pointer">${ICON.up} 选择备份文件恢复<input type="file" id="backupFile" accept="application/json,.json" style="display:none"></label>
+            <span id="backupResult" class="hint"></span>
+          </div>
+          <div class="hint">备份文件包含：系统配置（含 115 登录态、TMDB / Cue / PanSou / 索引器、通知与播放设置）、影视库记录、追更订阅。不包含账号密码与个人观看进度。恢复会整体替换现有配置与影视库，操作前请先导出一份当前备份。</div>
+          <hr class="hr">
+          <div class="fb-title" style="font-size:12px;color:var(--muted);margin-bottom:8px">Trakt.tv 观看记录同步</div>
+          <div id="traktBox" class="hint">加载中…</div>
+          <div class="form-grid" style="margin-top:8px">
+            <div class="field"><label>Trakt Client ID</label>
+              <input class="input" id="traktId" placeholder="在 trakt.tv/oauth/applications 创建应用后获得" autocomplete="off"></div>
+            <div class="field"><label>Trakt Client Secret</label>
+              <input class="input" id="traktSecret" type="password" value="" placeholder="留空则不修改" autocomplete="off"></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn" id="btnTraktSave">${ICON.check} 保存应用凭据</button>
+            <button class="btn primary" id="btnTraktAuth">${ICON.link} 连接 Trakt 账号</button>
+            <button class="btn" id="btnTraktSync">${ICON.up} 同步观看记录到 Trakt</button>
+            <button class="btn danger" id="btnTraktDisconnect">断开</button>
+            <span id="traktMsg" class="hint"></span>
+          </div>
+          <div id="traktDevice" class="hint" style="line-height:1.9"></div>
+        </section>
+
         <section class="pane ${tab === 'autoplan' ? '' : 'hidden'}" data-pane="autoplan">
           <div class="pane-head"><div class="ico">${ICON.download}</div><div><h3>发现页自动计划转存</h3><p>用发现页的分类 / 年度 / 类型 / 地区 / 评分 / 排序等筛选建立自动规则，定时扫描并逐个转存；可配置秒级间隔与优先版本策略，降低上游请求频率。</p></div></div>
           <div id="autoPlanHost"></div>
@@ -3862,10 +4060,12 @@
           telegramToken: $('#setNfTgToken').value.trim(),
           telegramChat: $('#setNfTgChat').value.trim(),
           serverChanKey: $('#setNfScKey').value.trim(),
+          barkKey: $('#setNfBarkKey').value.trim(),
+          barkServer: $('#setNfBarkServer').value.trim(),
           templates,
         } });
         if (res.notify) S.boot.notify = res.notify;
-        $('#setNfTgToken').value = ''; $('#setNfScKey').value = '';
+        $('#setNfTgToken').value = ''; $('#setNfScKey').value = ''; $('#setNfBarkKey').value = '';
         box.innerHTML = '<span class="test-result ok">已保存</span>';
         toast('通知设置已保存', 'ok', 2400);
       } catch (e) { box.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; }
@@ -3889,6 +4089,101 @@
         toast('已恢复默认模板，记得保存', 'ok', 2400);
       }
     });
+
+    /* ----- backup restore & Trakt sync ----- */
+    const backupFile = $('#backupFile');
+    if (backupFile) backupFile.addEventListener('change', async (e) => {
+      const f = e.target.files && e.target.files[0];
+      const box = $('#backupResult');
+      if (!f) return;
+      if (!confirm(`确定用「${f.name}」恢复备份？\n\n现有配置与影视库会被备份内容整体替换，账号密码与个人观看进度不受影响。`)) { backupFile.value = ''; return; }
+      box.textContent = '正在恢复…';
+      try {
+        const data = JSON.parse(await f.text());
+        const res = await api('/api/backup/import', { method: 'POST', body: data });
+        box.innerHTML = `<span class="test-result ok">${esc(res.message || '已恢复')}（影视库 ${res.library || 0} 条 · 订阅 ${res.subscriptions || 0} 条）</span>`;
+        toast('备份已恢复，正在刷新…', 'ok', 2600);
+        await refreshBoot();
+      } catch (err) {
+        box.innerHTML = `<span class="test-result err">恢复失败：${esc(err.message || String(err))}</span>`;
+      }
+      backupFile.value = '';
+    });
+    const traktBox = $('#traktBox');
+    let traktPoll = null;
+    const stopTraktPoll = () => { if (traktPoll) { clearTimeout(traktPoll); traktPoll = null; } };
+    onLeave(stopTraktPoll);
+    async function loadTrakt() {
+      if (!traktBox) return;
+      try {
+        const st = await api('/api/trakt/status');
+        $('#traktId').value = st.clientId || '';
+        traktBox.innerHTML = st.connected
+          ? `<span class="badge ok">已连接</span> 账号：<b>${esc(st.username || '（未知）')}</b>${st.expiresAt ? `<span class="hint"> · 令牌有效期至 ${esc(new Date(st.expiresAt * 1000).toLocaleString())}</span>` : ''}`
+          : st.configured
+            ? '<span class="badge warn">已配置应用凭据，尚未连接账号</span> 点击「连接 Trakt 账号」按提示在浏览器完成授权。'
+            : '<span class="badge">未配置</span> 到 trakt.tv/oauth/applications 创建应用（Redirect URI 填 urn:ietf:wg:oauth:2.0:oob），把 Client ID / Secret 填到下方。';
+      } catch (e) { traktBox.innerHTML = `<span class="test-result err">${esc(e.message)}</span>`; }
+    }
+    const btnTraktSave = $('#btnTraktSave');
+    if (btnTraktSave) btnTraktSave.addEventListener('click', async () => {
+      const msg = $('#traktMsg');
+      try {
+        await api('/api/trakt/config', { method: 'POST', body: { clientId: $('#traktId').value.trim(), clientSecret: $('#traktSecret').value.trim() } });
+        $('#traktSecret').value = '';
+        msg.textContent = '已保存应用凭据';
+        await loadTrakt();
+      } catch (e) { msg.textContent = e.message; }
+    });
+    const btnTraktAuth = $('#btnTraktAuth');
+    if (btnTraktAuth) btnTraktAuth.addEventListener('click', async () => {
+      const msg = $('#traktMsg'), dev = $('#traktDevice');
+      stopTraktPoll();
+      msg.textContent = '正在向 Trakt 申请设备码…';
+      try {
+        const res = await api('/api/trakt/device/start', { method: 'POST', body: {} });
+        const d = res.device || {};
+        dev.innerHTML = `请在浏览器打开 <a href="${esc(d.verification_url)}" target="_blank" rel="noreferrer"><b>${esc(d.verification_url)}</b></a> ，输入授权码 <b style="font-size:18px;letter-spacing:2px;color:var(--accent)">${esc(d.user_code)}</b>，完成后会自动连接。`;
+        msg.textContent = '等待你在浏览器中确认授权…';
+        const deadline = Date.now() + (Number(d.expires_in) || 600) * 1000;
+        const interval = Math.max(5, Number(d.interval) || 5) * 1000;
+        const tick = async () => {
+          if (Date.now() > deadline) { msg.textContent = '授权码已过期，请重新点击「连接 Trakt 账号」'; return; }
+          try {
+            const r = await api('/api/trakt/device/poll', { method: 'POST', body: { deviceCode: d.device_code } });
+            if (r && r.ok && !r.pending) {
+              dev.innerHTML = '';
+              msg.textContent = `连接成功：${r.username || ''}`;
+              toast('Trakt 账号已连接', 'ok', 2800);
+              await loadTrakt();
+              return;
+            }
+          } catch (e) { msg.textContent = e.message; return; }
+          traktPoll = setTimeout(tick, interval);
+        };
+        traktPoll = setTimeout(tick, interval);
+      } catch (e) { msg.textContent = e.message; dev.innerHTML = ''; }
+    });
+    const btnTraktSync = $('#btnTraktSync');
+    if (btnTraktSync) btnTraktSync.addEventListener('click', async (e) => {
+      const btn = e.currentTarget, msg = $('#traktMsg');
+      btn.disabled = true; msg.textContent = '正在同步…';
+      try {
+        const r = await api('/api/trakt/sync', { method: 'POST', body: {} });
+        msg.textContent = r.message || '同步完成';
+      } catch (err) { msg.textContent = err.message; }
+      btn.disabled = false;
+    });
+    const btnTraktDisconnect = $('#btnTraktDisconnect');
+    if (btnTraktDisconnect) btnTraktDisconnect.addEventListener('click', async () => {
+      if (!confirm('确定断开 Trakt 账号？')) return;
+      try {
+        await api('/api/trakt/disconnect', { method: 'POST', body: {} });
+        $('#traktMsg').textContent = '已断开';
+        await loadTrakt();
+      } catch (e) { $('#traktMsg').textContent = e.message; }
+    });
+    if (traktBox) loadTrakt();
 
     /* ----- content sieve ----- */
     const sieveSaveBtn = $('#btnSieveSave');

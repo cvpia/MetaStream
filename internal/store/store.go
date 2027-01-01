@@ -214,6 +214,20 @@ type Config struct {
 	Sieve        Sieve    `json:"sieve,omitempty"`
 	Indexers     []Indexer `json:"indexers,omitempty"`
 	Notify       Notify    `json:"notify,omitempty"`
+	// SubCheckMinutes is the watch-subscription patrol interval (default 360).
+	SubCheckMinutes int     `json:"subCheckMinutes,omitempty"`
+	Trakt           TraktCfg `json:"trakt,omitempty"`
+}
+
+// TraktCfg holds the Trakt.tv integration: an application's client id/secret
+// plus the OAuth device tokens issued after the user authorises the device.
+type TraktCfg struct {
+	ClientID     string `json:"clientId,omitempty"`
+	ClientSecret string `json:"clientSecret,omitempty"`
+	AccessToken  string `json:"accessToken,omitempty"`
+	RefreshToken string `json:"refreshToken,omitempty"`
+	ExpiresAt    int64  `json:"expiresAt,omitempty"`
+	Username     string `json:"username,omitempty"`
 }
 
 // Indexer is a Torznab endpoint (Prowlarr / Jackett / standalone) used as a
@@ -234,6 +248,8 @@ type Notify struct {
 	TelegramToken string `json:"telegramToken,omitempty"`
 	TelegramChat  string `json:"telegramChat,omitempty"`
 	ServerChanKey string `json:"serverChanKey,omitempty"`
+	BarkServer    string `json:"barkServer,omitempty"` // custom Bark server, default https://api.day.app
+	BarkKey       string `json:"barkKey,omitempty"`    // Bark device key
 	// Templates maps event → custom message template (first line = title,
 	// remainder = body, {{var}} placeholders). Events without an entry use the
 	// built-in defaults.
@@ -322,6 +338,7 @@ func defaultConfig() Config {
 		},
 		Mount:        "MetaStream",
 		CategoryMode: "moviepilot",
+		SubCheckMinutes: 360,
 		Sieve: Sieve{
 			Enabled: true, Mode: "block", MovieMinMB: 300, EpisodeMinMB: 60, MinDurationSec: 60,
 		},

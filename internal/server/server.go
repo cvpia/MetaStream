@@ -305,6 +305,26 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/subscriptions", s.handleSubscriptionsList)
 	s.mux.HandleFunc("POST /api/subscriptions", s.handleSubscriptionCreate)
 	s.mux.HandleFunc("DELETE /api/subscriptions/{id}", s.handleSubscriptionDelete)
+	s.mux.HandleFunc("POST /api/subscriptions/check", s.handleSubscriptionCheck)
+	s.mux.HandleFunc("POST /api/settings/subscription", s.handleSubscriptionInterval)
+
+	// 观看历史与统计
+	s.mux.HandleFunc("GET /api/history", s.handleWatchHistory)
+	s.mux.HandleFunc("DELETE /api/history", s.handleWatchClear)
+	s.mux.HandleFunc("DELETE /api/history/{id}", s.handleWatchDelete)
+	s.mux.HandleFunc("GET /api/stats", s.handleWatchStats)
+
+	// 一键备份 / 恢复
+	s.mux.HandleFunc("GET /api/backup/export", s.handleBackupExport)
+	s.mux.HandleFunc("POST /api/backup/import", s.handleBackupImport)
+
+	// Trakt.tv 观看记录同步
+	s.mux.HandleFunc("GET /api/trakt/status", s.handleTraktStatus)
+	s.mux.HandleFunc("POST /api/trakt/config", s.handleTraktConfig)
+	s.mux.HandleFunc("POST /api/trakt/device/start", s.handleTraktDeviceStart)
+	s.mux.HandleFunc("POST /api/trakt/device/poll", s.handleTraktDevicePoll)
+	s.mux.HandleFunc("POST /api/trakt/sync", s.handleTraktSync)
+	s.mux.HandleFunc("POST /api/trakt/disconnect", s.handleTraktDisconnect)
 	s.mux.HandleFunc("GET /api/about", s.handleAbout)
 	s.mux.HandleFunc("GET /api/transfers", s.handleTransfersList)
 	s.mux.HandleFunc("GET /api/autoplan", s.handleAutoPlanGet)

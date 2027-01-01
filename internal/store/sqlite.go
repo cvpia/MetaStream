@@ -133,6 +133,19 @@ CREATE TABLE IF NOT EXISTS user_media (
   PRIMARY KEY (user_id, lib_id)
 );
 CREATE INDEX IF NOT EXISTS idx_user_media_lib ON user_media(lib_id);
+CREATE TABLE IF NOT EXISTS watch_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  lib_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  media_type TEXT NOT NULL DEFAULT '',
+  poster TEXT NOT NULL DEFAULT '',
+  seconds REAL NOT NULL DEFAULT 0,
+  position REAL NOT NULL DEFAULT 0,
+  duration REAL NOT NULL DEFAULT 0,
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watch_user_at ON watch_history(user_id, at DESC);
 CREATE TABLE IF NOT EXISTS media_requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id TEXT NOT NULL DEFAULT '',
