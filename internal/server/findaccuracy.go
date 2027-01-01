@@ -25,7 +25,8 @@ import (
 // priority ranking inside each bucket is preserved.
 
 var (
-	reYearInTitle = regexp.MustCompile(`(?:^|[^0-9])((?:19|20)\d{2})(?:(?=\D)|$)`)
+	// RE2 has no lookahead: match an optional non-digit boundary instead.
+	reYearInTitle = regexp.MustCompile(`(?:^|[^0-9])((?:19|20)\d{2})(?:[^0-9]|$)`)
 	reTitleSuffix = regexp.MustCompile(`(?i)\s*(?:第[一二三四五六七八九十\d]+[部季]|part\s+[ivx\d]+|\(?[ivx]{1,5}\)?|\d+)$`)
 )
 
