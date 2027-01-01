@@ -31,8 +31,6 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.media3.ui.AspectRatioFrameLayout;
-import androidx.media3.ui.PlayerView;
 import app.metastream.core.ApiClient;
 import app.metastream.core.ApiException;
 import app.metastream.core.Core;
@@ -40,6 +38,7 @@ import app.metastream.core.Fmt;
 import app.metastream.core.Models;
 import app.metastream.core.PlayerController;
 import app.metastream.core.PlayerPrefs;
+import app.metastream.core.PlayerView;
 import app.metastream.core.R;
 import app.metastream.core.SubtitleCtl;
 import app.metastream.core.Ui;
@@ -56,7 +55,8 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 /**
- * Native Android TV player: Media3/ExoPlayer + bundled FFmpeg decoder, D-pad OSD with step seeking,
+ * Native Android TV player: FSPlayer (ijkplayer + FFmpeg 8, MediaCodec hardware decoding,
+ * Blu-ray ISO / BDMV, ASS/PGS subtitles), D-pad OSD with step seeking,
  * hardware media keys, episodes / versions picker, subtitle panel (embedded / OpenSubtitles / URL / local),
  * settings panel, fatal recovery / ISO cache overlays, next-episode countdown, screenshots and remote help.
  */
@@ -543,7 +543,7 @@ public class TvPlayerActivity extends AppCompatActivity {
         playerView = new PlayerView(this);
         playerView.setBackgroundColor(Color.BLACK);
         playerView.setUseController(false);
-        playerView.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
+        playerView.setResizeMode(PlayerView.RESIZE_MODE_FIT);
         playerView.setShutterBackgroundColor(Color.BLACK);
         root.addView(playerView, matchFrame());
 

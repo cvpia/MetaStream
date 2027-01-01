@@ -1,10 +1,5 @@
 package app.metastream.core;
 
-import android.net.Uri;
-import androidx.media3.common.C;
-import androidx.media3.datasource.BaseDataSource;
-import androidx.media3.datasource.DataSource;
-import androidx.media3.datasource.DataSpec;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -12,7 +7,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import okhttp3.Call;
@@ -22,36 +16,25 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 
 /**
- * Media3 DataSource that exposes an ISO's main M2TS/VOB stream as one contiguous
- * seekable stream. Media bytes go directly from 115 CDN to this device; only the
- * small JSON plan is fetched from MetaStream. Physical blocks use a bounded LRU
- * cache and sequential prefetch to avoid thousands of tiny CDN requests.
+ * Random-access reader for an ISO's main M2TS/VOB stream backed by 115 CDN range
+ * requests and the server-provided physical extent map. Media bytes go directly
+ * from 115 CDN to this device; only the small JSON plan is fetched from
+ * MetaStream. Physical blocks use a bounded LRU cache and sequential prefetch
+ * to avoid thousands of tiny CDN requests.
+ *
+ * Engine agnostic: {@link IsoMediaSource} adapts it to FSPlayer's
+ * IMediaDataSource so the native FFmpeg demuxer can seek over it.
  */
-public final class IsoDataSource extends BaseDataSource {
+public final class IsoDataSource {
     static final int BLOCK_SIZE = 2 * 1024 * 1024;
     private static final int CACHE_BLOCKS = 12; // 24 MiB per active stream.
-
-    public static final class Factory implements DataSource.Factory {
-        private final Core core;
-        private final String id;
-
-        public Factory(Core core, String id) {
-            this.core = core;
-            this.id = id;
-        }
-
-        @Override
-        public DataSource createDataSource() {
-            return new IsoDataSource(core, id);
-        }
-    }
 
     private final Core core;
     private final String id;
     private final Object cacheLock = new Object();
     private final LinkedHashMap<Long, byte[]> cache = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<Long, byte[]> eldest) {
+        protected boolean removeEldestEntry(java.util.Map.Entry<Long, byte[]> eldest) {
             return size() > CACHE_BLOCKS;
         }
     };
@@ -60,50 +43,48 @@ public final class IsoDataSource extends BaseDataSource {
 
     private volatile Models.ISOClientPlan plan;
     private volatile boolean closed;
-    private Uri uri;
     private long position;
-    private long remaining;
-    private boolean opened;
 
-    private IsoDataSource(Core core, String id) {
-        super(true);
+    public IsoDataSource(Core core, String id) {
         this.core = core;
         this.id = id;
     }
 
-    @Override
-    public long open(DataSpec dataSpec) throws IOException {
-        transferInitializing(dataSpec);
+    /** Fetches the play plan if needed and returns the virtual stream length in bytes. */
+    public synchronized long open() throws IOException {
         closed = false;
-        uri = dataSpec.uri;
         if (plan == null) refreshPlan(false);
         Models.ISOClientPlan p = plan;
         if (p == null || p.size <= 0 || p.ranges == null || p.ranges.isEmpty()) {
             throw new IOException("ISO 直读播放计划为空");
         }
-        if (dataSpec.position < 0 || dataSpec.position > p.size) {
-            throw new EOFException("ISO seek 位置超出流长度");
-        }
-        position = dataSpec.position;
-        remaining = p.size - position;
-        if (dataSpec.length != C.LENGTH_UNSET) remaining = Math.min(remaining, dataSpec.length);
-        opened = true;
-        transferStarted(dataSpec);
-        return remaining;
+        return p.size;
     }
 
-    @Override
-    public int read(byte[] buffer, int offset, int length) throws IOException {
-        if (length == 0) return 0;
-        if (remaining == 0) return C.RESULT_END_OF_INPUT;
-        final int want = (int) Math.min(length, remaining);
+    /** Virtual stream length, or 0 before the plan has been fetched. */
+    public long size() {
+        Models.ISOClientPlan p = plan;
+        return p == null ? 0 : p.size;
+    }
+
+    /** Reads up to {@code length} bytes at an absolute virtual offset; -1 at/after EOF. */
+    public int readAt(long at, byte[] buffer, int offset, int length) throws IOException {
+        if (closed) throw new IOException("ISO 播放已关闭");
+        Models.ISOClientPlan p = plan;
+        if (p == null || p.size <= 0 || p.ranges == null || p.ranges.isEmpty()) {
+            throw new IOException("ISO 直读播放计划为空");
+        }
+        if (at >= p.size) return -1;
+        if (at < 0) at = 0;
+        if (length <= 0) return 0;
+        final int want = (int) Math.min(length, p.size - at);
         int filled = 0;
+        long pos = at;
         while (filled < want) {
-            Models.ISOClientPlan p = plan;
-            int ri = rangeAt(p.ranges, position);
+            int ri = rangeAt(p.ranges, pos);
             if (ri < 0) throw new EOFException("ISO 物理分段映射不完整");
             Models.ISOPlanRange range = p.ranges.get(ri);
-            long within = position - range.virtualOffset;
+            long within = pos - range.virtualOffset;
             int n = (int) Math.min(want - filled, range.length - within);
             if (range.hole) {
                 Arrays.fill(buffer, offset + filled, offset + filled + n, (byte) 0);
@@ -117,30 +98,24 @@ public final class IsoDataSource extends BaseDataSource {
                 System.arraycopy(block, inBlock, buffer, offset + filled, n);
                 prefetch(blockOff + BLOCK_SIZE);
             }
-            position += n;
-            remaining -= n;
+            pos += n;
             filled += n;
         }
-        bytesTransferred(filled);
         return filled;
     }
 
-    @Override
-    public Uri getUri() {
-        return uri;
+    /** Sequential read from the internal cursor (used by streaming callers). */
+    public int read(byte[] buffer, int offset, int length) throws IOException {
+        int n = readAt(position, buffer, offset, length);
+        if (n > 0) position += n;
+        return n;
     }
 
-    @Override
     public void close() {
         closed = true;
         for (Call call : calls) call.cancel();
         calls.clear();
         prefetching.clear();
-        if (opened) {
-            opened = false;
-            transferEnded();
-        }
-        uri = null;
     }
 
     private void refreshPlan(boolean fresh) throws IOException {

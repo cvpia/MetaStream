@@ -22,8 +22,8 @@ android {
             enable true
             reset()
             if (project.hasProperty('allAbis')) {
-                // CI / 全架构构建：产出 arm64-v8a / armeabi-v7a / x86 / x86_64 + universal
-                include 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'
+                // CI / 全架构构建：FSPlayer 原生库只提供 arm64-v8a / armeabi-v7a，产出这两个 + universal
+                include 'arm64-v8a', 'armeabi-v7a'
                 universalApk true
             } else {
                 // 本地默认只产出 arm64-v8a 单一 ABI

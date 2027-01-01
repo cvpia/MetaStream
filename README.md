@@ -148,6 +148,13 @@ flowchart LR
 - **Trakt.tv 同步**：设备码授权连接 Trakt 账号，把本地看完（≥90%）的电影与剧集同步到 Trakt 观看记录
 - **登录加固升级**：连续失败锁定改为递增锁定（30 秒 → 2 分钟 → 10 分钟 → 30 分钟）
 
+**v0.8.0 新增：Android / TV 播放内核切换为 FSPlayer**
+
+- **FSPlayer 内核**（ijkplayer + FFmpeg 8，LGPL-2.1）：替换原 Media3 + Jellyfin FFmpeg，`mediacodec` 硬解 HEVC / AV1 等视频、音轨软解 AC3 / DTS / TrueHD 兜底；`setOption` 统一注入 `mediacodec=1`、`framedrop=1`、`reconnect=1` 等参数
+- **302 原画直连 + 蓝光 ISO 原盘**：直链沿用原有签名刷新 / 转封装修理 / 转码 fallback 链；蓝光 ISO 通过 FSPlayer 原生 `IMediaDataSource` 桥接 `IsoDataSource`，直接按 2MB Range 从 115 CDN 读取原盘（支持 seek、LRU 缓存、预取、签名过期自动刷新），全程不落盘、不转码、不经服务端中转
+- **字幕与音轨**：内封文本字幕（ASS / SRT / VTT）统一走 FSPlayer 原生字幕轨切换与自定义字幕层；内嵌外挂 URL 字幕、PGS / DVDSUB / DVBSUB 图形字幕在面板中标出；音轨优先原生 `selectTrack` 无缝切换，失败回退重起流
+- **构建范围**：FSPlayer 原生库仅提供 arm，APK ABI 收敛为 `arm64-v8a / armeabi-v7a`（+ `universal`），TV 端本地默认 ABI 从 `x86` 改为 `arm64-v8a`
+
 </td></tr>
 </table>
 
@@ -168,15 +175,15 @@ flowchart LR
 | **Web 桌面版** | 服务端内嵌 | 完整发现 / 搜索 / 详情 / 资源 / 影视库 / 设置，桌面侧栏导航 | 部署后访问 `http://<host>:8080` |
 | **Web 手机版** | 服务端内嵌 `/m` | 全屏手势播放器、底部导航、选集 / 版本面板、画中画 / 投屏入口 | 访问 `/m` 或按 UA 自动识别 |
 | **Web TV 版** | 服务端内嵌 `/tv` | 遥控器焦点管理、虚拟键盘、OSD 进度条、步进定位、字幕抽屉 | 访问 `/tv` 或按 UA 自动识别 |
-| **Android 手机端** | `app.metastream.mobile`（原生 Java） | Media3 + Jellyfin FFmpeg 解码；手势播放；**服务端模式 / 本地独立模式**双模式 | Releases 中的 `MetaStream-Mobile-*.apk` |
+| **Android 手机端** | `app.metastream.mobile`（原生 Java） | FSPlayer（ijkplayer + FFmpeg 8）硬解，302 直连 / 蓝光 ISO 原盘直读；手势播放；**服务端模式 / 本地独立模式**双模式 | Releases 中的 `MetaStream-Mobile-*.apk` |
 | **Android TV 端** | `app.metastream.tv`（原生 Java） | Leanback 电视桌面入口，全 D-pad 遥控焦点，同款播放内核 | Releases 中的 `MetaStream-TV-*.apk` |
 | **iOS 端** | Swift 原生 App | 发现 / 搜索 / 详情 / 影视库 / 原生播放器 / 本地代理 / 字幕 | Releases 中的 `MetaStream-iOS-*.ipa`（未签名，需自签） |
 
 ### Android 端双运行模式
 
 - **服务端媒体库模式**：连接自建 MetaStream 服务端，全部数据来自 `/api/*`，与 Web 端功能对齐
-- **本地独立模式**（不依赖服务端）：本机直连 115、Cue 网关与 PanSou，影视库保存在本机 SQLite，`.strm` 写入本机目录；内置 Media3 + FFmpeg（HEVC / AC3 / DTS / TrueHD 等软解兜底），302 原画直连播放；设置项包含 115 网盘、Cue 检索网关、PanSou 搜索、TMDB 与代理、播放与 STRM、目录分类、自动转存、账号管理、访问安全、日志中心、关于、运行模式
-- 内置库：APK 打包 `arm64-v8a / armeabi-v7a / x86 / x86_64` 四套 `libffmpegJNI.so`；本地构建默认手机端仅 `arm64-v8a`、TV 端仅 `x86`，CI 发布全 ABI 包
+- **本地独立模式**（不依赖服务端）：本机直连 115、Cue 网关与 PanSou，影视库保存在本机 SQLite，`.strm` 写入本机目录；内置 FSPlayer（ijkplayer + FFmpeg 8，MediaCodec 硬解 HEVC / AV1，AC3 / DTS / TrueHD 等软解兜底），302 原画直连播放，蓝光 ISO 原盘经内置 `IMediaDataSource` 直接按 Range 读取 115 CDN 播放（不落盘、不转码）；设置项包含 115 网盘、Cue 检索网关、PanSou 搜索、TMDB 与代理、播放与 STRM、目录分类、自动转存、账号管理、访问安全、日志中心、关于、运行模式
+- 内置库：APK 打包 `arm64-v8a / armeabi-v7a` 两套 FSPlayer 原生库（`libfsplayer.so`，内置 ijkplayer + FFmpeg 8）；本地构建默认手机端仅 `arm64-v8a`、TV 端 `arm64-v8a`，CI 发布 arm 双 ABI 与 `universal` 包
 
 ## 快速开始
 
@@ -257,8 +264,8 @@ go build -o meta .
 | 客户端 | ABI / 平台 | 文件示例 |
 | --- | --- | --- |
 | Android 手机 | `arm64-v8a`（推荐） | `MetaStream-Mobile-0.5.0-arm64-v8a.apk` |
-| Android 手机 | `armeabi-v7a` / `x86` / `x86_64` / `universal` | `MetaStream-Mobile-0.5.0-*.apk` |
-| Android TV | `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` / `universal` | `MetaStream-TV-0.5.0-*.apk` |
+| Android 手机 | `armeabi-v7a` / `universal` | `MetaStream-Mobile-0.5.0-*.apk` |
+| Android TV | `arm64-v8a` / `armeabi-v7a` / `universal` | `MetaStream-TV-0.5.0-*.apk` |
 | iOS | arm64（未签名 IPA） | `MetaStream-iOS-0.5.0-universal-unsigned.ipa` |
 | 服务端 | 6 平台单二进制 | `MetaStream-Server-0.5.0-*.{bin,exe}` |
 | 校验 | SHA-256 | `SHA256SUMS.txt`、`SHA256SUMS-ios.txt`、`*.sha256` |
@@ -325,7 +332,7 @@ internal/category       MoviePilot 分类规则
 internal/media          ffmpeg 探测、内置 ffmpeg 解压、硬件加速识别与编码参数
 internal/logx           结构化日志：分级、脱敏、Ring Buffer、JSONL 轮转 gzip
 web/                    内嵌前端（原生 JS SPA：桌面 / 手机 / TV 共用播放内核与功能模块）
-android/                原生 Android 工程（core 共享库 / mobile 手机端 / tv 电视端，Media3 + FFmpeg）
+android/                原生 Android 工程（core 共享库 / mobile 手机端 / tv 电视端，FSPlayer + FFmpeg 8）
 ios/                    iOS 原生 App（Swift，含本地代理与原生播放器）
 docs/                   项目主页静态页
 scripts/                构建与发布脚本（fetch-ffmpeg.sh、docker-release.sh 等）
@@ -345,7 +352,7 @@ scripts/                构建与发布脚本（fetch-ffmpeg.sh、docker-release
 ## 致谢
 
 - [TMDB](https://www.themoviedb.org/) / 豆瓣 提供影片元数据
-- [Media3 / ExoPlayer](https://github.com/androidx/media) 与 [Jellyfin FFmpeg Decoder](https://github.com/jellyfin/jellyfin-androidx-media) 提供 Android 播放与软解能力
+- [FSPlayer](https://github.com/debugly/fsplayer)（ijkplayer + FFmpeg 8）提供 Android / Android TV 的硬解与软解播放内核
 - [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) 提供纯 Go SQLite 驱动
 
 <div align="center">

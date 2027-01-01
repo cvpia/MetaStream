@@ -1,4 +1,4 @@
 package server
 
 // Version is the application version. Overridden at build time via -ldflags "-X meta/internal/server.Version=...".
-var Version = "0.7.0"
+var Version = "0.8.0"

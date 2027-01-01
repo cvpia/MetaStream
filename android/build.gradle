@@ -7,7 +7,6 @@ ext {
     compileSdkVersion = 36
     minSdkVersion = 23
     targetSdkVersion = 36
-    media3Version = '1.9.0'
 }
 
 def androidTestDefaults = { proj ->

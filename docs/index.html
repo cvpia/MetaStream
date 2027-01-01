@@ -862,7 +862,7 @@ pre .p { color: #8fb4ff; }
         <article class="feature reveal">
           <div class="fic"><svg class="ic"><use href="#i-devices"/></svg></div>
           <h3>Web 三端 + 原生 Android / iOS / TV</h3>
-          <p>桌面、手机（/m）、TV（/tv）网页端共用同一套功能与播放内核；另有原生 Android 手机 / TV 客户端（Media3 + FFmpeg 解码）与 iOS 原生 App。手机端手势播放、TV 端遥控器焦点与虚拟键盘，Android 还支持不依赖服务端的本地独立模式。</p>
+          <p>桌面、手机（/m）、TV（/tv）网页端共用同一套功能与播放内核；另有原生 Android 手机 / TV 客户端（FSPlayer：ijkplayer + FFmpeg 8 硬解，支持 302 直连与蓝光 ISO 原盘直读）与 iOS 原生 App。手机端手势播放、TV 端遥控器焦点与虚拟键盘，Android 还支持不依赖服务端的本地独立模式。</p>
           <div class="fmeta"><span class="mini-tag">Web 三端</span><span class="mini-tag">Android / TV</span><span class="mini-tag">iOS</span><span class="mini-tag">本地独立模式</span></div>
         </article>
         <article class="feature reveal">
@@ -1025,7 +1025,7 @@ pre .p { color: #8fb4ff; }
             <div class="dc-ic"><svg class="ic"><use href="#i-android"/></svg></div>
             <div>
               <b>手机 / TV / iOS 客户端</b>
-              <p>网页端直接访问 <code>/m</code> 或 <code>/tv</code>；Android 手机端、Android TV 端（原生，内置 Media3 + FFmpeg 软解）与 iOS 客户端可在 GitHub Releases 下载（Release 自动构建全 ABI APK 与未签名 IPA）。Android 端还支持本地独立模式。</p>
+              <p>网页端直接访问 <code>/m</code> 或 <code>/tv</code>；Android 手机端、Android TV 端（原生，内置 FSPlayer + FFmpeg 8 解码）与 iOS 客户端可在 GitHub Releases 下载（Release 自动构建全 ABI APK 与未签名 IPA）。Android 端还支持本地独立模式。</p>
             </div>
           </div>
           <div class="deploy-card reveal">
@@ -1275,12 +1275,12 @@ pre .p { color: #8fb4ff; }
                 <li>根地址会按 User-Agent 自动识别 Android TV / SMART-TV / Tizen / Web0S 等跳转 TV 版，Mobi / Android / iPhone 跳转手机版。</li>
               </ul>
               <h4>原生 Android 客户端（手机 + TV）</h4>
-              <p>纯原生 Android 工程（Gradle 多模块，Java 构建 View，无 WebView），内置 Media3 / ExoPlayer 与 Jellyfin FFmpeg 解码扩展（打包四套 <code>libffmpegJNI.so</code>，可软解 HEVC / AC3 / DTS / TrueHD 等）：</p>
+              <p>纯原生 Android 工程（Gradle 多模块，Java 构建 View，无 WebView），内置 FSPlayer（ijkplayer + FFmpeg 8）播放内核，MediaCodec 硬件解码 HEVC / AV1，AC3 / DTS / TrueHD 等音频可软解，支持 302 原画直连与蓝光 ISO 原盘经 <code>IMediaDataSource</code> 直接按 Range 播放：</p>
               <ul>
                 <li><strong>手机端</strong> <code>app.metastream.mobile</code>：底部导航（发现 / 搜索 / 影视库 / 设置）+ 全屏手势播放器（双击快进、滑动调亮度音量、长按倍速、双指缩放、锁屏防误触、画中画 / 投屏）。</li>
                 <li><strong>TV 端</strong> <code>app.metastream.tv</code>：左侧导航 + 内容区，<code>LEANBACK_LAUNCHER</code> 电视桌面入口，全 D-pad 焦点管理、遥控器虚拟键盘、OSD 步进进度条与字幕抽屉；可与手机端同机共存。</li>
                 <li><strong>双运行模式：</strong>服务端媒体库模式对接自建 MetaStream；<strong>本地独立模式</strong>不依赖服务端，本机直连 115、Cue 网关与 PanSou，SQLite 影视库与 STRM 保存在本机，设置项涵盖 115、Cue、PanSou、TMDB 与代理、播放与 STRM、目录分类、自动转存、账号、访问安全、日志中心与运行模式切换。</li>
-                <li><strong>下载：</strong>GitHub Releases 提供手机端与 TV 端全 ABI APK（<code>arm64-v8a / armeabi-v7a / x86 / x86_64 / universal</code>）与 SHA256SUMS；本地默认构建手机端仅 <code>arm64-v8a</code>、TV 端仅 <code>x86</code>。</li>
+                <li><strong>下载：</strong>GitHub Releases 提供手机端与 TV 端 APK（<code>arm64-v8a / armeabi-v7a / universal</code>）与 SHA256SUMS；本地默认构建手机端仅 <code>arm64-v8a</code>、TV 端 <code>arm64-v8a</code>。</li>
               </ul>
               <h4>iOS 客户端</h4>
               <p>仓库 <code>ios/</code> 为 Swift 原生 App（发现 / 搜索 / 详情 / 影视库 / 设置、AVPlayer 播放内核、本地代理与字幕），由 GitHub Actions 在 macOS runner 构建 ARM64 未签名 IPA，发布在 GitHub Releases，使用前需自行签名安装。</p>

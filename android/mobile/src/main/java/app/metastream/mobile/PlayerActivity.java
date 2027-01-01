@@ -50,8 +50,6 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.SwitchCompat;
 import androidx.core.content.ContextCompat;
-import androidx.media3.ui.AspectRatioFrameLayout;
-import androidx.media3.ui.PlayerView;
 import app.metastream.core.ApiClient;
 import app.metastream.core.ApiException;
 import app.metastream.core.Core;
@@ -59,6 +57,7 @@ import app.metastream.core.Fmt;
 import app.metastream.core.Models;
 import app.metastream.core.PlayerController;
 import app.metastream.core.PlayerPrefs;
+import app.metastream.core.PlayerView;
 import app.metastream.core.R;
 import app.metastream.core.SubtitleCtl;
 import app.metastream.core.Ui;
@@ -74,7 +73,8 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Native phone player: Media3/ExoPlayer + bundled FFmpeg decoder, custom gesture layer,
+ * Native phone player: FSPlayer (ijkplayer + FFmpeg 8, MediaCodec hardware decoding,
+ * Blu-ray ISO / BDMV, ASS/PGS subtitles), custom gesture layer,
  * timeline/chips control bar, settings / episodes+versions / subtitle sheets,
  * ISO cache progress & fatal recovery overlays, PiP, cast/share URL and frame screenshots.
  */
@@ -619,7 +619,7 @@ public class PlayerActivity extends AppCompatActivity {
         playerView = new PlayerView(this);
         playerView.setBackgroundColor(Color.BLACK);
         playerView.setUseController(false);
-        playerView.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
+        playerView.setResizeMode(PlayerView.RESIZE_MODE_FIT);
         playerView.setShutterBackgroundColor(Color.BLACK);
         root.addView(playerView, matchFrame());
 
@@ -1307,7 +1307,7 @@ public class PlayerActivity extends AppCompatActivity {
                                 dur > 0 ? (int) Math.round(target / dur * 100) : null);
                     } else if (gMode == 2) {
                         float vol = clampF(gStartVol - dy / (h * 0.6f), 0f, 1f);
-                        if (controller != null && controller.exoPlayer() != null) controller.exoPlayer().setVolume(vol);
+                        if (controller != null) controller.setVolume(vol);
                         showGestureHint("音量 " + Math.round(vol * 100) + "%", "右侧上下滑动调节音量", Math.round(vol * 100));
                     } else if (gMode == 3) {
                         float b = clampF(gStartBright - dy / (h * 0.6f), 0.01f, 1f);
@@ -1346,7 +1346,7 @@ public class PlayerActivity extends AppCompatActivity {
                         if (controller != null) {
                             float vol = clampF(gStartVol - (y - gDownY) / (h * 0.6f), 0f, 1f);
                             controller.prefs().setVolume(vol);
-                            if (controller.exoPlayer() != null) controller.exoPlayer().setVolume(vol);
+                            controller.setVolume(vol);
                         }
                         hideGestureHint();
                         return true;
