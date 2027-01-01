@@ -245,7 +245,9 @@ jobs:
       - name: Download all artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download ${{ github.run_id }} -R ${{ github.repository }} --dir artifacts --exclude '*.dockerbuild'
+        # gh's `run download` on this runner has no --exclude flag; whitelist
+        # our artifacts instead, which skips buildx's *.dockerbuild logs.
+        run: gh run download ${{ github.run_id }} -R ${{ github.repository }} --dir artifacts -p 'MetaStream-*'
       - name: List artifacts
         run: |
           rm -rf artifacts/*.dockerbuild
