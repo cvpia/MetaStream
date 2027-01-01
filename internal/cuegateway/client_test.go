@@ -24,7 +24,7 @@ func TestFindAndResolve(t *testing.T) {
 			if in["query"] != "沙丘" {
 				t.Fatalf("unexpected query: %q", in["query"])
 			}
-			_, _ = w.Write([]byte(`{"items":[{"title":"沙丘","name":"沙丘 2021 2160p REMUX","year":2021,"resolution":2160,"size":52428800000,"ref":"opaque-ref-1"},{"title":"沙丘","name":"沙丘 2021 1080p","year":2021,"resolution":1080,"size":8000000000,"ref":"opaque-ref-2"}]}`))
+			_, _ = w.Write([]byte(`{"items":[{"title":"沙丘","name":"沙丘 2021 2160p REMUX","year":2021,"resolution":2160,"size":52428800000,"ref":"opaque-ref-1"},{"title":"沙丘","name":"沙丘 2021 1080p","year":2021,"resolution":1080,"size":8000000000,"ref":"opaque-ref-2"},{"title":"沙丘","name":"沙丘 2021 2160p 原盘","year":2021,"resolution":2160,"size":0,"torrent_bytes":435019,"ref":"opaque-ref-3"}]}`))
 		case "/v1/resolve":
 			resolveCalls++
 			var in map[string]string
@@ -48,12 +48,18 @@ func TestFindAndResolve(t *testing.T) {
 	if searchCalls != 1 || resolveCalls != 0 {
 		t.Fatalf("expected lazy resolve: search=%d resolve=%d", searchCalls, resolveCalls)
 	}
-	if len(res.Candidates) != 1 || len(res.Candidates[0].Resources) != 2 {
+	if len(res.Candidates) != 1 || len(res.Candidates[0].Resources) != 3 {
 		t.Fatalf("unexpected candidates: %+v", res)
 	}
 	r0 := res.Candidates[0].Resources[0]
 	if r0.AccessTicket != "opaque-ref-1" || r0.FileSize == "" || !r0.IsMagnet() {
 		t.Fatalf("bad resource: %+v", r0)
+	}
+	// Torrent-only item (no media size): FileSize must stay empty so the
+	// content sieve never mistakes the .torrent file size for media size.
+	r2 := res.Candidates[0].Resources[2]
+	if r2.FileSize != "" {
+		t.Fatalf("torrent-only item must have empty FileSize, got %q", r2.FileSize)
 	}
 	if res.Requests.Search != 1 || res.Requests.Access != 0 {
 		t.Fatalf("bad stats: %+v", res.Requests)

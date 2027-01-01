@@ -297,10 +297,11 @@ func (c *Client) Find115(ctx context.Context, title, altTitle string, year, tmdb
 			continue
 		}
 		seen[ref] = true
+		// FileSize must always reflect the MEDIA size. Torrent-only items have
+		// no media size (Size=0) and falling back to torrent_bytes (the size of
+		// the .torrent file itself, a few hundred KB) made the content sieve
+		// treat every torrent as sub-threshold and hide all gateway results.
 		size := it.Size
-		if size <= 0 {
-			size = it.TorrentBytes
-		}
 		rs = append(rs, Resource{
 			ID:               c.resourceID(ref),
 			ResourceType:     "magnet",
