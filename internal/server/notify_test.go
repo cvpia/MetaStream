@@ -223,7 +223,7 @@ func TestRenderNotifyTemplate(t *testing.T) {
 	// Custom override wins; unknown vars render empty.
 	custom := map[string]string{"transfer.completed": "自定义 {{title}} {{missing}}"}
 	title2, _ := renderNotifyTemplate("transfer.completed", custom, map[string]string{"title": "沙丘"})
-	if title2 != "自定义 沙丘 " {
+	if title2 != "自定义 沙丘" {
 		t.Fatalf("custom title = %q", title2)
 	}
 }

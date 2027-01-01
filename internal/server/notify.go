@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,6 +15,9 @@ import (
 )
 
 var notifyHTTP = &http.Client{Timeout: 10 * time.Second}
+
+// reUnknownVar strips leftover {{...}} placeholders that no variable filled.
+var reUnknownVar = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 
 // notifyChannelConfigured reports whether at least one push channel is set up
 // and enabled.
@@ -80,7 +84,12 @@ func renderNotifyTemplate(event string, custom map[string]string, vars map[strin
 		pairs = append(pairs, "{{"+k+"}}", v)
 	}
 	repl := strings.NewReplacer(pairs...)
-	return repl.Replace(title), repl.Replace(body)
+	title = repl.Replace(title)
+	body = repl.Replace(body)
+	// Unknown placeholders render as empty, matching the settings hint.
+	title = reUnknownVar.ReplaceAllString(title, "")
+	body = reUnknownVar.ReplaceAllString(body, "")
+	return strings.TrimSpace(title), strings.TrimSpace(body)
 }
 
 // notifyEvent renders the configured (or default) template for the event and
