@@ -1311,6 +1311,8 @@ struct AboutPane: View {
     @ObservedObject var state: AppState
     @State private var info: AboutInfo?
     @State private var transfers: [TransferRecord] = []
+    @State private var upd: UpdateInfo?
+    @State private var updBusy = false
     private var theme: ThemeColors { state.theme }
 
     var body: some View {
@@ -1331,6 +1333,35 @@ struct AboutPane: View {
                     ShareHelper.openURL(info?.repo ?? "https://github.com/cvpia/MetaStream")
                 }
             }
+            SettingsCard(title: "版本更新", subtitle: "服务端每 6 小时自动检测 GitHub Releases，也可手动立即检查。", theme: theme) {
+                if let u = upd {
+                    HStack {
+                        Text(u.hasUpdate == true ? "发现新版本 \(u.latest ?? "")" : "版本已是最新").font(.system(size: 14, weight: .semibold)).foregroundColor(u.hasUpdate == true ? theme.accent : theme.text)
+                        Spacer()
+                        Text("当前 \(u.current ?? info?.version ?? "-")").font(.caption).foregroundColor(theme.muted)
+                    }
+                    if let err = u.error, !err.isEmpty {
+                        Text("检查失败：\(err)").font(.caption).foregroundColor(.red)
+                    }
+                    if let p = u.publishedAt, !p.isEmpty { kvLine("发布时间", String(p.prefix(10)), theme) }
+                    if let n = u.notes, !n.isEmpty {
+                        Text(n).font(.caption).foregroundColor(theme.muted).lineLimit(12).fixedSize(horizontal: false, vertical: true)
+                    }
+                    SecondaryAction(title: "打开发布页", theme: theme) {
+                        let url = (u.htmlUrl?.isEmpty == false) ? u.htmlUrl! : "https://github.com/cvpia/MetaStream/releases"
+                        ShareHelper.openURL(url)
+                    }
+                } else {
+                    Text("正在检查新版本…").font(.caption).foregroundColor(theme.muted)
+                }
+                SecondaryAction(title: updBusy ? "检查中…" : "立即检查", theme: theme, enabled: !updBusy) {
+                    updBusy = true
+                    Task {
+                        upd = try? await state.meta.checkUpdate()
+                        updBusy = false
+                    }
+                }
+            }
             SettingsCard(title: "最近转存记录", theme: theme) {
                 if transfers.isEmpty { Text("暂无转存记录").font(.subheadline).foregroundColor(theme.muted) }
                 ForEach(transfers.prefix(20)) { t in
@@ -1349,6 +1380,7 @@ struct AboutPane: View {
         .task {
             info = try? await state.meta.about()
             transfers = (try? await state.meta.transfers(limit: 30)) ?? info?.recentTransfers ?? []
+            upd = try? await state.meta.updateInfo()
         }
     }
 }

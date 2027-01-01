@@ -47,6 +47,7 @@ var notifyEventDescs = []NotifyEventDesc{
 	{"request.failed", "求片失败", "title message"},
 	{"subscription.done", "订阅已入库", "title message"},
 	{"account.expiring", "账号即将到期", "username expireAt"},
+	{"update.available", "发现新版本", "current latest url name notes"},
 	{"test", "测试通知", "（无变量）"},
 }
 
@@ -61,7 +62,8 @@ var notifyTemplateDefaults = map[string]string{
 	"request.failed":     "❌ 求片失败：《{{title}}》\n{{message}}",
 	"subscription.done":  "📮 订阅已入库：《{{title}}》\n{{message}}",
 	"account.expiring":   "⏰ 账号「{{username}}」即将到期\n到期时间：{{expireAt}}，请及时在「账号管理」续期。",
-	"test":               "MetaStream 测试通知\n如果你收到这条消息，说明推送配置成功。覆盖事件：入库 / 转存失败 / 115 失效 / 求片 / 订阅 / 账号到期。",
+	"update.available":   "🚀 MetaStream 新版本 {{latest}} 已发布\n当前版本：{{current}}\n更新说明：{{notes}}\n查看与下载：{{url}}",
+	"test":               "MetaStream 测试通知\n如果你收到这条消息，说明推送配置成功。覆盖事件：入库 / 转存失败 / 115 失效 / 求片 / 订阅 / 账号到期 / 新版本发布。",
 }
 
 // renderNotifyTemplate fills a template for one event: the first line becomes

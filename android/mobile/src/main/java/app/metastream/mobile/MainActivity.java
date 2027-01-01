@@ -468,9 +468,12 @@ public class MainActivity extends AppCompatActivity implements Host {
         card.addView(Widgets.label(this, "服务器地址"));
         EditText et = Widgets.input(this, "http://192.168.1.10:8080", core.api.hasSavedServer() ? core.api.getServer() : "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         card.addView(et);
-        TextView hint = Widgets.hint(this, "请输入局域网或公网地址，例如 http://192.168.31.178:8080 或 https://media.example.com。手机需能访问该地址。");
+        TextView hint = Widgets.hint(this, "请输入局域网或公网地址，例如 http://192.168.31.178:8080 或 https://media.example.com（自签名证书需开启下方开关）。手机需能访问该地址。");
         hint.setPadding(0, Widgets.dp(8), 0, Widgets.dp(8));
         card.addView(hint);
+        card.addView(Widgets.switchRow(this, "信任自签名 HTTPS 证书",
+                "服务器使用自签名证书 / 私有 CA 时开启（跳过证书校验，仅建议用于自建服务器与可信网络）",
+                core.api.isInsecureTls(), v -> core.api.setInsecureTls(v)));
         if (error != null && !error.isEmpty()) {
             TextView err = Widgets.tv(this, error, 12.5f, Widgets.DANGER, false);
             err.setPadding(0, 0, 0, Widgets.dp(8));

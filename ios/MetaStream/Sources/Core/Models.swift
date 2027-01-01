@@ -1311,6 +1311,20 @@ struct AboutInfo: Codable {
     }
 }
 
+struct UpdateInfo: Codable {
+    var current: String?
+    var latest: String?
+    var hasUpdate: Bool?
+    var publishedAt: String?
+    var releaseName: String?
+    var notes: String?
+    var htmlUrl: String?
+    var checkedAt: String?
+    var error: String?
+    var checkEnabled: Bool?
+    var repo: String?
+}
+
 struct QRChannel: Codable {
     var key: String = ""
     var label: String = ""

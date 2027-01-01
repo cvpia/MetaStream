@@ -125,6 +125,12 @@ type Server struct {
 	imgFlight map[string]*imgFlightCall
 	imgBytes  int64
 	imgDir    string
+
+	// GitHub release update check cache (see update.go).
+	updMu      sync.Mutex
+	updInfo    UpdateInfo
+	updChecked time.Time
+	updRunning bool
 }
 
 type probeEntry struct {
@@ -194,6 +200,7 @@ func New(st *store.Store) *Server {
 	go s.cacheJanitorLoop()
 	go s.requestLoop()
 	go s.subscriptionLoop()
+	go s.updateLoop()
 	return s
 }
 
@@ -326,6 +333,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/trakt/sync", s.handleTraktSync)
 	s.mux.HandleFunc("POST /api/trakt/disconnect", s.handleTraktDisconnect)
 	s.mux.HandleFunc("GET /api/about", s.handleAbout)
+	s.mux.HandleFunc("GET /api/update", s.handleUpdateInfo)
+	s.mux.HandleFunc("POST /api/update/check", s.handleUpdateCheck)
+	s.mux.HandleFunc("POST /api/settings/update", s.handleSaveUpdateSettings)
 	s.mux.HandleFunc("GET /api/transfers", s.handleTransfersList)
 	s.mux.HandleFunc("GET /api/autoplan", s.handleAutoPlanGet)
 	s.mux.HandleFunc("GET /api/autoplan/progress", s.handleAutoPlanProgress)

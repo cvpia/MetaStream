@@ -311,6 +311,27 @@ public final class Widgets {
         return lum < 140;
     }
 
+    /** Label + description + Material switch row (boolean settings). */
+    public static LinearLayout switchRow(Context ctx, String label, String desc, boolean checked, java.util.function.Consumer<Boolean> onChange) {
+        LinearLayout row = hbox(ctx);
+        row.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout texts = vbox(ctx);
+        texts.addView(tv(ctx, label, 13.5f, text(), false));
+        if (desc != null && !desc.isEmpty()) {
+            TextView d = hint(ctx, desc);
+            d.setPadding(0, dp(2), 0, 0);
+            texts.addView(d);
+        }
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        androidx.appcompat.widget.SwitchCompat sw = new androidx.appcompat.widget.SwitchCompat(ctx);
+        sw.setChecked(checked);
+        if (onChange != null) sw.setOnCheckedChangeListener((b, v) -> onChange.accept(v));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.leftMargin = dp(8);
+        row.addView(sw, slp);
+        return row;
+    }
+
     /** Pill chip; "on" uses accent tint. */
     public static TextView chip(Context ctx, String label, boolean on, View.OnClickListener click) {
         TextView t = tv(ctx, label, 12.5f, on ? (isDarkColor(accent()) ? Color.WHITE : 0xFF06110E) : text(), on);

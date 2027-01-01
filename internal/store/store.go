@@ -215,8 +215,16 @@ type Config struct {
 	Indexers     []Indexer `json:"indexers,omitempty"`
 	Notify       Notify    `json:"notify,omitempty"`
 	// SubCheckMinutes is the watch-subscription patrol interval (default 360).
-	SubCheckMinutes int     `json:"subCheckMinutes,omitempty"`
-	Trakt           TraktCfg `json:"trakt,omitempty"`
+	SubCheckMinutes int       `json:"subCheckMinutes,omitempty"`
+	Trakt           TraktCfg  `json:"trakt,omitempty"`
+	Update          UpdateCfg `json:"update,omitempty"`
+}
+
+// UpdateCfg controls the server-side GitHub release update check. Zero value
+// means "enabled", so existing configs keep checking without migration.
+type UpdateCfg struct {
+	Disabled     bool   `json:"disabled,omitempty"`
+	LastNotified string `json:"lastNotified,omitempty"` // latest tag already pushed via notify channels
 }
 
 // TraktCfg holds the Trakt.tv integration: an application's client id/secret

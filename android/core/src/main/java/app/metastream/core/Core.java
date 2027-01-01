@@ -56,7 +56,9 @@ public final class Core {
         api = new ApiClient(app, defaultServer);
         meta = new MetaApi(api);
         try {
-            ImageLoader loader = new ImageLoader.Builder(app).okHttpClient(api.imageHttpClient()).crossfade(true).build();
+            ImageLoader loader = new ImageLoader.Builder(app)
+                    .callFactory(request -> api.imageHttpClient().newCall(request))
+                    .crossfade(true).build();
             Coil.setImageLoader(loader);
         } catch (Throwable ignored) {
         }

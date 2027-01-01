@@ -544,9 +544,23 @@ public class MetaApi {
         return file == null || file.isEmpty() ? u : u + "?file=" + enc(file);
     }
 
-    // ---------------- about ----------------
+    // ---------------- about / update ----------------
     public Models.About about() throws ApiException {
         return api.get("/api/about", Models.About.class);
+    }
+
+    public Models.UpdateInfo updateInfo() throws ApiException {
+        return api.get("/api/update", Models.UpdateInfo.class);
+    }
+
+    public Models.UpdateInfo checkUpdate() throws ApiException {
+        return api.post("/api/update/check", new JsonObject(), Models.UpdateInfo.class);
+    }
+
+    public void saveUpdateCheck(boolean enabled) throws ApiException {
+        JsonObject body = new JsonObject();
+        body.addProperty("enabled", enabled);
+        api.post("/api/settings/update", body, JsonObject.class);
     }
 
     public static class TransfersResponse {

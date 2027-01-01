@@ -12,12 +12,19 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Type;
+import java.security.SecureRandom;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Cookie;
 import okhttp3.CookieJar;
@@ -40,17 +47,19 @@ public class ApiClient {
     private static final String PREFS = "metastream_prefs";
     private static final String K_SERVER = "server_url";
     private static final String K_LOCAL_MODE = "local_mode";
+    private static final String K_TLS_INSECURE = "tls_insecure";
     private static final String K_COOKIES = "cookies_";
 
     public final Gson gson = new GsonBuilder().create();
     private final SharedPreferences prefs;
-    private final OkHttpClient http;
-    private final OkHttpClient imageHttp;
+    private OkHttpClient http;
+    private OkHttpClient imageHttp;
     private final PrefCookieJar cookieJar = new PrefCookieJar();
     private final Map<String, List<Cookie>> cookieCache = new HashMap<>();
     private String server;
     private Runnable onUnauthorized;
     private boolean localMode;
+    private boolean insecureTls;
     private LocalEngine localEngine;
 
     public ApiClient(Context ctx, String defaultServer) {
@@ -59,7 +68,19 @@ public class ApiClient {
         String saved = prefs.getString(K_SERVER, null);
         server = normalizeServer(saved == null || saved.trim().isEmpty() ? defaultServer : saved);
         localMode = prefs.getBoolean(K_LOCAL_MODE, false);
-        http = new OkHttpClient.Builder()
+        insecureTls = prefs.getBoolean(K_TLS_INSECURE, false);
+        buildClients();
+        if (localMode) initLocalEngine(app);
+    }
+
+    /**
+     * Builds the HTTP clients. When the user enables "trust self-signed HTTPS"
+     * (自建服务器常用自签证书 / 私有 CA), both the API client and the image
+     * client accept any certificate and hostname; otherwise the platform trust
+     * store is used unchanged.
+     */
+    private void buildClients() {
+        OkHttpClient.Builder b = new OkHttpClient.Builder()
                 .cookieJar(cookieJar)
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(150, TimeUnit.SECONDS)
@@ -67,14 +88,39 @@ public class ApiClient {
                 .callTimeout(0, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .followRedirects(true)
-                .followSslRedirects(true)
-                .build();
+                .followSslRedirects(true);
+        if (insecureTls) {
+            try {
+                final X509TrustManager trustAll = new X509TrustManager() {
+                    @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+                    @Override public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+                    @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                };
+                SSLContext sc = SSLContext.getInstance("TLS");
+                sc.init(null, new TrustManager[]{trustAll}, new SecureRandom());
+                b.sslSocketFactory(sc.getSocketFactory(), trustAll);
+                b.hostnameVerifier((hostname, session) -> true);
+            } catch (Exception ignored) {
+            }
+        }
+        http = b.build();
         // Coil image loads use the same cookie-aware client with short timeouts.
         imageHttp = http.newBuilder()
                 .readTimeout(30, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
                 .build();
-        if (localMode) initLocalEngine(app);
+    }
+
+    /** True when HTTPS certificate / hostname verification is relaxed (self-signed servers). */
+    public boolean isInsecureTls() {
+        return insecureTls;
+    }
+
+    public void setInsecureTls(boolean enabled) {
+        if (insecureTls == enabled) return;
+        insecureTls = enabled;
+        prefs.edit().putBoolean(K_TLS_INSECURE, enabled).apply();
+        buildClients();
     }
 
     private void initLocalEngine(Context ctx) {
@@ -198,7 +244,7 @@ public class ApiClient {
             if (resp.isSuccessful()) return text;
             throw toError(resp.code(), text);
         } catch (IOException e) {
-            throw new ApiException("无法连接服务器：" + safeMessage(e), 0, false, false, false);
+            throw new ApiException("无法连接服务器：" + connectionError(e), 0, false, false, false);
         }
     }
 
@@ -252,7 +298,7 @@ public class ApiClient {
             }
             return b == null ? new byte[0] : b.bytes();
         } catch (IOException e) {
-            throw new ApiException("下载失败：" + safeMessage(e), 0, false, false, false);
+            throw new ApiException("下载失败：" + connectionError(e), 0, false, false, false);
         }
     }
 
@@ -271,7 +317,7 @@ public class ApiClient {
                 while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
             }
         } catch (IOException e) {
-            throw new ApiException("下载失败：" + safeMessage(e), 0, false, false, false);
+            throw new ApiException("下载失败：" + connectionError(e), 0, false, false, false);
         }
     }
 
@@ -287,7 +333,7 @@ public class ApiClient {
                 if (out == null) throw new ApiException("上传响应为空");
                 return out;
             } catch (IOException e) {
-                throw new ApiException("上传失败：" + safeMessage(e), 0, false, false, false);
+                throw new ApiException("上传失败：" + connectionError(e), 0, false, false, false);
             }
         }
         MediaType mt;
@@ -306,7 +352,7 @@ public class ApiClient {
             if (out == null) throw new ApiException("上传响应为空");
             return out;
         } catch (IOException e) {
-            throw new ApiException("上传失败：" + safeMessage(e), 0, false, false, false);
+            throw new ApiException("上传失败：" + connectionError(e), 0, false, false, false);
         }
     }
 
@@ -344,6 +390,30 @@ public class ApiClient {
     public static String safeMessage(Throwable t) {
         String m = t.getMessage();
         return m == null || m.isEmpty() ? t.getClass().getSimpleName() : m;
+    }
+
+    /** True when the exception chain is a TLS certificate / hostname failure. */
+    public static boolean isTlsError(Throwable t) {
+        int depth = 0;
+        for (Throwable c = t; c != null && depth < 12; c = c.getCause() == c ? null : c.getCause(), depth++) {
+            if (c instanceof SSLException || c instanceof CertificateException) return true;
+            String m = c.getMessage();
+            if (m == null) continue;
+            String l = m.toLowerCase(java.util.Locale.ROOT);
+            if (l.contains("trust anchor") || l.contains("certificate") || l.contains("hostname")
+                    || l.contains("sslhandshake") || l.contains("handshake failed") || l.contains("certpath")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Human message for a network failure, with an actionable hint for self-signed HTTPS. */
+    public static String connectionError(Throwable t) {
+        if (isTlsError(t)) {
+            return "HTTPS 证书校验失败（服务器可能使用自签名或私有 CA 证书）。请回到服务器地址页开启「信任自签名 HTTPS 证书」后重试，或为服务器配置受信任的证书。";
+        }
+        return safeMessage(t);
     }
 
     /** Cookie jar that persists cookies as plain lines in SharedPreferences. */

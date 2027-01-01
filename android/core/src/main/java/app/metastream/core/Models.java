@@ -850,6 +850,21 @@ public final class Models {
         public List<TransferRecord> recentTransfers = new ArrayList<>();
     }
 
+    /** GET /api/update — GitHub release check result. */
+    public static class UpdateInfo {
+        public String current = "";
+        public String latest = "";
+        public boolean hasUpdate;
+        public String publishedAt = "";
+        public String releaseName = "";
+        public String notes = "";
+        public String htmlUrl = "";
+        public String checkedAt = "";
+        public String error = "";
+        public boolean checkEnabled;
+        public String repo = "https://github.com/cvpia/MetaStream";
+    }
+
     public static class QRChannel {
         public String key = "";
         public String label = "";

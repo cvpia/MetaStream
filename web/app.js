@@ -382,6 +382,39 @@
     </div>`;
   }
 
+  /* ----- GitHub 版本更新提示 ----- */
+  function paintUpdateBadge() {
+    const nav = $('#nav');
+    if (!nav) return;
+    const u = S.update;
+    let b = $('#navUpdate');
+    if (u && u.hasUpdate) {
+      if (!b) {
+        b = document.createElement('button');
+        b.id = 'navUpdate';
+        b.className = 'nav-item';
+        b.dataset.goto = 'settings?tab=about';
+        nav.appendChild(b);
+      }
+      b.innerHTML = `${ICON.download}<span>发现新版本 <span class="badge accent">${esc(u.latest || '')}</span></span>`;
+      try {
+        const key = 'ms_update_seen_' + (u.latest || '');
+        if (!sessionStorage.getItem(key)) {
+          sessionStorage.setItem(key, '1');
+          toast(`发现新版本 ${u.latest}，可在「关于」查看更新说明`, 'info', 5200);
+        }
+      } catch (e) {}
+    } else if (b) {
+      b.remove();
+    }
+  }
+  async function refreshUpdateNotice() {
+    try {
+      S.update = await api('/api/update');
+      paintUpdateBadge();
+    } catch (e) { /* 更新检测失败不影响主流程 */ }
+  }
+
   function renderShell() {
     const app = $('#app');
     app.innerHTML = `
@@ -4231,15 +4264,42 @@
       const box = $('#aboutContent');
       if (!box) return;
       try {
-        const a = await api('/api/about');
+        const [a, upd] = await Promise.all([
+          api('/api/about'),
+          api('/api/update').catch(() => null),
+        ]);
+        if (upd) { S.update = upd; paintUpdateBadge(); }
+        const u = upd || {};
         const d = a.database || {};
         const cell = (k, v, sub) => `<div style="background:var(--panel-2);border:1px solid var(--border);border-radius:12px;padding:14px 16px"><div style="font-size:12px;color:var(--muted)">${esc(k)}</div><div style="font-size:17px;font-weight:700;margin-top:4px;word-break:break-all">${v}</div>${sub ? `<div style="font-size:12px;color:var(--muted);margin-top:5px;word-break:break-all;line-height:1.6">${sub}</div>` : ''}</div>`;
         const recRows = (a.recentTransfers || []).map((r) => `<div class="file-row" style="align-items:flex-start"><div style="flex:1;min-width:0"><div class="fn">${esc(r.title)} <span class="badge accent">${esc(r.category || (r.mediaType === 'tv' ? '电视剧' : '电影'))}</span></div><div class="fs" style="word-break:break-all">${esc(r.panPath || '')}</div></div><div style="font-size:12px;color:var(--muted);white-space:nowrap">${r.status === 'completed' ? '已完成' : r.status === 'failed' ? '失败' : '下载中'} · ${esc(String(r.createdAt || '').replace('T', ' ').slice(0, 19))}</div></div>`).join('');
+        let updCard = '';
+        if (upd) {
+          const latest = u.latest || '';
+          const checked = u.checkedAt ? String(u.checkedAt).replace('T', ' ').slice(0, 19) : '';
+          const notes = u.notes ? `<div style="margin-top:10px;padding:12px 14px;background:var(--panel-2);border:1px solid var(--border);border-radius:12px;font-size:13px;line-height:1.75;white-space:pre-wrap;max-height:260px;overflow:auto">${esc(u.notes)}</div>` : '';
+          updCard = `<div style="margin-bottom:16px;padding:16px 18px;border-radius:14px;border:1px solid ${u.hasUpdate ? 'var(--accent)' : 'var(--border)'};background:${u.hasUpdate ? 'color-mix(in srgb,var(--accent) 9%,var(--panel))' : 'var(--panel)'}">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <div style="font-size:15px;font-weight:800">${u.hasUpdate ? `发现新版本 <span class="badge accent">${esc(latest)}</span>` : '版本已是最新'}</div>
+              <span class="badge">当前 v${esc(a.version || '')}</span>
+              ${checked ? `<span class="hint" style="margin:0">上次检查：${esc(checked)}</span>` : ''}
+              ${u.publishedAt ? `<span class="hint" style="margin:0">发布于 ${esc(String(u.publishedAt).slice(0, 10))}</span>` : ''}
+            </div>
+            ${u.error ? `<div class="hint" style="color:var(--danger,#ff6b6b);margin-top:8px">检查失败：${esc(u.error)}</div>` : ''}
+            ${notes}
+            <div class="form-actions" style="margin-top:12px;align-items:center">
+              ${u.hasUpdate && u.htmlUrl ? `<a class="btn primary" href="${esc(u.htmlUrl)}" target="_blank" rel="noreferrer">${ICON.download} 打开发布页下载</a>` : ''}
+              <button class="btn" id="btnUpdateCheck">${ICON.refresh} 立即检查</button>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);cursor:pointer"><input type="checkbox" id="chkUpdateAuto" ${u.checkEnabled ? 'checked' : ''} style="width:15px;height:15px"> 自动检查新版本（每 6 小时）</label>
+            </div>
+          </div>`;
+        }
         box.innerHTML = `
           <div style="display:flex;align-items:center;gap:16px;padding:20px;background:var(--panel-2);border:1px solid var(--border);border-radius:14px;margin-bottom:16px">
             <div class="brand-mark" style="width:54px;height:54px;font-size:26px;border-radius:14px">M</div>
             <div style="flex:1;min-width:0"><div style="font-size:22px;font-weight:800">MetaStream <span class="badge accent" style="font-size:14px;padding:4px 10px">v${esc(a.version || '')}</span></div><div style="font-size:12.5px;color:var(--muted);margin-top:4px">115 网盘 302 影视中心 · MoviePilot 分类 · SQLite 数据库存储</div></div>
           </div>
+          ${updCard}
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px">
             ${cell('软件版本', 'v' + esc(a.version || ''), esc((a.goVersion || '') + ' · ' + (a.platform || '')))}
             ${cell('SQLite 数据库', esc(d.engine || 'SQLite') + ' · ' + esc(d.journalMode || 'wal'), esc(d.path || '') + ' · ' + fmtSize(d.sizeBytes || 0))}
@@ -4259,6 +4319,24 @@
         `;
         const rf = $('#btnAboutRefresh');
         if (rf) rf.addEventListener('click', loadAbout);
+        const uc = $('#btnUpdateCheck');
+        if (uc) uc.addEventListener('click', async () => {
+          const old = uc.innerHTML;
+          uc.disabled = true; uc.innerHTML = '检查中…';
+          try {
+            const res = await api('/api/update/check', { method: 'POST', body: {} });
+            S.update = res; paintUpdateBadge();
+            toast(res.hasUpdate ? `发现新版本 ${res.latest}` : (res.error ? '检查失败：' + res.error : '当前已是最新版本'), res.hasUpdate ? 'ok' : (res.error ? 'err' : 'info'), 3200);
+            loadAbout();
+          } catch (err) { toast(err.message, 'err'); uc.disabled = false; uc.innerHTML = old; }
+        });
+        const ua = $('#chkUpdateAuto');
+        if (ua) ua.addEventListener('change', async () => {
+          try {
+            await api('/api/settings/update', { method: 'POST', body: { enabled: ua.checked } });
+            toast(ua.checked ? '已开启自动检查新版本' : '已关闭自动检查新版本', 'ok', 2400);
+          } catch (err) { ua.checked = !ua.checked; toast(err.message, 'err'); }
+        });
       } catch (e) {
         box.innerHTML = `<div class="hint" style="color:var(--err,#ff6b6b)">加载关于信息失败：${esc(e.message)}</div>`;
       }
@@ -4666,6 +4744,7 @@
         new MutationObserver(scheduleSyncSystemBars).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class', 'data-device'] });
       } catch (e) {}
       renderShell();
+      refreshUpdateNotice();
       window.addEventListener('hashchange', route);
       matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
         if (S.ui && S.ui.theme === 'system') applyUI(S.ui);

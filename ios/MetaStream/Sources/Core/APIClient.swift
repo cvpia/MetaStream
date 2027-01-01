@@ -549,6 +549,8 @@ final class MetaAPI {
         return base
     }
     func about() async throws -> AboutInfo { try await api.get("/api/about", AboutInfo.self) }
+    func updateInfo() async throws -> UpdateInfo { try await api.get("/api/update", UpdateInfo.self) }
+    func checkUpdate() async throws -> UpdateInfo { try await api.post("/api/update/check", UpdateInfo.self, body: [:]) }
 
     func transfers(limit: Int = 50) async throws -> [TransferRecord] {
         struct R: Codable { let items: [TransferRecord]? }

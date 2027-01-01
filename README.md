@@ -155,6 +155,12 @@ flowchart LR
 - **字幕与音轨**：内封文本字幕（ASS / SRT / VTT）统一走 FSPlayer 原生字幕轨切换与自定义字幕层；内嵌外挂 URL 字幕、PGS / DVDSUB / DVBSUB 图形字幕在面板中标出；音轨优先原生 `selectTrack` 无缝切换，失败回退重起流
 - **构建范围**：FSPlayer 原生库仅提供 arm，APK ABI 收敛为 `arm64-v8a / armeabi-v7a`（+ `universal`），TV 端本地默认 ABI 从 `x86` 改为 `arm64-v8a`
 
+**v0.9.0 新增：HTTPS 自签证书支持 · GitHub 版本更新提示**
+
+- **HTTPS 自签名证书**：Android 手机 / Android TV 服务器地址页与设置页新增「信任自签名 HTTPS 证书」开关——为 NAS 反向代理或私有 CA 提供的 `https://` 地址跳过证书校验（同步作用于接口、封面图与服务器中转播放的 FFmpeg TLS 层）；未开启时填写 `https://` 若证书不受信任，会明确提示证书校验失败而不是笼统的“无法连接”
+- **服务端更新检测**：后台启动后检测一次、之后每 6 小时请求 GitHub 最新 Release（API 限流时自动退回 releases/latest 重定向），内存缓存并失败退避；提供 `GET /api/update`（当前 / 最新版本、是否有更新、发布时间、更新说明、下载链接、检查时间、错误）、`POST /api/update/check`（立即检查）与 `POST /api/settings/update`（开关自动检查）
+- **更新提示全端覆盖**：Web 侧栏出现「发现新版本」入口并在「关于」页展示更新卡片与更新说明；Android / TV「关于」页、iOS「设置 → 关于」同步显示新版本与发布页入口；发现新版本时还会通过已配置的 Webhook / Telegram / Server酱 / Bark 推送一条 `update.available` 通知（同一版本只推一次）
+
 </td></tr>
 </table>
 
@@ -270,7 +276,7 @@ go build -o meta .
 | 服务端 | 6 平台单二进制 | `MetaStream-Server-0.5.0-*.{bin,exe}` |
 | 校验 | SHA-256 | `SHA256SUMS.txt`、`SHA256SUMS-ios.txt`、`*.sha256` |
 
-Android 安装：`adb install -r MetaStream-Mobile-0.5.0-arm64-v8a.apk`，首次启动在登录页填写服务器地址，或选择「本地独立模式」直接扫码登录 115 使用。
+Android 安装：`adb install -r MetaStream-Mobile-0.5.0-arm64-v8a.apk`，首次启动在登录页填写服务器地址（支持 `http://` 与 `https://`，自签名证书在地址页勾选「信任自签名 HTTPS 证书」），或选择「本地独立模式」直接扫码登录 115 使用。
 
 ## 首次配置
 

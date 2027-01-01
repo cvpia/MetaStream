@@ -160,7 +160,7 @@ public class PlayerController {
     }
 
     /** Re-applied before every prepare: reset may drop per-play options. */
-    private void applyPlayerOptions(FSPlayer p) {
+    private void applyPlayerOptions(FSPlayer p, boolean allowInsecureTls) {
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1);
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 1);
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", 1);
@@ -169,6 +169,11 @@ public class PlayerController {
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1);
         p.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "user_agent", Core.USER_AGENT);
         p.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1);
+        if (allowInsecureTls) {
+            // User opted in to trust self-signed HTTPS for their own server:
+            // let FFmpeg's TLS layer skip certificate verification for it too.
+            p.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "tls_verify", 0);
+        }
     }
 
     public String id() {
@@ -546,8 +551,10 @@ public class PlayerController {
         appliedTracksSig = "";
         lastErrorDetail = "";
         try {
+            boolean insecureServerTls = core.api.isInsecureTls() && url != null
+                    && url.startsWith("https://") && url.startsWith(core.api.getServer());
             p.reset();
-            applyPlayerOptions(p);
+            applyPlayerOptions(p, insecureServerTls);
             if (surfaceHolder != null) {
                 try {
                     p.setDisplay(surfaceHolder);

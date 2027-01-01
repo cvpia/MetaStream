@@ -256,6 +256,8 @@ public class SettingsFragment extends Fragment {
     // ---------- about ----------
     private Models.About aboutData = null;
     private boolean aboutLoading = false;
+    private Models.UpdateInfo updateInfo = null;
+    private boolean updateLoading = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -931,7 +933,13 @@ public class SettingsFragment extends Fragment {
         c.addView(Widgets.spacer(act, 10));
         EditText et = Widgets.input(act, "http://192.168.31.178:8080", core.api.getServer(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         field(c, "新的服务器地址", et);
-        cardHint(c, "填写电脑或 NAS 的局域网地址，例如 http://192.168.31.178:8080；不写端口时自动补 8080。手机需与服务器在同一 Wi-Fi / 局域网内。");
+        cardHint(c, "填写电脑或 NAS 的局域网地址，例如 http://192.168.31.178:8080，也支持 https:// 公网域名（自签名证书请开启下方开关）。手机需与服务器在同一 Wi-Fi / 局域网内。");
+        c.addView(switchRow("信任自签名 HTTPS 证书",
+                "服务器使用自签名证书 / 私有 CA 时开启（跳过 HTTPS 证书校验，仅建议用于自建服务器与可信网络）",
+                core.api.isInsecureTls(), true, v -> {
+                    core.api.setInsecureTls(v);
+                    toast(v ? "已开启：将信任该服务器的自签名 HTTPS 证书" : "已关闭：恢复系统证书校验");
+                }));
         Widgets.Flow f = actions(c);
         flowBtn(f, "保存并重新连接", true, v -> {
             String raw = Ui.str(et);
@@ -3379,6 +3387,81 @@ public class SettingsFragment extends Fragment {
         }
     }
 
+    /** 服务端 GitHub 版本检测结果：有更新时高亮提示，可打开发布页或立即检查。 */
+    private void renderUpdateCard() {
+        if (updateInfo == null) {
+            if (!updateLoading) {
+                updateLoading = true;
+                core.async(() -> core.meta.updateInfo(), new Core.Cb<Models.UpdateInfo>() {
+                    @Override
+                    public void ok(Models.UpdateInfo u) {
+                        updateLoading = false;
+                        updateInfo = u;
+                        if ("about".equals(tab) && alive) renderTab();
+                    }
+
+                    @Override
+                    public void fail(ApiException e) {
+                        updateLoading = false;
+                        if ("about".equals(tab) && alive) renderTab();
+                    }
+                });
+            }
+            return;
+        }
+        final Models.UpdateInfo u = updateInfo;
+        String title = u.hasUpdate ? "发现新版本 " + (isEmpty(u.latest) ? "" : u.latest) : "版本已是最新";
+        String desc = "当前 v" + (isEmpty(u.current) ? "—" : u.current)
+                + (isEmpty(u.publishedAt) ? "" : " · 发布于 " + u.publishedAt)
+                + (isEmpty(u.checkedAt) ? "" : " · 检查于 " + Fmt.fmtDateTime(u.checkedAt));
+        LinearLayout c = card("版本更新 · " + title, desc);
+        if (!isEmpty(u.error)) cardWarn(c, "检查失败：" + u.error, Widgets.DANGER);
+        if (!isEmpty(u.latest)) {
+            kvText(c, "最新版本", u.latest + (isEmpty(u.releaseName) ? "" : "（" + u.releaseName + "）"), 0);
+        }
+        if (!isEmpty(u.notes)) {
+            String note = u.notes.length() > 1500 ? u.notes.substring(0, 1500) + "…" : u.notes;
+            TextView n = Widgets.tv(act, note, 12.5f, Widgets.muted(), false);
+            n.setPadding(0, dp(6), 0, dp(6));
+            n.setLineSpacing(dp(3), 1f);
+            c.addView(n);
+        }
+        Widgets.Flow f = actions(c);
+        if (u.hasUpdate) {
+            flowBtn(f, "打开发布页下载", true, v -> openReleasePage(u));
+        }
+        flowBtn(f, "立即检查", !u.hasUpdate, v -> checkUpdateNow());
+        flowBtn(f, "打开发布页", false, v -> openReleasePage(u));
+    }
+
+    private void openReleasePage(Models.UpdateInfo u) {
+        String url = isEmpty(u.htmlUrl) ? "https://github.com/cvpia/MetaStream/releases" : u.htmlUrl;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (RuntimeException e) {
+            toast("无法打开浏览器，发布页：" + url);
+        }
+    }
+
+    private void checkUpdateNow() {
+        toast("正在检查新版本…");
+        core.async(() -> core.meta.checkUpdate(), new Core.Cb<Models.UpdateInfo>() {
+            @Override
+            public void ok(Models.UpdateInfo u) {
+                updateInfo = u;
+                if (u != null && u.hasUpdate) toast("发现新版本 " + (isEmpty(u.latest) ? "" : u.latest));
+                else if (u != null && !isEmpty(u.error)) toast("检查失败：" + u.error);
+                else toast("当前已是最新版本");
+                if ("about".equals(tab) && alive) renderTab();
+            }
+
+            @Override
+            public void fail(ApiException e) {
+                toast("检查失败：" + Ui.errText(e));
+            }
+        });
+    }
+
     private void saveLogExport(final String file, String fileName) {
         final String name;
         if (!isEmpty(fileName)) name = fileName;
@@ -3455,6 +3538,8 @@ public class SettingsFragment extends Fragment {
             aboutData = null;
             renderTab();
         });
+
+        renderUpdateCard();
 
         LinearLayout tc = card("最近转存记录", null);
         List<Models.TransferRecord> recs = a.recentTransfers == null ? new ArrayList<>() : a.recentTransfers;

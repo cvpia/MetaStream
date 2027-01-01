@@ -465,9 +465,10 @@ public class TvMainActivity extends AppCompatActivity implements TvHost {
         panel.addView(TvUi.label(this, "服务器地址"));
         EditText et = TvUi.inputUri(this, "http://192.168.1.10:8080", core.api.hasSavedServer() ? core.api.getServer() : "");
         panel.addView(et);
-        TextView hint = TvUi.hint(this, "请输入局域网或公网地址，例如 http://192.168.31.178:8080 或 https://media.example.com。电视需能访问该地址。");
+        TextView hint = TvUi.hint(this, "请输入局域网或公网地址，例如 http://192.168.31.178:8080 或 https://media.example.com（自签名证书需开启下方开关）。电视需能访问该地址。");
         hint.setPadding(0, TvUi.dp(8), 0, TvUi.dp(4));
         panel.addView(hint);
+        panel.addView(TvUi.switchChip(this, "信任自签名 HTTPS 证书", core.api.isInsecureTls(), true, v -> core.api.setInsecureTls(v)));
         if (error != null && !error.isEmpty()) {
             TextView err = TvUi.tv(this, error, 14, TvUi.DANGER, false);
             err.setPadding(0, TvUi.dp(4), 0, TvUi.dp(4));

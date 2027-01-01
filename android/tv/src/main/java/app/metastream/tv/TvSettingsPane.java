@@ -125,6 +125,8 @@ public class TvSettingsPane {
     // about
     private Models.About aboutData;
     private boolean aboutLoading = false;
+    private Models.UpdateInfo updateInfo;
+    private boolean updateLoading = false;
     private String aboutError = "";
 
     public TvSettingsPane(Activity act, TvHost host) {
@@ -791,6 +793,11 @@ public class TvSettingsPane {
             toast("已填入默认地址，点击「保存并重新连接」生效");
         });
         hint(c, "默认地址：" + BuildConfig.DEFAULT_SERVER + "（构建时可用 -PDEFAULT_SERVER=... 覆盖）。请输入局域网或公网地址，例如 http://192.168.31.178:8080 或 https://media.example.com。");
+        c.addView(TvUi.switchChip(act, "信任自签名 HTTPS 证书", core.api.isInsecureTls(), true, v -> {
+            core.api.setInsecureTls(v);
+            toast(v ? "已开启：将信任该服务器的自签名 HTTPS 证书" : "已关闭：恢复系统证书校验");
+        }));
+        hint(c, "服务器使用自签名证书 / 私有 CA 时开启（跳过 HTTPS 证书校验，仅建议用于自建服务器与可信网络）。");
     }
 
     // ------------------------------------------------------------------
@@ -3237,6 +3244,8 @@ public class TvSettingsPane {
             renderCurrent(true);
         });
 
+        renderUpdateCard();
+
         LinearLayout ct = card("最近转存记录", "最近 10 条转存 / 云下载记录。");
         List<Models.TransferRecord> trs = a.recentTransfers == null ? new ArrayList<>() : a.recentTransfers;
         if (trs.isEmpty()) hint(ct, "暂无转存记录。");
@@ -3277,6 +3286,76 @@ public class TvSettingsPane {
         List<String> out = new ArrayList<>();
         for (String v : values) if (!isEmpty(v)) out.add(v);
         return out;
+    }
+
+    /** 服务端 GitHub 版本检测结果：有更新时高亮提示，可打开发布页或立即检查。 */
+    private void renderUpdateCard() {
+        if (updateInfo == null) {
+            if (!updateLoading) {
+                updateLoading = true;
+                core.async(() -> core.meta.updateInfo(), new Core.Cb<Models.UpdateInfo>() {
+                    @Override
+                    public void ok(Models.UpdateInfo u) {
+                        updateLoading = false;
+                        updateInfo = u;
+                        if (shown && "about".equals(tab)) renderCurrent(true);
+                    }
+
+                    @Override
+                    public void fail(ApiException e) {
+                        updateLoading = false;
+                        if (shown && "about".equals(tab)) renderCurrent(true);
+                    }
+                });
+            }
+            return;
+        }
+        Models.UpdateInfo u = updateInfo;
+        String title = u.hasUpdate ? "发现新版本 " + (isEmpty(u.latest) ? "" : u.latest) : "版本已是最新";
+        LinearLayout c = card("版本更新 · " + title, "服务端每 6 小时自动检测 GitHub Releases，也可手动立即检查。");
+        kv(c, "当前版本", isEmpty(u.current) ? "—" : u.current);
+        if (!isEmpty(u.latest)) kv(c, "最新版本", u.latest + (isEmpty(u.releaseName) ? "" : " · " + u.releaseName));
+        if (!isEmpty(u.publishedAt)) kv(c, "发布时间", u.publishedAt);
+        if (!isEmpty(u.checkedAt)) kv(c, "检查时间", Fmt.fmtDateTime(u.checkedAt));
+        if (!isEmpty(u.error)) warn(c, "检查失败：" + u.error, TvUi.DANGER);
+        if (!isEmpty(u.notes)) {
+            String note = u.notes.length() > 1500 ? u.notes.substring(0, 1500) + "…" : u.notes;
+            TextView n = TvUi.hint(act, note);
+            n.setPadding(0, TvUi.dp(6), 0, TvUi.dp(6));
+            c.addView(n, TvUi.matchWrap());
+        }
+        TvUi.Flow f = flow(c);
+        if (u.hasUpdate) addBtn(f, "打开发布页下载", true, () -> openReleasePage(u));
+        addBtn(f, "立即检查", !u.hasUpdate, this::checkUpdateNow);
+        addBtn(f, "打开发布页", false, () -> openReleasePage(u));
+    }
+
+    private void openReleasePage(Models.UpdateInfo u) {
+        String url = isEmpty(u.htmlUrl) ? "https://github.com/cvpia/MetaStream/releases" : u.htmlUrl;
+        try {
+            act.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (RuntimeException e) {
+            toast("无法打开浏览器，发布页：" + url);
+        }
+    }
+
+    private void checkUpdateNow() {
+        toast("正在检查新版本…");
+        core.async(() -> core.meta.checkUpdate(), new Core.Cb<Models.UpdateInfo>() {
+            @Override
+            public void ok(Models.UpdateInfo u) {
+                updateInfo = u;
+                if (u != null && u.hasUpdate) toast("发现新版本 " + (isEmpty(u.latest) ? "" : u.latest));
+                else if (u != null && !isEmpty(u.error)) toast("检查失败：" + u.error);
+                else toast("当前已是最新版本");
+                if (shown && "about".equals(tab)) renderCurrent(true);
+            }
+
+            @Override
+            public void fail(ApiException e) {
+                toast("检查失败：" + Ui.errText(e));
+            }
+        });
     }
 
     private void fetchAbout() {
