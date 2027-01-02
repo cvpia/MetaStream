@@ -161,6 +161,12 @@ flowchart LR
 - **服务端更新检测**：后台启动后检测一次、之后每 6 小时请求 GitHub 最新 Release（API 限流时自动退回 releases/latest 重定向），内存缓存并失败退避；提供 `GET /api/update`（当前 / 最新版本、是否有更新、发布时间、更新说明、下载链接、检查时间、错误）、`POST /api/update/check`（立即检查）与 `POST /api/settings/update`（开关自动检查）
 - **更新提示全端覆盖**：Web 侧栏出现「发现新版本」入口并在「关于」页展示更新卡片与更新说明；Android / TV「关于」页、iOS「设置 → 关于」同步显示新版本与发布页入口；发现新版本时还会通过已配置的 Webhook / Telegram / Server酱 / Bark 推送一条 `update.available` 通知（同一版本只推一次）
 
+**v0.9.4 修复：回退全局强制 Vulkan，恢复正常 302 / 直连硬件解码播放**
+
+- **修复 302 / 直连黑屏**：v0.9.2 为蓝光 ISO 把 `video-renderer` 全局固定为 Vulkan，绕过了 FSPlayer 对 AHardwareBuffer（AHB）零拷贝能力的检测，设备不支持或 Vulkan 输出异常时所有硬件解码画面（含此前正常的 302 硬件直连 / 代理）全部黑屏。现恢复 `video-renderer=auto`：FSPlayer 在 API 24+ 仅在设备确有能力时启用 Vulkan+A 零拷贝，否则回退 OpenGL ES 3，302 / 直连 / 代理播放恢复 v0.9.0 的原有行为
+- **硬解校验仅限 HDR 蓝光 ISO**：不再对普通 302 / 直连 / 代理片源强制校验硬解，避免 HDR 直连片源被误判报错；HDR 蓝光 ISO 仍严格校验「MediaCodec 硬件解码（`MEDIACODEC` 或 `AVCODEC_HW`）+ 实际出画」，绝不静默降级软件解码
+- 保留 v0.9.3 的 `FFP_PROPV_DECODER_AVCODEC_HW = 4` 硬解识别与 `picture probe` 出画判定（`getSnapshot()` 失败时以 `getVideoOutputFramesPerSecond()` > 0 兜底）
+
 **v0.9.3 修复：Android / TV 蓝光 ISO HDR 硬解被误判为未知解码器**
 
 - **正确识别 FFmpeg 硬解类型**：FSPlayer 1.1.5 使用 FFmpeg `mediacodec` hwaccel 硬解 HEVC 10bit 时，帧格式为 `AV_PIX_FMT_MEDIACODEC`，`getVideoDecoder()` 返回的是 `FFP_PROPV_DECODER_AVCODEC_HW = 4`（硬件解码）而非旧 ijk 的 `MEDIACODEC = 2`；此前把 4 当作 `unknown(4)` 直接弹出「未能启用 MediaCodec 硬解」中断了播放。现同时认可 `4` / `2` 为硬件解码，仅当实际落到 `AVCODEC(1)` 软件解码或解码器始终未启动时才报错
@@ -168,7 +174,7 @@ flowchart LR
 
 **v0.9.2 修复：Android / TV 蓝光 ISO HDR 硬解画面（Vulkan 零拷贝，绝不降级软解）**
 
-- **固定 Vulkan 硬解渲染后端**：FSPlayer 的 OpenGL ES 3 渲染器只接受 SDR 硬解帧，HDR / BT.2020 的 MediaCodec 帧会被直接拒收（声音正常、画面黑屏）；只有 Vulkan 后端通过 `AHardwareBuffer` 零拷贝导入 HDR 硬解帧并由 `hdr_common.glsl` 做 PQ / HLG 色调映射。播放器现固定 `video-renderer=2`（Vulkan）并始终开启 `mediacodec` / `mediacodec-hevc` 等硬解选项，蓝光 ISO 原盘（M2TS）继续走 115 CDN 直读
+- **固定 Vulkan 硬解渲染后端**：FSPlayer 的 OpenGL ES 3 渲染器只接受 SDR 硬解帧，HDR / BT.2020 的 MediaCodec 帧会被直接拒收（声音正常、画面黑屏）；只有 Vulkan 后端通过 `AHardwareBuffer` 零拷贝导入 HDR 硬解帧并由 `hdr_common.glsl` 做 PQ / HLG 色调映射。播放器现固定 `video-renderer=2`（Vulkan）并始终开启 `mediacodec` / `mediacodec-hevc` 等硬解选项，蓝光 ISO 原盘（M2TS）继续走 115 CDN 直读（注：全局强制 Vulkan 已在 v0.9.4 回退为 `auto`，避免破坏 302 播放）
 - **不再自动切换软件解码**：移除 v0.9.1 的软解兜底逻辑；若设备未启用 Vulkan 后端或 MediaCodec 硬解零拷贝不可用，会明确提示原因并保留硬解，不静默降级（可手动选择服务器转码兜底输出 SDR H.264，或外部播放器）
 - 起播后回读一帧确认硬解画面确实输出（此前只靠 `VIDEO_RENDERING_START` 通知，渲染器丢帧时仍会误报成功）；日志新增 `prepared` / `hardware path` 两行记录解码器、渲染后端与 HDR 标记，便于排查
 

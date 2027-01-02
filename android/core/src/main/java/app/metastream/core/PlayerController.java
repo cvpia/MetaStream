@@ -169,12 +169,15 @@ public class PlayerController {
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 1);
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", 1);
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-avc", 1);
-        // Pin the Vulkan renderer (2 = SDL_ANDROID_RENDERER_VULKAN). FSPlayer's
-        // OpenGL ES 3 backend rejects HDR/BT.2020 MediaCodec frames ("MediaCodec
-        // OES rejects HDR/BT2020"); only Vulkan imports the HDR AHardwareBuffer
-        // frames zero-copy and tone-maps PQ/HLG (hdr_common.glsl). "auto" lets
-        // the ES3 fallback win on some devices, which blacks out HDR hard decode.
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "video-renderer", 2L);
+        // Always let FSPlayer choose the renderer ("auto"): on API 24+ it picks
+        // Vulkan only when AHardwareBuffer external-memory support is actually
+        // present (required for MediaCodec zero-copy + HDR) and falls back to
+        // OpenGL ES 3 otherwise. Forcing "vulkan" here bypasses that AHB gate:
+        // on devices without AHB (and on drivers with broken Vulkan output) all
+        // hardware-decoded streams — normal 302 playback included — turned
+        // black (v0.9.2 regression). HDR Blu-ray ISO is verified separately in
+        // startVideoRenderWatch()/checkHardwarePath().
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "video-renderer", "auto");
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1);
         p.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "user_agent", Core.USER_AGENT);
         p.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1);
@@ -1518,26 +1521,23 @@ public class PlayerController {
      * its Vulkan backend: MediaCodec -> AImageReader(AHardwareBuffer) -> VkImage
      * external memory -> external.frag (hdr2sdr tone mapping). The OpenGL ES 3
      * backend rejects HDR hardware frames ("MediaCodec OES rejects HDR/BT2020"),
-     * which produced sound-but-black video. applyPlayerOptions() pins Vulkan and
-     * keeps MediaCodec enabled; this watch reports an explicit error when the
-     * device cannot run that hardware path instead of falling back to software.
+     * which produced sound-but-black video. "auto" already selects Vulkan with
+     * AHB on devices that support it (required for zero-copy HDR), and ES3
+     * otherwise; this watch verifies the HDR Blu-ray ISO path only and reports
+     * an explicit error instead of silently falling back to software. All other
+     * streams (normal 302 direct / proxy) keep FSPlayer's default behavior.
      * Hardware decode is reported as MEDIACODEC (2, legacy decoder) or
      * AVCODEC_HW (4, FFmpeg mediacodec hwaccel frames) — both count as hardware.
      */
     private void startVideoRenderWatch() {
         FSPlayer p = player;
         if (p == null || destroyed) return;
-        if (!isOriginalStreamKind()) return;
         final int seq = playSeq;
         boolean hdr = isHdrSource();
         Log.i(TAG, "prepared kind=" + streamKind + " decoder=" + decoderName(decoderOf(p))
                 + " backend=" + backendName(rendererBackendOf(p)) + " size=" + videoSize(p)
                 + " hdr=" + hdr + " item=" + id);
-        if (hdr) scheduleHardwareCheck(seq, 0);
-    }
-
-    private boolean isOriginalStreamKind() {
-        return "iso".equals(streamKind) || "direct".equals(streamKind) || "proxy".equals(streamKind);
+        if ("iso".equals(streamKind) && hdr) scheduleHardwareCheck(seq, 0);
     }
 
     private boolean isHdrSource() {
