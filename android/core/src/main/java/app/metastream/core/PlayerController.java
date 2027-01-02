@@ -1521,6 +1521,8 @@ public class PlayerController {
      * which produced sound-but-black video. applyPlayerOptions() pins Vulkan and
      * keeps MediaCodec enabled; this watch reports an explicit error when the
      * device cannot run that hardware path instead of falling back to software.
+     * Hardware decode is reported as MEDIACODEC (2, legacy decoder) or
+     * AVCODEC_HW (4, FFmpeg mediacodec hwaccel frames) — both count as hardware.
      */
     private void startVideoRenderWatch() {
         FSPlayer p = player;
@@ -1569,7 +1571,7 @@ public class PlayerController {
                     + "可点「服务器转码兜底」输出 SDR H.264（可继续硬解），或使用外部播放器。", at, true);
             return;
         }
-        if (dec != FSPlayer.FFP_PROPV_DECODER_MEDIACODEC) {
+        if (!isHardwareDecoder(dec)) {
             fatal("当前设备未能为 HDR 片源启用 MediaCodec 硬解（实际解码器：" + decoderName(dec)
                     + "，Vulkan 硬解零拷贝不可用）。已按要求保持硬解、不切换软解，"
                     + "可点「服务器转码兜底」或使用外部播放器。", at, true);
@@ -1602,16 +1604,34 @@ public class PlayerController {
         core.io(() -> {
             if (destroyed) return;
             boolean showsPicture = false;
+            String evidence = "none";
             try {
                 // getSnapshot() reads back the last presented frame; null means the
-                // renderer never managed to draw one.
+                // renderer never managed to draw one (or the zero-copy path could
+                // not read the last frame back).
                 Bitmap bmp = p.getSnapshot();
                 if (bmp != null) {
                     showsPicture = true;
+                    evidence = "snapshot";
                     bmp.recycle();
                 }
             } catch (Throwable ignored) {
             }
+            if (!showsPicture) {
+                // Output FPS counts frames actually handed to the video output
+                // (updated in video_refresh right after SDL_VoutDisplayYUVOverlay),
+                // so it confirms rendering even when snapshot read-back fails.
+                float vfps = 0f;
+                try {
+                    vfps = p.getVideoOutputFramesPerSecond();
+                } catch (RuntimeException ignored) {
+                }
+                if (vfps > 0.5f) {
+                    showsPicture = true;
+                    evidence = "vfps=" + vfps;
+                }
+            }
+            Log.i(TAG, "picture probe kind=" + streamKind + " ok=" + showsPicture + " via=" + evidence + " item=" + id);
             if (!showsPicture) core.main(() -> onHardwarePictureMissing(seq, attempt));
         });
     }
@@ -1640,8 +1660,19 @@ public class PlayerController {
         }
     }
 
+    /**
+     * FSPlayer reports hardware video decode in two ways: legacy ijkplayer
+     * MediaCodec decoders as MEDIACODEC (2), and FFmpeg 8 hwaccel decoders
+     * ("hevc_mediacodec" etc., frames in AV_PIX_FMT_MEDIACODEC) as AVCODEC_HW (4).
+     * Both are MediaCodec hardware decoding on Android; neither is software.
+     */
+    private static boolean isHardwareDecoder(int d) {
+        return d == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC || d == FSPlayer.FFP_PROPV_DECODER_AVCODEC_HW;
+    }
+
     private static String decoderName(int d) {
         if (d == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC) return "mediacodec";
+        if (d == FSPlayer.FFP_PROPV_DECODER_AVCODEC_HW) return "mediacodec-hw";
         if (d == FSPlayer.FFP_PROPV_DECODER_AVCODEC) return "software";
         return "unknown(" + d + ")";
     }
