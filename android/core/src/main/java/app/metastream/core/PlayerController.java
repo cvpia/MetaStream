@@ -1538,6 +1538,73 @@ public class PlayerController {
                 + " backend=" + backendName(rendererBackendOf(p)) + " size=" + videoSize(p)
                 + " hdr=" + hdr + " item=" + id);
         if ("iso".equals(streamKind) && hdr) scheduleHardwareCheck(seq, 0);
+        scheduleDiagProbe(seq, 0);
+    }
+
+    /*
+     * Read back the presented frame and log how much of it is non-black.
+     * Distinguishes a truly black render (decode/OES/AHB output empty) from a
+     * layer that the display compositor hides.
+     */
+    private void scheduleDiagProbe(final int seq, final int attempt) {
+        if (destroyed) return;
+        handler.postDelayed(() -> runDiagProbe(seq, attempt), 3500);
+    }
+
+    private void runDiagProbe(final int seq, final int attempt) {
+        if (destroyed || seq != playSeq || !started) return;
+        final FSPlayer p = player;
+        if (p == null) return;
+        final double pos;
+        try {
+            pos = p.getCurrentPosition() / 1000.0;
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (pos < 1.0) {
+            if (attempt < 6) scheduleDiagProbe(seq, attempt + 1);
+            return;
+        }
+        core.io(() -> {
+            if (destroyed) return;
+            int w = 0, h = 0;
+            float lit = 0f, avg = 0f;
+            try {
+                Bitmap bmp = p.getSnapshot();
+                if (bmp != null) {
+                    w = bmp.getWidth();
+                    h = bmp.getHeight();
+                    int stepX = Math.max(1, w / 64), stepY = Math.max(1, h / 64);
+                    long sum = 0;
+                    int n = 0, nonBlack = 0;
+                    for (int y = 0; y < h; y += stepY) {
+                        for (int x = 0; x < w; x += stepX) {
+                            int c = bmp.getPixel(x, y);
+                            int lum = (((c >> 16) & 0xff) * 299 + ((c >> 8) & 0xff) * 587 + (c & 0xff) * 114) / 1000;
+                            sum += lum;
+                            n++;
+                            if (lum > 16) nonBlack++;
+                        }
+                    }
+                    lit = n > 0 ? (float) nonBlack * 100f / n : 0f;
+                    avg = n > 0 ? (float) sum / n : 0f;
+                    bmp.recycle();
+                }
+            } catch (Throwable ignored) {
+            }
+            float vfps = 0f;
+            try {
+                vfps = p.getVideoOutputFramesPerSecond();
+            } catch (RuntimeException ignored) {
+            }
+            int dec = decoderOf(p);
+            int backend = rendererBackendOf(p);
+            Log.i(TAG, "diag probe kind=" + streamKind + " decoder=" + decoderName(dec)
+                    + " backend=" + backendName(backend) + " snap=" + w + "x" + h
+                    + " lit=" + String.format(Locale.US, "%.1f%%", lit)
+                    + " avg=" + String.format(Locale.US, "%.1f", avg)
+                    + " vfps=" + String.format(Locale.US, "%.1f", vfps) + " item=" + id);
+        });
     }
 
     private boolean isHdrSource() {

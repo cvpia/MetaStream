@@ -161,6 +161,13 @@ flowchart LR
 - **服务端更新检测**：后台启动后检测一次、之后每 6 小时请求 GitHub 最新 Release（API 限流时自动退回 releases/latest 重定向），内存缓存并失败退避；提供 `GET /api/update`（当前 / 最新版本、是否有更新、发布时间、更新说明、下载链接、检查时间、错误）、`POST /api/update/check`（立即检查）与 `POST /api/settings/update`（开关自动检查）
 - **更新提示全端覆盖**：Web 侧栏出现「发现新版本」入口并在「关于」页展示更新卡片与更新说明；Android / TV「关于」页、iOS「设置 → 关于」同步显示新版本与发布页入口；发现新版本时还会通过已配置的 Webhook / Telegram / Server酱 / Bark 推送一条 `update.available` 通知（同一版本只推一次）
 
+**v0.9.5 修复：Android / TV 所有片源画面全黑（有声音、进度正常、画面纯黑）**
+
+- **根因**：v0.8.0 起自建的 `PlayerView` 与内部 `SurfaceView` 都设置了不透明黑色背景。它们绘制在窗口层，合成顺序位于 SurfaceView 独立图层之上，把视频画面整块盖住——解码、渲染、出帧全部正常，但屏幕只剩 UI 与黑底（302 直连、蓝光 ISO、服务器转码所有路径表现一致）
+- **修复**：移除 `PlayerView`、`SurfaceView` 及手机 / TV 播放页的黑色背景（改透明），窗口层不再遮挡视频层；清屏由 GL / Vulkan 渲染器自己完成
+- **诊断增强**：起播 3.5 秒后输出 `diag probe` 日志（`getSnapshot()` 回读的 `lit` 非黑占比 / `avg` 平均亮度 / `vfps` 输出帧率），区分「渲染为空」与「显示层被遮挡」
+- **实测**（OnePlus PLR110 / Android 16）：302 直连、蓝光 ISO 原盘 HDR（Vulkan 零拷贝 + MediaCodec 硬解）、HDR10 转码正色、Dolby Vision 转码正色全部正常出画
+
 **v0.9.4 修复：回退全局强制 Vulkan，恢复正常 302 / 直连硬件解码播放**
 
 - **修复 302 / 直连黑屏**：v0.9.2 为蓝光 ISO 把 `video-renderer` 全局固定为 Vulkan，绕过了 FSPlayer 对 AHardwareBuffer（AHB）零拷贝能力的检测，设备不支持或 Vulkan 输出异常时所有硬件解码画面（含此前正常的 302 硬件直连 / 代理）全部黑屏。现恢复 `video-renderer=auto`：FSPlayer 在 API 24+ 仅在设备确有能力时启用 Vulkan+A 零拷贝，否则回退 OpenGL ES 3，302 / 直连 / 代理播放恢复 v0.9.0 的原有行为

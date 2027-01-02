@@ -29,9 +29,13 @@ public class PlayerView extends FrameLayout {
 
     public PlayerView(Context context) {
         super(context);
-        setBackgroundColor(Color.BLACK);
+        // No background on the container or the SurfaceView itself. Both live
+        // in the window layer, which is composited ABOVE the SurfaceView's own
+        // surface layer; an opaque background painted here covers the video
+        // with black (sound plays, screen stays black). The player clears the
+        // surface to black itself when needed.
+        setBackgroundColor(Color.TRANSPARENT);
         surface = new SurfaceView(context);
-        surface.setBackgroundColor(Color.BLACK);
         surface.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {

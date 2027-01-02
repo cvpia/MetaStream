@@ -617,7 +617,6 @@ public class PlayerActivity extends AppCompatActivity {
     // ------------------------------------------------------------------
     private void buildUi() {
         playerView = new PlayerView(this);
-        playerView.setBackgroundColor(Color.BLACK);
         playerView.setUseController(false);
         playerView.setResizeMode(PlayerView.RESIZE_MODE_FIT);
         playerView.setShutterBackgroundColor(Color.BLACK);
