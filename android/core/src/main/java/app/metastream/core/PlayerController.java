@@ -1,11 +1,13 @@
 package app.metastream.core;
 
+import android.graphics.Bitmap;
 import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.SurfaceHolder;
+import com.debugly.fsplayer.player.FSMeta;
 import com.debugly.fsplayer.player.FSPlayer;
 import com.debugly.fsplayer.player.IMediaPlayer;
 import com.debugly.fsplayer.player.misc.FSTrackInfo;
@@ -91,11 +93,13 @@ public class PlayerController {
     private int audioIndex;
     private boolean audioTouched;
     private PlayerPrefs.Skip skip = new PlayerPrefs.Skip();
-    private boolean destroyed;
+    private volatile boolean destroyed;
     private boolean started;
     private boolean introChecked;
     private boolean outroFired;
     private boolean hasRendered;
+    private boolean forceSoftwareVideo;
+    private int playSeq;
     private boolean fatal;
     private boolean ended;
     private long pendingStartMs;
@@ -161,10 +165,16 @@ public class PlayerController {
 
     /** Re-applied before every prepare: reset may drop per-play options. */
     private void applyPlayerOptions(FSPlayer p, boolean allowInsecureTls) {
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1);
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 1);
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", 1);
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-avc", 1);
+        // forceSoftwareVideo: FSPlayer's OpenGL ES 3 renderer cannot display HDR
+        // hardware (MediaCodec) frames; the source is re-opened with software
+        // decoding so the renderer uploads 10-bit planes and tone-maps them.
+        // Server-transcoded streams are always SDR/H.264, keep hardware there.
+        boolean hardwareVideo = !(forceSoftwareVideo && !"stream".equals(streamKind));
+        int hw = hardwareVideo ? 1 : 0;
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", hw);
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", hw);
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", hw);
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-avc", hw);
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "video-renderer", "auto");
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1);
         p.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "user_agent", Core.USER_AGENT);
@@ -542,6 +552,7 @@ public class PlayerController {
             return;
         }
         hasRendered = false;
+        playSeq++;
         ended = false;
         pendingStartMs = Math.max(0, startMs);
         playRequestedAtMs = SystemClock.elapsedRealtime();
@@ -1443,6 +1454,7 @@ public class PlayerController {
         }
         syncEmbeddedTracks();
         emitTime();
+        startVideoRenderWatch();
     }
 
     private void onCompletion() {
@@ -1497,6 +1509,179 @@ public class PlayerController {
         }
         emitBuffer(false, "", "", false);
         emitTime();
+    }
+
+    // ------------------------------------------------------------------
+    // HDR / hardware-decoder picture watch
+    // ------------------------------------------------------------------
+    /*
+     * FSPlayer's Android OpenGL ES 3 renderer only accepts SDR hardware frames
+     * (MediaCodec -> OES external texture) and drops HDR/BT.2020 hardware
+     * frames with "MediaCodec OES rejects HDR/BT2020". MPEG-TS / Blu-ray ISO
+     * carries the SPS VUI colour description in-band, so FSPlayer opens
+     * MediaCodec before it can see the HDR metadata: audio plays while the
+     * picture stays black. Watch the rendered output and re-open the same
+     * source with software decoding, which FSPlayer draws through its 10-bit
+     * ES3 / Vulkan tone-mapping path.
+     */
+    private void startVideoRenderWatch() {
+        FSPlayer p = player;
+        if (p == null || destroyed) return;
+        if (!"iso".equals(streamKind) && !"direct".equals(streamKind) && !"proxy".equals(streamKind)) return;
+        final int seq = playSeq;
+        int dec = decoderOf(p);
+        int backend = rendererBackendOf(p);
+        boolean hdrMeta = trackLooksHdr();
+        Log.i(TAG, "prepared kind=" + streamKind + " decoder=" + decoderName(dec) + " backend=" + backendName(backend)
+                + " size=" + videoSize(p) + " hdrMeta=" + hdrMeta + " software=" + forceSoftwareVideo + " item=" + id);
+        if (!forceSoftwareVideo && dec == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC && backend == 1 && hdrMeta) {
+            handler.post(() -> {
+                if (destroyed || seq != playSeq) return;
+                switchToSoftwareVideo("检测到 HDR 片源：当前设备硬解无法显示画面，已自动切换软件解码");
+            });
+            return;
+        }
+        // Software decoding always uploads CPU frames; only hardware streams can
+        // silently lose the picture, so skip the probe when already on avcodec.
+        if (dec == FSPlayer.FFP_PROPV_DECODER_AVCODEC) return;
+        scheduleVideoProbe(seq, 0);
+    }
+
+    private void scheduleVideoProbe(final int seq, final int attempt) {
+        if (destroyed) return;
+        handler.postDelayed(() -> runVideoProbe(seq, attempt), attempt == 0 ? 4000 : 1600);
+    }
+
+    private void runVideoProbe(final int seq, final int attempt) {
+        if (destroyed || seq != playSeq || fatal || !started) return;
+        final FSPlayer p = player;
+        if (p == null) return;
+        final double pos;
+        final int vw;
+        try {
+            pos = p.getCurrentPosition() / 1000.0;
+            vw = p.getVideoWidth();
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (pos < 0.8) {
+            if (attempt < 5) scheduleVideoProbe(seq, attempt + 1);
+            return;
+        }
+        if (vw <= 0) return; // audio-only source or no video decoder open
+        core.io(() -> {
+            if (destroyed) return;
+            boolean showsPicture = false;
+            try {
+                // getSnapshot() reads back the last presented frame; it returns
+                // null when the renderer never managed to upload / draw a frame.
+                Bitmap bmp = p.getSnapshot();
+                if (bmp != null) {
+                    showsPicture = true;
+                    bmp.recycle();
+                }
+            } catch (Throwable ignored) {
+            }
+            if (!showsPicture) core.main(() -> onVideoPictureMissing(seq));
+        });
+    }
+
+    private void onVideoPictureMissing(int seq) {
+        if (destroyed || seq != playSeq || fatal) return;
+        FSPlayer p = player;
+        int dec = p == null ? 0 : decoderOf(p);
+        String backend = p == null ? "?" : backendName(rendererBackendOf(p));
+        Log.w(TAG, "no visible video picture kind=" + streamKind + " decoder=" + decoderName(dec)
+                + " backend=" + backend + " software=" + forceSoftwareVideo + " item=" + id);
+        if (forceSoftwareVideo) {
+            fatal("当前设备无法显示该片源画面（声音可正常播放）。可改用服务器转码兜底，或使用外部播放器播放。",
+                    (int) Math.max(0, Math.floor(lastPos)), true);
+            return;
+        }
+        switchToSoftwareVideo("当前设备硬解无法显示该片源画面，已自动切换软件解码");
+    }
+
+    private void switchToSoftwareVideo(String toastMsg) {
+        if (destroyed || info == null || forceSoftwareVideo) return;
+        forceSoftwareVideo = true;
+        Log.w(TAG, "switch to software video decode kind=" + streamKind + " item=" + id);
+        if (toastMsg != null && !toastMsg.isEmpty()) emitToast(toastMsg);
+        int at = (int) Math.max(0, Math.floor(displayTime()));
+        if ("iso".equals(streamKind)) {
+            tryISO(at);
+        } else if ("direct".equals(streamKind)) {
+            tryDirect(at, false);
+        } else if ("proxy".equals(streamKind)) {
+            tryProxy(at);
+        }
+    }
+
+    private static int decoderOf(FSPlayer p) {
+        try {
+            return p.getVideoDecoder();
+        } catch (RuntimeException e) {
+            return FSPlayer.FFP_PROPV_DECODER_UNKNOWN;
+        }
+    }
+
+    private static String decoderName(int d) {
+        if (d == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC) return "mediacodec";
+        if (d == FSPlayer.FFP_PROPV_DECODER_AVCODEC) return "software";
+        return "unknown(" + d + ")";
+    }
+
+    /** FSPlayer's actual Android rendering backend: 1 = OpenGL ES 3, 2 = Vulkan, 0 = not initialised. */
+    private static int rendererBackendOf(FSPlayer p) {
+        try {
+            // FFP_PROP_INT64_VIDEO_RENDERER (package-private constant in FSPlayer, value 20024).
+            return (int) p.getPropertyLong(20024, 0);
+        } catch (RuntimeException e) {
+            return 0;
+        }
+    }
+
+    private static String backendName(int b) {
+        if (b == 1) return "opengl";
+        if (b == 2) return "vulkan";
+        return "unknown(" + b + ")";
+    }
+
+    private static String videoSize(FSPlayer p) {
+        try {
+            return p.getVideoWidth() + "x" + p.getVideoHeight();
+        } catch (RuntimeException e) {
+            return "?";
+        }
+    }
+
+    /** True when the video stream metadata declares HDR / wide-gamut (BT.2020, PQ, HLG). */
+    private boolean trackLooksHdr() {
+        FSPlayer p = player;
+        if (p == null) return false;
+        FSTrackInfo[] all;
+        try {
+            all = p.getTrackInfo();
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (all == null) return false;
+        for (FSTrackInfo t : all) {
+            if (t == null || t.getTrackType() != ITrackInfo.MEDIA_TRACK_TYPE_VIDEO) continue;
+            FSMeta.FSStreamMeta m = null;
+            try {
+                m = t.getStreamMeta();
+            } catch (RuntimeException ignored) {
+            }
+            if (m == null) continue;
+            String trc = m.mColorTransfer == null ? "" : m.mColorTransfer.toLowerCase(Locale.ROOT);
+            String pri = m.mColorPrimaries == null ? "" : m.mColorPrimaries.toLowerCase(Locale.ROOT);
+            String spc = m.mColorSpace == null ? "" : m.mColorSpace.toLowerCase(Locale.ROOT);
+            if (trc.contains("2084") || trc.contains("pq") || trc.contains("hlg") || trc.contains("b67")
+                    || pri.contains("2020") || spc.contains("2020")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String bufferDesc() {
