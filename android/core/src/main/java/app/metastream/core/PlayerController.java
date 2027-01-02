@@ -98,7 +98,6 @@ public class PlayerController {
     private boolean introChecked;
     private boolean outroFired;
     private boolean hasRendered;
-    private boolean forceSoftwareVideo;
     private int playSeq;
     private boolean fatal;
     private boolean ended;
@@ -165,17 +164,17 @@ public class PlayerController {
 
     /** Re-applied before every prepare: reset may drop per-play options. */
     private void applyPlayerOptions(FSPlayer p, boolean allowInsecureTls) {
-        // forceSoftwareVideo: FSPlayer's OpenGL ES 3 renderer cannot display HDR
-        // hardware (MediaCodec) frames; the source is re-opened with software
-        // decoding so the renderer uploads 10-bit planes and tone-maps them.
-        // Server-transcoded streams are always SDR/H.264, keep hardware there.
-        boolean hardwareVideo = !(forceSoftwareVideo && !"stream".equals(streamKind));
-        int hw = hardwareVideo ? 1 : 0;
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", hw);
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", hw);
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", hw);
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-avc", hw);
-        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "video-renderer", "auto");
+        // Hardware decoding is mandatory: never disable MediaCodec.
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1);
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 1);
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", 1);
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-avc", 1);
+        // Pin the Vulkan renderer (2 = SDL_ANDROID_RENDERER_VULKAN). FSPlayer's
+        // OpenGL ES 3 backend rejects HDR/BT.2020 MediaCodec frames ("MediaCodec
+        // OES rejects HDR/BT2020"); only Vulkan imports the HDR AHardwareBuffer
+        // frames zero-copy and tone-maps PQ/HLG (hdr_common.glsl). "auto" lets
+        // the ES3 fallback win on some devices, which blacks out HDR hard decode.
+        p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "video-renderer", 2L);
         p.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1);
         p.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "user_agent", Core.USER_AGENT);
         p.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1);
@@ -1512,47 +1511,79 @@ public class PlayerController {
     }
 
     // ------------------------------------------------------------------
-    // HDR / hardware-decoder picture watch
+    // Hardware decoder / renderer verification (hard decode only, never software)
     // ------------------------------------------------------------------
     /*
-     * FSPlayer's Android OpenGL ES 3 renderer only accepts SDR hardware frames
-     * (MediaCodec -> OES external texture) and drops HDR/BT.2020 hardware
-     * frames with "MediaCodec OES rejects HDR/BT2020". MPEG-TS / Blu-ray ISO
-     * carries the SPS VUI colour description in-band, so FSPlayer opens
-     * MediaCodec before it can see the HDR metadata: audio plays while the
-     * picture stays black. Watch the rendered output and re-open the same
-     * source with software decoding, which FSPlayer draws through its 10-bit
-     * ES3 / Vulkan tone-mapping path.
+     * FSPlayer renders HDR (BT.2020 / PQ / HLG) MediaCodec frames ONLY through
+     * its Vulkan backend: MediaCodec -> AImageReader(AHardwareBuffer) -> VkImage
+     * external memory -> external.frag (hdr2sdr tone mapping). The OpenGL ES 3
+     * backend rejects HDR hardware frames ("MediaCodec OES rejects HDR/BT2020"),
+     * which produced sound-but-black video. applyPlayerOptions() pins Vulkan and
+     * keeps MediaCodec enabled; this watch reports an explicit error when the
+     * device cannot run that hardware path instead of falling back to software.
      */
     private void startVideoRenderWatch() {
         FSPlayer p = player;
         if (p == null || destroyed) return;
-        if (!"iso".equals(streamKind) && !"direct".equals(streamKind) && !"proxy".equals(streamKind)) return;
+        if (!isOriginalStreamKind()) return;
         final int seq = playSeq;
+        boolean hdr = isHdrSource();
+        Log.i(TAG, "prepared kind=" + streamKind + " decoder=" + decoderName(decoderOf(p))
+                + " backend=" + backendName(rendererBackendOf(p)) + " size=" + videoSize(p)
+                + " hdr=" + hdr + " item=" + id);
+        if (hdr) scheduleHardwareCheck(seq, 0);
+    }
+
+    private boolean isOriginalStreamKind() {
+        return "iso".equals(streamKind) || "direct".equals(streamKind) || "proxy".equals(streamKind);
+    }
+
+    private boolean isHdrSource() {
+        Models.PlayInfo j = info;
+        if (j != null && j.hdr != null && !j.hdr.trim().isEmpty()) return true;
+        return trackLooksHdr();
+    }
+
+    private void scheduleHardwareCheck(final int seq, final int attempt) {
+        if (destroyed) return;
+        handler.postDelayed(() -> checkHardwarePath(seq, attempt), attempt == 0 ? 1200 : 2000);
+    }
+
+    private void checkHardwarePath(final int seq, final int attempt) {
+        if (destroyed || seq != playSeq || fatal) return;
+        FSPlayer p = player;
+        if (p == null) return;
         int dec = decoderOf(p);
         int backend = rendererBackendOf(p);
-        boolean hdrMeta = trackLooksHdr();
-        Log.i(TAG, "prepared kind=" + streamKind + " decoder=" + decoderName(dec) + " backend=" + backendName(backend)
-                + " size=" + videoSize(p) + " hdrMeta=" + hdrMeta + " software=" + forceSoftwareVideo + " item=" + id);
-        if (!forceSoftwareVideo && dec == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC && backend == 1 && hdrMeta) {
-            handler.post(() -> {
-                if (destroyed || seq != playSeq) return;
-                switchToSoftwareVideo("检测到 HDR 片源：当前设备硬解无法显示画面，已自动切换软件解码");
-            });
+        // The decoder property can still be UNKNOWN for a moment after prepare.
+        if (dec == FSPlayer.FFP_PROPV_DECODER_UNKNOWN && attempt < 4) {
+            scheduleHardwareCheck(seq, attempt + 1);
             return;
         }
-        // Software decoding always uploads CPU frames; only hardware streams can
-        // silently lose the picture, so skip the probe when already on avcodec.
-        if (dec == FSPlayer.FFP_PROPV_DECODER_AVCODEC) return;
-        scheduleVideoProbe(seq, 0);
+        Log.i(TAG, "hardware path kind=" + streamKind + " decoder=" + decoderName(dec)
+                + " backend=" + backendName(backend) + " hdr=" + isHdrSource() + " item=" + id);
+        int at = (int) Math.max(0, Math.floor(lastPos));
+        if (backend != 2) {
+            fatal("该片源为 HDR 原画，但当前设备未能启用 Vulkan 渲染后端（实际：" + backendName(backend)
+                    + "）。FSPlayer 的 OpenGL ES 3 后端无法显示 HDR 硬解画面，已按要求保持硬解、不切换软解。"
+                    + "可点「服务器转码兜底」输出 SDR H.264（可继续硬解），或使用外部播放器。", at, true);
+            return;
+        }
+        if (dec != FSPlayer.FFP_PROPV_DECODER_MEDIACODEC) {
+            fatal("当前设备未能为 HDR 片源启用 MediaCodec 硬解（实际解码器：" + decoderName(dec)
+                    + "，Vulkan 硬解零拷贝不可用）。已按要求保持硬解、不切换软解，"
+                    + "可点「服务器转码兜底」或使用外部播放器。", at, true);
+            return;
+        }
+        schedulePictureProbe(seq, 0);
     }
 
-    private void scheduleVideoProbe(final int seq, final int attempt) {
+    private void schedulePictureProbe(final int seq, final int attempt) {
         if (destroyed) return;
-        handler.postDelayed(() -> runVideoProbe(seq, attempt), attempt == 0 ? 4000 : 1600);
+        handler.postDelayed(() -> runPictureProbe(seq, attempt), 3000);
     }
 
-    private void runVideoProbe(final int seq, final int attempt) {
+    private void runPictureProbe(final int seq, final int attempt) {
         if (destroyed || seq != playSeq || fatal || !started) return;
         final FSPlayer p = player;
         if (p == null) return;
@@ -1564,17 +1595,16 @@ public class PlayerController {
         } catch (RuntimeException e) {
             return;
         }
-        if (pos < 0.8) {
-            if (attempt < 5) scheduleVideoProbe(seq, attempt + 1);
+        if (pos < 1.0 || vw <= 0) {
+            if (attempt < 6) schedulePictureProbe(seq, attempt + 1);
             return;
         }
-        if (vw <= 0) return; // audio-only source or no video decoder open
         core.io(() -> {
             if (destroyed) return;
             boolean showsPicture = false;
             try {
-                // getSnapshot() reads back the last presented frame; it returns
-                // null when the renderer never managed to upload / draw a frame.
+                // getSnapshot() reads back the last presented frame; null means the
+                // renderer never managed to draw one.
                 Bitmap bmp = p.getSnapshot();
                 if (bmp != null) {
                     showsPicture = true;
@@ -1582,38 +1612,24 @@ public class PlayerController {
                 }
             } catch (Throwable ignored) {
             }
-            if (!showsPicture) core.main(() -> onVideoPictureMissing(seq));
+            if (!showsPicture) core.main(() -> onHardwarePictureMissing(seq, attempt));
         });
     }
 
-    private void onVideoPictureMissing(int seq) {
+    private void onHardwarePictureMissing(int seq, int attempt) {
         if (destroyed || seq != playSeq || fatal) return;
+        if (attempt < 2) {
+            schedulePictureProbe(seq, attempt + 1);
+            return;
+        }
         FSPlayer p = player;
         int dec = p == null ? 0 : decoderOf(p);
         String backend = p == null ? "?" : backendName(rendererBackendOf(p));
         Log.w(TAG, "no visible video picture kind=" + streamKind + " decoder=" + decoderName(dec)
-                + " backend=" + backend + " software=" + forceSoftwareVideo + " item=" + id);
-        if (forceSoftwareVideo) {
-            fatal("当前设备无法显示该片源画面（声音可正常播放）。可改用服务器转码兜底，或使用外部播放器播放。",
-                    (int) Math.max(0, Math.floor(lastPos)), true);
-            return;
-        }
-        switchToSoftwareVideo("当前设备硬解无法显示该片源画面，已自动切换软件解码");
-    }
-
-    private void switchToSoftwareVideo(String toastMsg) {
-        if (destroyed || info == null || forceSoftwareVideo) return;
-        forceSoftwareVideo = true;
-        Log.w(TAG, "switch to software video decode kind=" + streamKind + " item=" + id);
-        if (toastMsg != null && !toastMsg.isEmpty()) emitToast(toastMsg);
-        int at = (int) Math.max(0, Math.floor(displayTime()));
-        if ("iso".equals(streamKind)) {
-            tryISO(at);
-        } else if ("direct".equals(streamKind)) {
-            tryDirect(at, false);
-        } else if ("proxy".equals(streamKind)) {
-            tryProxy(at);
-        }
+                + " backend=" + backend + " item=" + id);
+        fatal("硬解已启用（" + decoderName(dec) + " / " + backend + "），但设备 Vulkan 渲染器未能输出可见画面。"
+                + "可点「服务器转码兜底」（SDR H.264 硬解可播）或使用外部播放器。",
+                (int) Math.max(0, Math.floor(lastPos)), true);
     }
 
     private static int decoderOf(FSPlayer p) {
